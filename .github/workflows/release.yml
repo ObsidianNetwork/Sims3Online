@@ -41,7 +41,7 @@ jobs:
         run: dotnet publish DedicatedServer/SimsOnline.DedicatedServer.csproj -c Release -r linux-x64 --self-contained false -o ./dist/DedicatedServer-linux-x64
 
       - name: Upload .NET dist artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dotnet-dist
           path: ./dist
@@ -86,7 +86,7 @@ jobs:
           Copy-Item ./rust/simlink_headless_server/SYNC_POLICY.md ./dist/simlink_headless_server-win-x64/
 
       - name: Upload Rust headless server artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: simlink-headless-server-win-x64
           path: ./dist/simlink_headless_server-win-x64
@@ -105,13 +105,13 @@ jobs:
           persist-credentials: false
 
       - name: Download .NET dist artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dotnet-dist
           path: ./dist
 
       - name: Download Rust headless server artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: simlink-headless-server-win-x64
           path: ./dist/simlink_headless_server-win-x64
