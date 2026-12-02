@@ -194,6 +194,7 @@ namespace SimsOnlineServerHost
         public const int HistoryTail = 64;
 
         private static readonly Dictionary<uint, Driver> sDrivers = new Dictionary<uint, Driver>();
+        private static readonly AnimationSafety.StopAllGuard sStopGuard = new AnimationSafety.StopAllGuard();
         internal static readonly Dictionary<ulong, ActorState> Actors = new Dictionary<ulong, ActorState>();
         private static readonly string[] sRing = new string[RingCapacity];
         // game Mono has no Stopwatch.GetTimestamp and cannot resolve Win32
@@ -3338,6 +3339,26 @@ namespace SimsOnlineServerHost
             }
         }
 
+        private static void NoteDriverActivity(uint driverHandle, uint actorHash)
+        {
+            Driver driver;
+            if (!sDrivers.TryGetValue(driverHandle, out driver))
+            {
+                return;
+            }
+
+            ulong actorId;
+            if (driver.Actors.TryGetValue(actorHash, out actorId) && actorId != 0uL)
+            {
+                sStopGuard.NoteActivity(actorId);
+            }
+
+            if (driver.Host != 0uL)
+            {
+                sStopGuard.NoteActivity(driver.Host);
+            }
+        }
+
         public void EnterState(uint driverHandle, uint actorHash, uint stateHash)
         {
             if (ShouldSuppressIdleState(driverHandle, actorHash, stateHash, true))
@@ -3345,6 +3366,7 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            NoteDriverActivity(driverHandle, actorHash);
             RecordState(driverHandle, actorHash, stateHash, "E", 0u);
             mInner.EnterState(driverHandle, actorHash, stateHash);
             if (RepairLabel.IsRepair(LocalContext))
@@ -3359,6 +3381,8 @@ namespace SimsOnlineServerHost
             {
                 return ResultCodes.kSuccess;
             }
+
+            NoteDriverActivity(driverHandle, actorHash);
 
             // Every argument. The bridge (bridgeDriverHandle, bridgeActorHash) is how a posture's machine hands the Sim to the
             // next one: the next machine's request waits on the bridge (kRequestWaitOnBridge) and BridgeOrigin.BridgeTo then
@@ -3457,6 +3481,12 @@ namespace SimsOnlineServerHost
 
         public int StopAllAnimation(ObjectGuid objGuid)
         {
+            // Debounce redundant StopAllAnimation requests and verify valid handles before invoking native code.
+            if (!sStopGuard.ShouldForward(objGuid.Value, AnimationSafety.UtcNowMs(), new AnimationSafety.ObjectValidityCheck(AnimationRecorder.IsValidTarget)))
+            {
+                return 0;
+            }
+
             if (RingEnabled) Ring("Z|" + U(objGuid.Value));
             else if (IdleNote != null)
             {
