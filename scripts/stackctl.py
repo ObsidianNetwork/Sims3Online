@@ -596,22 +596,53 @@ def new_role_env(role: str):
 
 
 def _pid_alive(pid: int) -> bool:
-    """Check if a process is alive. Uses os.kill(pid, 0) on Unix, tasklist on Windows."""
-    if sys.platform.startswith("linux"):
+    """Check if a process is alive. Uses Win32 OpenProcess/GetExitCodeProcess on Windows, os.kill elsewhere."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if sys.platform != "win32":
         try:
-            os.kill(pid, 0)
+            os.kill(pid_int, 0)
             return True
         except (ProcessLookupError, PermissionError):
             return False
-    else:
-        result = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=15
-        )
-        if result.returncode:
-            raise OSError(f"tasklist {pid}: {result.stderr.strip()}")
-        return any(len(fields := line.split('","')) >= 2 and fields[1].strip('"') == str(pid)
-                   for line in result.stdout.splitlines())
+
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        try:
+            os.kill(pid_int, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    kernel32 = windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+    ERROR_INVALID_PARAMETER = 87
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+    if not handle:
+        err = kernel32.GetLastError()
+        if err == ERROR_ACCESS_DENIED:
+            return True
+        if err == ERROR_INVALID_PARAMETER:
+            return False
+        raise OSError(f"OpenProcess({pid_int}) failed with Win32 error {err}")
+
+    try:
+        exit_code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            err = kernel32.GetLastError()
+            raise OSError(f"GetExitCodeProcess({pid_int}) failed with Win32 error {err}")
+        return exit_code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def get_ts3_pids():
@@ -968,6 +999,18 @@ class _DesktopProcess:
     kill = terminate
 
 
+def _resolve_windows_redirect_handle(stream):
+    """Return the OS handle for a redirected stream, or None when unredirected."""
+    import msvcrt
+
+    if stream is None:
+        return None
+    fd = stream if isinstance(stream, int) else stream.fileno()
+    if fd < 0:
+        return None
+    return msvcrt.get_osfhandle(fd)
+
+
 def spawn_on_windows_desktop(
     args,
     *,
@@ -979,9 +1022,8 @@ def spawn_on_windows_desktop(
     startupinfo,
     desktop: str,
 ):
-    """Spawn a Windows child process with STARTUPINFOW.lpDesktop explicitly set."""
+    """Spawn a Windows child process with STARTUPINFOEXW.lpDesktop and strict handle inheritance."""
     import ctypes
-    import msvcrt
     from ctypes import wintypes
 
     class STARTUPINFOW(ctypes.Structure):
@@ -1006,6 +1048,12 @@ def spawn_on_windows_desktop(
             ("hStdError", wintypes.HANDLE),
         ]
 
+    class STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("StartupInfo", STARTUPINFOW),
+            ("lpAttributeList", ctypes.c_void_p),
+        ]
+
     class PROCESS_INFORMATION(ctypes.Structure):
         _fields_ = [
             ("hProcess", wintypes.HANDLE),
@@ -1014,41 +1062,117 @@ def spawn_on_windows_desktop(
             ("dwThreadId", wintypes.DWORD),
         ]
 
+    EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+    CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    STARTF_USESTDHANDLES = 0x00000100
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+    ERROR_INSUFFICIENT_BUFFER = 122
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    kernel32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    kernel32.DeleteProcThreadAttributeList.restype = None
     kernel32.CreateProcessW.argtypes = [
         wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
         wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
-        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+        ctypes.POINTER(STARTUPINFOEXW), ctypes.POINTER(PROCESS_INFORMATION),
     ]
     kernel32.CreateProcessW.restype = wintypes.BOOL
 
-    out_handle = msvcrt.get_osfhandle(stdout.fileno())
-    err_handle = msvcrt.get_osfhandle(stderr.fileno())
-    os.set_handle_inheritable(out_handle, True)
-    os.set_handle_inheritable(err_handle, True)
+    out_handle = _resolve_windows_redirect_handle(stdout)
+    err_handle = _resolve_windows_redirect_handle(stderr)
+    handle_list: list[int] = []
+    for handle in (out_handle, err_handle):
+        if handle is not None and handle not in handle_list:
+            handle_list.append(handle)
 
-    si = STARTUPINFOW()
-    si.cb = ctypes.sizeof(STARTUPINFOW)
+    si_ex = STARTUPINFOEXW()
+    si = si_ex.StartupInfo
+    si.cb = ctypes.sizeof(STARTUPINFOEXW)
     si.lpDesktop = desktop
-    si.dwFlags = getattr(startupinfo, "dwFlags", 0) | 0x00000100  # STARTF_USESTDHANDLES
+    si.dwFlags = getattr(startupinfo, "dwFlags", 0) or 0
     si.wShowWindow = getattr(startupinfo, "wShowWindow", 0) or 0
-    si.hStdInput = kernel32.GetStdHandle(ctypes.c_int(-10))  # STD_INPUT_HANDLE
-    si.hStdOutput = wintypes.HANDLE(out_handle)
-    si.hStdError = wintypes.HANDLE(err_handle)
 
-    cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
-    env_bytes = _build_windows_env_block(env)
-    env_buf = ctypes.create_string_buffer(env_bytes)
-    pi = PROCESS_INFORMATION()
-    flags = creationflags | 0x00000400  # CREATE_UNICODE_ENVIRONMENT
+    attr_buf = None
+    handle_array = None
+    attr_initialized = False
+    prev_inheritable: list[tuple[int, bool]] = []
+    inherit_handles = bool(handle_list)
 
-    if not kernel32.CreateProcessW(
-        None, cmdline, None, None, True, flags, env_buf, cwd, ctypes.byref(si), ctypes.byref(pi)
-    ):
-        err = ctypes.get_last_error()
-        raise ctypes.WinError(err)
-    kernel32.CloseHandle(pi.hThread)
-    return _DesktopProcess(int(pi.dwProcessId), int(pi.hProcess))
+    try:
+        if handle_list:
+            for handle in handle_list:
+                prev_inheritable.append((handle, os.get_handle_inheritable(handle)))
+                os.set_handle_inheritable(handle, True)
+            si.dwFlags |= STARTF_USESTDHANDLES
+            si.hStdInput = None
+            si.hStdOutput = wintypes.HANDLE(out_handle) if out_handle is not None else None
+            si.hStdError = wintypes.HANDLE(err_handle) if err_handle is not None else None
+
+            attr_size = ctypes.c_size_t(0)
+            ok = kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+            if not ok:
+                err = ctypes.get_last_error()
+                if err != ERROR_INSUFFICIENT_BUFFER or attr_size.value == 0:
+                    raise ctypes.WinError(err)
+            attr_buf = (ctypes.c_byte * attr_size.value)()
+            if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            attr_initialized = True
+
+            handle_array = (wintypes.HANDLE * len(handle_list))(*(wintypes.HANDLE(h) for h in handle_list))
+            if not kernel32.UpdateProcThreadAttribute(
+                attr_buf,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handle_array,
+                ctypes.sizeof(handle_array),
+                None,
+                None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            si_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+
+        cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+        env_bytes = _build_windows_env_block(env)
+        env_buf = ctypes.create_string_buffer(env_bytes)
+        pi = PROCESS_INFORMATION()
+        flags = creationflags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+
+        if not kernel32.CreateProcessW(
+            None,
+            cmdline,
+            None,
+            None,
+            inherit_handles,
+            flags,
+            env_buf,
+            cwd,
+            ctypes.byref(si_ex),
+            ctypes.byref(pi),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        kernel32.CloseHandle(pi.hThread)
+        return _DesktopProcess(int(pi.dwProcessId), int(pi.hProcess))
+    finally:
+        if attr_initialized:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+        si_ex.lpAttributeList = None
+        handle_array = None
+        attr_buf = None
+        for handle, was_inheritable in prev_inheritable:
+            try:
+                os.set_handle_inheritable(handle, was_inheritable)
+            except OSError:
+                pass
 
 
 def launch_controller(

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -223,15 +225,59 @@ class Cleanup(unittest.TestCase):
             readiness.assert_not_called()
 
     def test_process_absence_requires_successful_exact_pid_query(self):
-        with mock.patch.object(stackctl.subprocess, "run") as run:
-            run.return_value = SimpleNamespace(returncode=0, stdout='"TS3W.exe","1103","Console"\n', stderr="")
+        kernel32 = mock.Mock()
+        windll = SimpleNamespace(kernel32=kernel32)
+
+        def set_exit_code(code):
+            def _get_exit_code(handle, out_ptr):
+                out_ptr._obj.value = code
+                return 1
+            return _get_exit_code
+
+        with mock.patch.object(ctypes, "windll", windll, create=True):
+            kernel32.OpenProcess.return_value = 777
+            kernel32.GetExitCodeProcess.side_effect = set_exit_code(0)
             self.assertFalse(PID_ALIVE(103))
-            run.return_value.stdout = '"TS3W.exe","103","Console"\n'
+            kernel32.OpenProcess.assert_called_with(0x1000, False, 103)
+            kernel32.CloseHandle.assert_called_with(777)
+
+            kernel32.CloseHandle.reset_mock()
+            kernel32.GetExitCodeProcess.side_effect = set_exit_code(259)
             self.assertTrue(PID_ALIVE(103))
-            run.return_value.returncode = 1
-            run.return_value.stderr = "access denied"
+            kernel32.CloseHandle.assert_called_with(777)
+
+            kernel32.OpenProcess.return_value = 0
+            kernel32.GetLastError.return_value = 5  # ERROR_ACCESS_DENIED
+            self.assertTrue(PID_ALIVE(103))
+
+            kernel32.GetLastError.return_value = 87  # ERROR_INVALID_PARAMETER
+            self.assertFalse(PID_ALIVE(103))
+
+            kernel32.GetLastError.return_value = 6  # ERROR_INVALID_HANDLE
             with self.assertRaises(OSError):
                 PID_ALIVE(103)
+
+            kernel32.CloseHandle.reset_mock()
+            kernel32.OpenProcess.return_value = 888
+            kernel32.GetExitCodeProcess.side_effect = lambda h, out_ptr: 0
+            kernel32.GetLastError.return_value = 6
+            with self.assertRaises(OSError):
+                PID_ALIVE(103)
+            kernel32.CloseHandle.assert_called_with(888)
+
+            self.assertFalse(PID_ALIVE(0))
+            self.assertFalse(PID_ALIVE(-5))
+
+        with (
+            mock.patch.object(stackctl.sys, "platform", "linux"),
+            mock.patch.object(stackctl.os, "kill") as kill,
+        ):
+            self.assertTrue(PID_ALIVE(103))
+            kill.assert_called_once_with(103, 0)
+            kill.side_effect = ProcessLookupError()
+            self.assertFalse(PID_ALIVE(103))
+            kill.side_effect = PermissionError()
+            self.assertFalse(PID_ALIVE(103))
 
     def test_failed_absence_query_cannot_pass_cleanup(self):
         with mock.patch.object(stackctl, "_pid_alive", side_effect=OSError("query failed")):
@@ -335,6 +381,148 @@ class ControllerLaunch(unittest.TestCase):
             self.assertEqual(stackctl.main(), 0)
             self.assertEqual(cmd_launch.call_args.args[1].windows_desktop, r"WinSta0\Default")
             self.assertEqual(stackctl.os.environ.get(stackctl.WINDOWS_DESKTOP_ENV), r"WinSta0\Default")
+
+
+class DesktopSpawn(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows desktop spawn requires Windows")
+    def test_capture_output_caller_returns_immediately_while_detached_child_stays_alive(self):
+        scripts_dir = str(Path(__file__).resolve().parent)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_path = Path(tmp.name) / "child.out"
+        err_path = Path(tmp.name) / "child.err"
+        helper = (
+            "import os, subprocess, sys; "
+            f"sys.path.insert(0, {scripts_dir!r}); "
+            "import stackctl; "
+            f"out_f = open({str(out_path)!r}, 'w'); "
+            f"err_f = open({str(err_path)!r}, 'w'); "
+            "si = subprocess.STARTUPINFO(); "
+            "si.dwFlags |= subprocess.STARTF_USESHOWWINDOW; "
+            "si.wShowWindow = subprocess.SW_HIDE; "
+            "desktop = stackctl.current_windows_desktop() or r'WinSta0\\Default'; "
+            "proc = stackctl.spawn_on_windows_desktop("
+            "[sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdout=out_f, stderr=err_f, cwd=os.getcwd(), env=os.environ.copy(), "
+            "creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=si, desktop=desktop); "
+            "out_f.close(); err_f.close(); "
+            "print(proc.pid)"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", helper],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child_pid = int(result.stdout.strip())
+
+        def _kill_child():
+            handle = ctypes.windll.kernel32.OpenProcess(0x0001 | 0x00100000, False, child_pid)
+            if handle:
+                try:
+                    ctypes.windll.kernel32.TerminateProcess(handle, 1)
+                    ctypes.windll.kernel32.WaitForSingleObject(handle, 5000)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+
+        self.addCleanup(_kill_child)
+        self.assertTrue(PID_ALIVE(child_pid), "Detached desktop child must remain alive after caller exits")
+
+    def _run_mocked_spawn(self, stdout, stderr, create_ok=1):
+        kernel32 = mock.Mock()
+        attr_calls = {"init": 0, "update": [], "delete": 0, "create": []}
+
+        def init_attr(lp_list, count, flags, size_ptr):
+            attr_calls["init"] += 1
+            if lp_list is None:
+                size_ptr._obj.value = 48
+                return 0
+            return 1
+
+        def update_attr(lp_list, flags, attr, value, size, prev, ret_size):
+            count = size // ctypes.sizeof(ctypes.c_void_p)
+            ptr = ctypes.cast(value, ctypes.POINTER(ctypes.c_void_p))
+            handles = [int(ptr[i] or 0) for i in range(count)]
+            attr_calls["update"].append((int(attr), handles))
+            return 1
+
+        def delete_attr(lp_list):
+            attr_calls["delete"] += 1
+
+        def create_proc(app, cmdline, pa, ta, inherit, flags, env_buf, cwd, si_ptr, pi_ptr):
+            si_ex = si_ptr._obj
+            attr_calls["create"].append({
+                "inherit": bool(inherit),
+                "flags": int(flags),
+                "dwFlags": int(si_ex.StartupInfo.dwFlags),
+                "lpDesktop": si_ex.StartupInfo.lpDesktop,
+                "hStdInput": si_ex.StartupInfo.hStdInput,
+                "hStdOutput": si_ex.StartupInfo.hStdOutput,
+                "hStdError": si_ex.StartupInfo.hStdError,
+                "has_attr_list": bool(si_ex.lpAttributeList),
+            })
+            pi_ptr._obj.dwProcessId = 4321
+            pi_ptr._obj.hProcess = 999
+            pi_ptr._obj.hThread = 888
+            return create_ok
+
+        kernel32.InitializeProcThreadAttributeList.side_effect = init_attr
+        kernel32.UpdateProcThreadAttribute.side_effect = update_attr
+        kernel32.DeleteProcThreadAttributeList.side_effect = delete_attr
+        kernel32.CreateProcessW.side_effect = create_proc
+
+        last_err = mock.Mock(side_effect=[122] if create_ok else [122, 5])
+        win_err = mock.Mock(side_effect=lambda code: OSError(f"WinError {code}"))
+        with (
+            mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True),
+            mock.patch.object(ctypes, "get_last_error", last_err, create=True),
+            mock.patch.object(ctypes, "WinError", win_err, create=True),
+            mock.patch.dict(sys.modules, {"msvcrt": SimpleNamespace(get_osfhandle=lambda fd: 1000 + fd)}),
+            mock.patch.object(stackctl.os, "get_handle_inheritable", return_value=False, create=True),
+            mock.patch.object(stackctl.os, "set_handle_inheritable", create=True) as set_inh,
+        ):
+            si = SimpleNamespace(dwFlags=1, wShowWindow=0)
+            if create_ok:
+                proc = stackctl.spawn_on_windows_desktop(
+                    ["app.exe"], stdout=stdout, stderr=stderr, cwd=".", env={"A": "1"},
+                    creationflags=16, startupinfo=si, desktop=r"WinSta0\Default",
+                )
+                return proc, attr_calls, set_inh, kernel32
+            with self.assertRaises(OSError):
+                stackctl.spawn_on_windows_desktop(
+                    ["app.exe"], stdout=stdout, stderr=stderr, cwd=".", env={"A": "1"},
+                    creationflags=16, startupinfo=si, desktop=r"WinSta0\Default",
+                )
+            return None, attr_calls, set_inh, kernel32
+
+    def test_spawn_on_windows_desktop_disables_inheritance_when_unredirected(self):
+        proc, calls, set_inh, _ = self._run_mocked_spawn(stdout=None, stderr=None)
+        self.assertEqual(proc.pid, 4321)
+        self.assertEqual(calls["init"], 0)
+        self.assertEqual(calls["update"], [])
+        self.assertEqual(calls["delete"], 0)
+        created = calls["create"][0]
+        self.assertFalse(created["inherit"])
+        self.assertTrue(created["flags"] & 0x00080000)  # EXTENDED_STARTUPINFO_PRESENT
+        self.assertFalse(created["dwFlags"] & 0x00000100)  # no STARTF_USESTDHANDLES
+        self.assertFalse(created["has_attr_list"])
+        set_inh.assert_not_called()
+
+    def test_spawn_on_windows_desktop_dedups_handles_and_cleans_up_on_failure(self):
+        shared = SimpleNamespace(fileno=lambda: 7)
+        _, calls, set_inh, _ = self._run_mocked_spawn(stdout=shared, stderr=shared, create_ok=0)
+        self.assertEqual(calls["init"], 2)
+        self.assertEqual(calls["update"], [(0x00020002, [1007])])
+        self.assertEqual(calls["delete"], 1)
+        created = calls["create"][0]
+        self.assertTrue(created["inherit"])
+        self.assertTrue(created["flags"] & 0x00080000)
+        self.assertTrue(created["dwFlags"] & 0x00000100)
+        self.assertIsNone(created["hStdInput"])
+        self.assertTrue(created["has_attr_list"])
+        self.assertEqual(set_inh.call_args_list, [mock.call(1007, True), mock.call(1007, False)])
 
 
 GAME_STYLE = "[options]\r\nedgescrolling = 0\r\n\r\nsimquality = 3\r\n\r\ntexturequality = 2\r\n\r\ntreequality = 3\r\n\r\n"
