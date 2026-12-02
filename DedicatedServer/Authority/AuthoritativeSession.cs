@@ -136,6 +136,70 @@ public sealed class AuthoritativeSession
 
     public void ConfigureClientNativeModes(bool enabled) => _clientNativeModes = enabled;
 
+    /// <summary>TS3 World Lot sentinel id for uncontained off-lot positions (roads/terrain).</summary>
+    private const ulong WorldLotId = ulong.MaxValue;
+
+    /// <summary>
+    /// Cleans WorldLotId out of Sim lot bindings so traveling Sims on roads/terrain never create a
+    /// bogus WorldLot interest lot or trigger lot-local native authority while keeping claimed Sims tracked.
+    /// </summary>
+    private static IReadOnlyList<SimSnapshot> FilterOutWorldLot(IReadOnlyList<SimSnapshot> sims)
+    {
+        if (sims.Count == 0)
+        {
+            return sims;
+        }
+
+        bool hasWorldLot = false;
+        for (int i = 0; i < sims.Count; i++)
+        {
+            if (sims[i].LotId == WorldLotId)
+            {
+                hasWorldLot = true;
+                break;
+            }
+        }
+
+        if (!hasWorldLot)
+        {
+            return sims;
+        }
+
+        List<SimSnapshot> filtered = new(sims.Count);
+        for (int i = 0; i < sims.Count; i++)
+        {
+            SimSnapshot sim = sims[i];
+            filtered.Add(sim.LotId == WorldLotId ? sim with { LotId = null } : sim);
+        }
+
+        return filtered;
+    }
+
+    /// <summary>
+    /// Overlays a sparse snapshot's Sims onto the session's running Sim index so interest-lot
+    /// filtering keeps settled claimed Sims' lots when a delta omits unchanged claimed Sims.
+    /// </summary>
+    private IReadOnlyList<SimSnapshot> MergeInterestSims(IReadOnlyList<SimSnapshot> snapshotSims)
+    {
+        if (_interestLotIndexSnapshot == null || _interestLotIndexSnapshot.Sims.Count == 0)
+        {
+            return snapshotSims;
+        }
+
+        Dictionary<ulong, SimSnapshot> merged = new(_interestLotIndexSnapshot.Sims.Count + snapshotSims.Count);
+        foreach (SimSnapshot sim in _interestLotIndexSnapshot.Sims)
+        {
+            merged[sim.ObjectId] = sim;
+        }
+
+        foreach (SimSnapshot sim in snapshotSims)
+        {
+            merged[sim.ObjectId] = sim;
+        }
+
+        return merged.Values.ToList();
+    }
+
     /// <summary>refresh sim->lot index used to gate InteractionQueued broadcasts.</summary>
     public void UpdateInterestLotIndex(SimulationSnapshot snapshot)
     {
@@ -146,21 +210,10 @@ public sealed class AuthoritativeSession
         }
 
         // sparse deltas omit sims — merge so lot-local detection keeps claimed Sim LotId.
-        Dictionary<ulong, SimSnapshot> merged = new(_interestLotIndexSnapshot.Sims.Count + snapshot.Sims.Count);
-        foreach (SimSnapshot sim in _interestLotIndexSnapshot.Sims)
-        {
-            merged[sim.ObjectId] = sim;
-        }
-
-        foreach (SimSnapshot sim in snapshot.Sims)
-        {
-            merged[sim.ObjectId] = sim;
-        }
-
         _interestLotIndexSnapshot = _interestLotIndexSnapshot with
         {
             Tick = Math.Max(_interestLotIndexSnapshot.Tick, snapshot.Tick),
-            Sims = merged.Values.ToList(),
+            Sims = MergeInterestSims(snapshot.Sims),
         };
     }
 
@@ -188,7 +241,7 @@ public sealed class AuthoritativeSession
         {
             scope = SimulationScopePolicy.Compute(
                 _claims,
-                _interestLotIndexSnapshot?.Sims ?? (IReadOnlyList<SimSnapshot>)Array.Empty<SimSnapshot>());
+                FilterOutWorldLot(_interestLotIndexSnapshot?.Sims ?? (IReadOnlyList<SimSnapshot>)Array.Empty<SimSnapshot>()));
         }
         finally
         {
@@ -1508,7 +1561,7 @@ public sealed class AuthoritativeSession
             return snapshot;
         }
 
-        HashSet<ulong> lots = MirroringInterestScope.ComputeInterestLots(_claims, snapshot.Sims);
+        HashSet<ulong> lots = MirroringInterestScope.ComputeInterestLots(_claims, FilterOutWorldLot(MergeInterestSims(snapshot.Sims)));
         HashSet<ulong> claimed = MirroringInterestScope.ClaimedSimIds(_claims);
         return MirroringInterestScope.FilterSnapshot(snapshot, lots, claimed);
     }
@@ -2091,7 +2144,7 @@ public sealed class AuthoritativeSession
             return LotLocalAuthorityMode.FullPuppetFallback;
         }
 
-        IReadOnlyList<SimSnapshot> sims = _interestLotIndexSnapshot?.Sims ?? Array.Empty<SimSnapshot>();
+        IReadOnlyList<SimSnapshot> sims = FilterOutWorldLot(_interestLotIndexSnapshot?.Sims ?? Array.Empty<SimSnapshot>());
         LotLocalAuthorityContext context = new(
             JoinedPlayerCount: _players.Count,
             PlayerId: playerId,
@@ -2132,7 +2185,7 @@ public sealed class AuthoritativeSession
             return true;
         }
 
-        IReadOnlyList<SimSnapshot> sims = _interestLotIndexSnapshot?.Sims ?? Array.Empty<SimSnapshot>();
+        IReadOnlyList<SimSnapshot> sims = FilterOutWorldLot(_interestLotIndexSnapshot?.Sims ?? Array.Empty<SimSnapshot>());
         HashSet<ulong> lots = MirroringInterestScope.ComputeInterestLots(_claims, sims);
         HashSet<ulong> claimed = MirroringInterestScope.ClaimedSimIds(_claims);
         Dictionary<ulong, ulong> simLot = MirroringInterestScope.BuildSimLotIndex(sims);

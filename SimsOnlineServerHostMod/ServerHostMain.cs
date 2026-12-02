@@ -6176,6 +6176,80 @@ namespace SimsOnlineServerHost
             sReplayDrivers.Remove(serverDriver);
         }
 
+        // When a borrowed standing-idle driver was released on the client (e.g. invalidated before a Z/Po)
+        // and the next live SACS line hits QueueReplayDriverRecovery first, repair the dead StandingPosture machine
+        // via RepairOwnMachines while sReplayDrivers/sReplayBorrowed still map the server driver so RepairStandingIdle
+        // enters the stream's last state and increments sIdleRepairStream before 0|A|... re-borrows it.
+        private static bool TryRepairDeadBorrowedIdleBeforeRecovery(uint serverDriver, uint driver, string acquire)
+        {
+            if (!sReplayBorrowed.ContainsKey(serverDriver) || string.IsNullOrEmpty(acquire))
+            {
+                return false;
+            }
+
+            try
+            {
+                string[] acq = acquire.Split('|');
+                if (acq.Length < 8)
+                {
+                    return false;
+                }
+
+                CultureInfo c = CultureInfo.InvariantCulture;
+                ulong hostId;
+                ulong machineId;
+                if (!ulong.TryParse(acq[3], NumberStyles.None, c, out hostId)
+                    || !ulong.TryParse(acq[6], NumberStyles.None, c, out machineId)
+                    || machineId != ResourceUtils.HashString64("idle"))
+                {
+                    return false;
+                }
+
+                ObjectGuid hostGuid = ReplayObject(hostId);
+                if (!hostGuid.IsValid)
+                {
+                    return false;
+                }
+
+                Sim sim = hostGuid.ObjectFromId<Sim>();
+                if (sim == null || sim.HasBeenDestroyed || !StreamOwnsIdle(sim) || !ServerSimIsStanding(hostGuid.Value))
+                {
+                    return false;
+                }
+
+                Sim.StandingPosture standing = sim.Standing as Sim.StandingPosture;
+                if (standing == null || standing.CurrentStateMachine == null || standing.CurrentStateMachine.IsValid
+                    || ClientDriverHandle(standing.CurrentStateMachine) != driver)
+                {
+                    return false;
+                }
+
+                if (ReplayDriverBootstrap.Pending(hostGuid.Value, machineId, sReplayPending,
+                    delegate(ulong id) { return ReplayObject(id).Value; }))
+                {
+                    return false;
+                }
+
+                string prevContext = SacsRecorder.LocalContext;
+                SacsRecorder.LocalContext = "repair:stream";
+                try
+                {
+                    RepairOwnMachines(hostGuid);
+                }
+                finally
+                {
+                    SacsRecorder.LocalContext = prevContext;
+                }
+
+                return standing.CurrentStateMachine != null && standing.CurrentStateMachine.IsValid;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+        }
+
         private static bool QueueReplayDriverRecovery(ISacsProxy proxy, uint serverDriver, uint driver, string line,
             List<string> work, int next, Dictionary<uint, bool> reresolved)
         {
@@ -6185,7 +6259,22 @@ namespace SimsOnlineServerHost
                 return false;
             }
 
+            bool repairedIdle = TryRepairDeadBorrowedIdleBeforeRecovery(serverDriver, driver, acquire);
             List<string> recovery = ReplayDriverRecovery.Lines(serverDriver, acquire, sReplaySetup, sReplayStates, line);
+            if (repairedIdle)
+            {
+                // RepairStandingIdle already acquired the replacement own driver and entered its state (marking
+                // RepairEntryGate); drop the synthetic 0|E| so it neither double-enters nor clears the duplicate-R mark.
+                string enterPrefix = "0|E|" + serverDriver.ToString(CultureInfo.InvariantCulture) + "|";
+                for (int ri = recovery.Count - 1; ri >= 0; ri--)
+                {
+                    if (recovery[ri].StartsWith(enterPrefix, StringComparison.Ordinal))
+                    {
+                        recovery.RemoveAt(ri);
+                    }
+                }
+            }
+
             reresolved[serverDriver] = true;
             sReplayReresolved++;
             sReplaySetupResent += sReplaySetup.Lines(serverDriver).Count;
@@ -6856,7 +6945,7 @@ namespace SimsOnlineServerHost
                     if (!onlyIfBadOrStanding || VehicleTravel.ShouldDetachChildSimOnParentHide(
                         parentIsVehicle, ServerSimIsStanding(sim.ObjectId.Value), ServerSimInContainerPosture(sim.ObjectId.Value)))
                     {
-                        Slots.DetachFromSlot(sim.ObjectId);
+                        DetachFromSlotForSim(sim.ObjectId, true);
                     }
                 }
             }
@@ -6864,6 +6953,18 @@ namespace SimsOnlineServerHost
             {
                 SwallowedErrors.Note();
             }
+        }
+
+        private static bool DetachFromSlotForSim(ObjectGuid obj, bool isSim)
+        {
+            bool detached = Slots.DetachFromSlot(obj);
+            if (detached && isSim && sUnparentScene.Value > 0f)
+            {
+                World.AddObjectToScene(obj);
+                sUnparentSceneAdds++;
+            }
+
+            return detached;
         }
 
         private static void DetachStrandedSimParent(ObjectGuid simId, Sim sim, bool serverStandingOrReleased)
@@ -6884,7 +6985,7 @@ namespace SimsOnlineServerHost
                 if (VehicleTravel.IsStrandedParent(true, parentValid, parentOutOfWorld, simOutOfWorld,
                     parentHidden, IsParentVehicle(parentObj), serverStandingOrReleased, false))
                 {
-                    Slots.DetachFromSlot(simId);
+                    DetachFromSlotForSim(simId, true);
                 }
             }
             catch (Exception)
@@ -6912,13 +7013,7 @@ namespace SimsOnlineServerHost
                 // the raw detach, so a Sim taken out of a car on a client was never re-added (car-exit forensics,
                 // 2026-11-18; one suspect for client 2's walks that end in their first route action). The same call
                 // here, for a Sim only and only after a detach that worked. replay.unparent-scene 0 turns it off.
-                bool detached = Slots.DetachFromSlot(obj);
-                if (detached && sUnparentScene.Value > 0f && obj.ObjectFromId<Sim>() != null)
-                {
-                    World.AddObjectToScene(obj);
-                    sUnparentSceneAdds++;
-                }
-
+                DetachFromSlotForSim(obj, obj.ObjectFromId<Sim>() != null);
                 return true;
             }
 
@@ -7749,8 +7844,10 @@ namespace SimsOnlineServerHost
             Sim sim = simId.ObjectFromId<Sim>();
             if (sim != null)
             {
-                bool releasedOrStanding = (PresentationModules.WalkState(simId.Value) & PresentationModules.WalkHoldsPlace) == 0;
-                DetachStrandedSimParent(simId, sim, posture == "StandingPosture" && releasedOrStanding);
+                // Check WalkRunning (not WalkHoldsPlace): Walks.State sets WalkHoldsPlace whenever a Sim still has a
+                // parent slot, which blocked DetachStrandedSimParent from detaching a Sim stranded on a visible vehicle.
+                bool noActiveWalk = (PresentationModules.WalkState(simId.Value) & PresentationModules.WalkRunning) == 0;
+                DetachStrandedSimParent(simId, sim, posture == "StandingPosture" && noActiveWalk);
             }
 
             if (posture != "StandingPosture")
