@@ -5,6 +5,7 @@ import ast
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -6068,6 +6069,86 @@ class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):
         self.assertEqual(code_nc, 6)
         self.assertEqual(records_nc, [])
         self.assertEqual(stdout_nc.strip(), problem)
+
+
+class ScenarioCatalogIntegrityTests(unittest.TestCase):
+    KNOWN_FAILING_NINE = frozenset(
+        {
+            "fridge-snack",
+            "idle-repair-stand-walk",
+            "late-join-phone",
+            "late-join-seated",
+            "park-menu-parity",
+            "park-walk",
+            "three-park-meet",
+            "two-lots-apart",
+            "two-lots-walk",
+        }
+    )
+
+    def test_start_spot_fixtures_have_valid_unit_facings_and_outdoor_langeraks(self) -> None:
+        start_dir = sc.HOME.parent
+        files = sorted(start_dir.glob("*.json"))
+        self.assertEqual([p.name for p in files], ["home.json", "langeraks.json", "park.json"])
+        for path in files:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(data, f"{path} must not be empty")
+            for sim, vec in data.items():
+                self.assertIsInstance(vec, list, f"{path.name}:{sim}")
+                self.assertEqual(len(vec), 4, f"{path.name}:{sim} must have [x, z, fx, fz]")
+                self.assertTrue(all(math.isfinite(float(v)) for v in vec), f"{path.name}:{sim} non-finite")
+                norm = math.hypot(float(vec[2]), float(vec[3]))
+                self.assertAlmostEqual(norm, 1.0, places=2, msg=f"{path.name}:{sim} facing must be unit length")
+
+        langeraks = json.loads((start_dir / "langeraks.json").read_text(encoding="utf-8"))
+        # / outdoor walkway spot avoiding indoor room clipping at [1264.5, 1204.4].
+        self.assertEqual(langeraks["Iliana"], [1257.3, 1206.0, 0.0, 1.0])
+
+    def test_all_scenarios_validate_and_known_failing_nine_name_tickets(self) -> None:
+        specs = sc.load([])
+        self.assertGreaterEqual(len(specs), 50)
+        known_failing: set[str] = set()
+        for spec in specs:
+            name = spec["name"]
+            self.assertTrue(isinstance(spec.get("summary"), str) and spec["summary"], f"{name}: missing summary")
+            self.assertIsInstance(spec.get("steps"), list, f"{name}: steps must be list")
+            expect = spec.get("expect", "")
+            self.assertTrue(
+                expect == "pass" or expect.startswith("known-failing:"),
+                f"{name}: unexpected expect value {expect!r}",
+            )
+            if expect.startswith("known-failing:"):
+                known_failing.add(name)
+                self.assertRegex(expect, r"\bSIM-\d+\b", f"{name}: known-failing must name its SIM-* ticket")
+
+            if "start" in spec:
+                spots = sc.start_spots(spec["start"], spec.get("household", sc.HOUSEHOLD))
+                for sim, vec in spots.items():
+                    self.assertEqual(len(vec), 4, f"{name}: start spot for {sim} must have 4 elements")
+                    self.assertAlmostEqual(math.hypot(float(vec[2]), float(vec[3])), 1.0, places=2)
+
+            for bucket in ("steps", "after"):
+                for step in spec.get(bucket, []):
+                    sc.step_client(step)
+                    if step.startswith(("until:", "hud:")):
+                        parts = step.split(":", 3)
+                        if len(parts) == 4:
+                            re.compile(parts[3].rsplit(":", 1)[0])
+                    elif step.startswith(("notice:", "nonotice:")):
+                        parts = step.split(":", 2)
+                        if len(parts) == 3:
+                            re.compile(parts[2])
+                    elif step.startswith("assert:"):
+                        parts = step.split(":", 3)
+                        if len(parts) == 4:
+                            re.compile(parts[3])
+
+        self.assertEqual(known_failing, set(self.KNOWN_FAILING_NINE))
+
+        park_walk = sc.load(["park-walk"])[0]
+        self.assertEqual(park_walk.get("start"), "langeraks")
+        resolved = sc.start_spots(park_walk["start"], park_walk["household"])
+        self.assertEqual(resolved["Iliana"], [1257.3, 1206.0, 0.0, 1.0])
 
 
 if __name__ == "__main__":

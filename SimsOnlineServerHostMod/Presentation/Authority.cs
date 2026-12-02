@@ -1,4 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Reflection;
+using Sims3.Gameplay;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.ActorSystems;
+using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Interactions;
 using SimsOnlineServerHost;
 
 namespace SimsOnline.Presentation
@@ -50,6 +58,7 @@ namespace SimsOnline.Presentation
         // walk.own-search 0 on this client (false in an older shell).
         internal static bool Arm()
         {
+            EnsureClientIsolation(false);
             if (sMissing)
             {
                 return false;
@@ -63,6 +72,7 @@ namespace SimsOnline.Presentation
         internal static int Choose(ulong sim, ulong handle, bool turnOnly, bool mirror, bool hasWaypoints, bool waypointsOnGoal,
             bool hasTypedPaths, bool slotTarget, string noPathWhy)
         {
+            EnsureClientIsolation(false);
             if (sMissing)
             {
                 return Unavailable;
@@ -109,6 +119,7 @@ namespace SimsOnline.Presentation
 
         internal static bool OnRails(ulong sim)
         {
+            EnsureClientIsolation(false);
             if (sMissing)
             {
                 return false;
@@ -154,23 +165,25 @@ namespace SimsOnline.Presentation
             catch (Exception ex) { Failed("reaction", ex); }
         }
 
-        // ";authority=..." for the walk report, or "" when the shell has none.
+        // ";authority=..." for the walk report, plus /isolation counters, or "" when the shell has none.
         internal static string Report()
         {
+            EnsureClientIsolation(false);
+            string extra = ";" + WorldServiceSuppression.Report() + ";isolation=" + IsolationReport();
             if (sMissing)
             {
-                return "";
+                return extra;
             }
 
             try
             {
                 string report = Shell.Report();
-                return string.IsNullOrEmpty(report) ? "" : ";" + report;
+                return (string.IsNullOrEmpty(report) ? "" : ";" + report) + extra;
             }
             catch (Exception ex)
             {
                 Failed("report", ex);
-                return "";
+                return extra;
             }
         }
 
@@ -240,6 +253,341 @@ namespace SimsOnline.Presentation
             }
 
             return start < 0L ? -1L : nowMs - start;
+        }
+
+        // ---- household isolation & world-service suppression ---------------------------------------
+        private const long IsolationSweepIntervalMs = 250L;
+        private static bool sInitialIsolationDone;
+        private static long sLastIsolationSweepMs;
+        private static long sIsolationSweeps;
+        private static long sIsolationLoadedPurged;
+        private static long sIsolationRouteAwayPurged;
+        private static long sIsolationOtherPurged;
+        private static long sIsolationQueueResets;
+        private static long sIsolationErrors;
+        private static string sIsolationLast = "-";
+
+        private static bool sHooksResolved;
+        private static MethodInfo sAuthorityIsOwned;
+        private static FieldInfo sAuthorityServerGroups;
+        private static MethodInfo sPresenterIsPuppet;
+        private static FieldInfo sInteractionFlagsField;
+
+        internal static void ResetIsolation()
+        {
+            sInitialIsolationDone = false;
+            sLastIsolationSweepMs = 0L;
+            WorldServiceSuppression.Reset();
+        }
+
+        internal static string IsolationReport()
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            return "sweeps:" + sIsolationSweeps.ToString(c)
+                + ",loaded:" + sIsolationLoadedPurged.ToString(c)
+                + ",routeAway:" + sIsolationRouteAwayPurged.ToString(c)
+                + ",other:" + sIsolationOtherPurged.ToString(c)
+                + ",resets:" + sIsolationQueueResets.ToString(c)
+                + ",errors:" + sIsolationErrors.ToString(c)
+                + ",last:" + sIsolationLast;
+        }
+
+        internal static void EnsureClientIsolation(bool force)
+        {
+            if (!PresentationApi.PresenterOn())
+            {
+                if (sInitialIsolationDone)
+                {
+                    sInitialIsolationDone = false;
+                    WorldServiceSuppression.Reset();
+                }
+
+                return;
+            }
+
+            WorldServiceSuppression.EnsureClientServicesSuppressed(force);
+
+            long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+            bool initial = !sInitialIsolationDone;
+            if (!force && !initial && (nowMs - sLastIsolationSweepMs) < IsolationSweepIntervalMs)
+            {
+                return;
+            }
+
+            sLastIsolationSweepMs = nowMs;
+            SweepClientBypassInteractions(initial);
+            sInitialIsolationDone = true;
+        }
+
+        private static void SweepClientBypassInteractions(bool fromLoadedSave)
+        {
+            sIsolationSweeps++;
+            ResolveHooks();
+            try
+            {
+                Sim[] sims = Queries.GetObjects<Sim>();
+                if (sims == null || sims.Length == 0)
+                {
+                    return;
+                }
+
+                Household active = Household.ActiveHousehold;
+                ulong activeHouseholdId = active != null ? active.HouseholdId : 0uL;
+                ulong[] serverGroups = ReadServerGroups();
+
+                for (int i = 0; i < sims.Length; i++)
+                {
+                    Sim sim = sims[i];
+                    if (sim == null || sim.HasBeenDestroyed || sim.InteractionQueue == null)
+                    {
+                        continue;
+                    }
+
+                    ulong simId = sim.ObjectId.Value;
+                    bool isOwnedNative = IsOwnedNativeSim(simId);
+                    ulong simHouseholdId = sim.Household != null ? sim.Household.HouseholdId : 0uL;
+                    SweepSimQueue(sim, isOwnedNative, fromLoadedSave, simHouseholdId, activeHouseholdId, serverGroups);
+                }
+            }
+            catch (Exception ex)
+            {
+                // World query or household read failure during teardown must not break the presentation module.
+                sIsolationErrors++;
+                sIsolationLast = "sweep:" + ex.GetType().Name;
+            }
+        }
+
+        private static void SweepSimQueue(
+            Sim sim,
+            bool isOwnedNative,
+            bool fromLoadedSave,
+            ulong simHouseholdId,
+            ulong activeHouseholdId,
+            ulong[] serverGroups)
+        {
+            InteractionQueue queue = sim.InteractionQueue;
+            List<InteractionInstance> candidates = new List<InteractionInstance>();
+            InteractionInstance head = queue.GetHeadInteraction();
+            if (head != null)
+            {
+                candidates.Add(head);
+            }
+
+            InteractionInstance running = queue.RunningInteraction;
+            if (running != null && !candidates.Contains(running))
+            {
+                candidates.Add(running);
+            }
+
+            foreach (InteractionInstance queued in queue.InteractionList)
+            {
+                if (queued != null && !candidates.Contains(queued))
+                {
+                    candidates.Add(queued);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                return;
+            }
+
+            bool purgedAny = false;
+            bool purgedAll = true;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                InteractionInstance inst = candidates[i];
+                string key = InteractionKey(inst);
+                int flags = InteractionFlagsOf(inst);
+                bool serverApplied = IsGroupIn(inst.GroupId, serverGroups);
+                bool purge = ClientHouseholdIsolationGate.ShouldPurgeQueueInteraction(
+                    true, true, isOwnedNative, serverApplied, fromLoadedSave, flags, simHouseholdId, activeHouseholdId, key);
+                if (!purge)
+                {
+                    purgedAll = false;
+                    continue;
+                }
+
+                try
+                {
+                    queue.CancelInteraction(inst.Id);
+                    purgedAny = true;
+                    sIsolationLast = key.Length == 0 ? "-" : key.Replace(';', ',').Replace('|', '/');
+                    if (ClientHouseholdIsolationGate.IsLoadedSaveSleepInteraction(key))
+                    {
+                        sIsolationLoadedPurged++;
+                    }
+                    else if (ClientHouseholdIsolationGate.IsSituationOrIdleRouteAway(key))
+                    {
+                        sIsolationRouteAwayPurged++;
+                    }
+                    else
+                    {
+                        sIsolationOtherPurged++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Cancelling a stale or mid-transition interaction must not abort remaining queue checks.
+                    sIsolationErrors++;
+                    sIsolationLast = "cancel:" + ex.GetType().Name;
+                }
+            }
+
+            // A save-loaded head (such as BedSleep) can stay locked after cancellation when its coroutine's
+            // saved task stack was dropped; reset the queue so it cannot resume or block presentation.
+            if (purgedAny && purgedAll && (queue.Count > 0 || queue.GetCurrentInteraction() != null))
+            {
+                try
+                {
+                    queue.OnReset();
+                    sIsolationQueueResets++;
+                }
+                catch (Exception ex)
+                {
+                    // Queue reset failure on teardown is counted rather than thrown into the walk runner.
+                    sIsolationErrors++;
+                    sIsolationLast = "reset:" + ex.GetType().Name;
+                }
+            }
+        }
+
+        private static void ResolveHooks()
+        {
+            if (sHooksResolved)
+            {
+                return;
+            }
+
+            sHooksResolved = true;
+            try
+            {
+                sInteractionFlagsField = typeof(InteractionInstance).GetField("mFlags", BindingFlags.Instance | BindingFlags.NonPublic);
+                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (asm.GetName().Name != "Sims3GameplaySystems")
+                    {
+                        continue;
+                    }
+
+                    Type auth = asm.GetType("SimsOnline.Hooks.AuthorityHook", false);
+                    if (auth != null)
+                    {
+                        sAuthorityIsOwned = auth.GetMethod("IsOwned", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(ulong) }, null);
+                        sAuthorityServerGroups = auth.GetField("sServerGroups", BindingFlags.NonPublic | BindingFlags.Static);
+                    }
+
+                    Type pres = asm.GetType("SimsOnline.Hooks.PresenterHook", false);
+                    if (pres != null)
+                    {
+                        sPresenterIsPuppet = pres.GetMethod("IsPuppet", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(ulong) }, null);
+                    }
+                    break;
+                }
+            }
+            catch (Exception ex)
+            {
+                // Stock gameplay lacks fork hooks; isolation still runs using conservative puppet rules.
+                sIsolationErrors++;
+                sIsolationLast = "resolve:" + ex.GetType().Name;
+            }
+        }
+
+        private static bool IsOwnedNativeSim(ulong simId)
+        {
+            try
+            {
+                if (sAuthorityIsOwned != null)
+                {
+                    return (bool)sAuthorityIsOwned.Invoke(null, new object[] { simId });
+                }
+
+                if (sPresenterIsPuppet != null)
+                {
+                    return !(bool)sPresenterIsPuppet.Invoke(null, new object[] { simId });
+                }
+            }
+            catch (Exception)
+            {
+                // Fork hook reflection failure falls back to puppet isolation rather than leaking local actions.
+                return false;
+            }
+
+            return false;
+        }
+
+        private static ulong[] ReadServerGroups()
+        {
+            try
+            {
+                if (sAuthorityServerGroups != null)
+                {
+                    return sAuthorityServerGroups.GetValue(null) as ulong[];
+                }
+            }
+            catch (Exception)
+            {
+                // Absent/unreadable server-group ring falls back to empty array (no BedSleep/RouteAway is ever server-grouped).
+                return null;
+            }
+
+            return null;
+        }
+
+        private static bool IsGroupIn(ulong groupId, ulong[] groups)
+        {
+            if (groupId == 0uL || groups == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < groups.Length; i++)
+            {
+                if (groups[i] == groupId)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string InteractionKey(InteractionInstance instance)
+        {
+            if (instance == null)
+            {
+                return "";
+            }
+
+            if (instance.InteractionDefinition != null)
+            {
+                return instance.InteractionDefinition.GetType().FullName ?? "";
+            }
+
+            return instance.GetType().FullName ?? "";
+        }
+
+        private static int InteractionFlagsOf(InteractionInstance instance)
+        {
+            if (instance == null)
+            {
+                return ClientHouseholdIsolationGate.FlagNone;
+            }
+
+            try
+            {
+                if (sInteractionFlagsField != null)
+                {
+                    return Convert.ToInt32(sInteractionFlagsField.GetValue(instance), CultureInfo.InvariantCulture);
+                }
+            }
+            catch (Exception)
+            {
+                // Fallback to public Autonomous property if mFlags cannot be read.
+                return instance.Autonomous ? ClientHouseholdIsolationGate.FlagAutonomous : ClientHouseholdIsolationGate.FlagNone;
+            }
+
+            return instance.Autonomous ? ClientHouseholdIsolationGate.FlagAutonomous : ClientHouseholdIsolationGate.FlagNone;
         }
 
         private static class Shell

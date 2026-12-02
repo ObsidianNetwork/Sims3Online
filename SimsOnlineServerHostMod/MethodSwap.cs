@@ -118,8 +118,7 @@ namespace SimsOnlineServerHost
                 object self = this;
                 Sim sim = self as Sim;
                 LoopIdleCalls++;
-                if (sim != null && !ServerHostMain.IsServerRole && sim.SynchronizationTarget == null
-                    && Sims3.SimIFace.Simulator.CurrentTask != sim.ObjectId)
+                if (ShouldSkipLoopIdle(sim))
                 {
                     LoopIdleSkips++;
                     LoopIdleLast = sim.ObjectId.Value;
@@ -220,41 +219,84 @@ namespace SimsOnlineServerHost
             return GoHomeStub(sim, ownableVehicle, pushAsContinuation, priority, walkStyle, startedCallback, completedCallback, failedCallback);
         }
 
+        // Pure decision helper for LoopIdle guard: only a presenter-owned copy called off the Sim's task skips.
+        internal static bool ShouldSkipLoopIdleDecision(
+            bool hasSim,
+            bool isServerRole,
+            bool hasSyncTarget,
+            bool isSimTask,
+            bool hasPuppetHook,
+            bool isPuppet,
+            bool isActiveActor)
+        {
+            if (!hasSim || isServerRole || hasSyncTarget || isSimTask)
+            {
+                return false;
+            }
+
+            return hasPuppetHook ? isPuppet : !isActiveActor;
+        }
+
+        private static bool ShouldSkipLoopIdle(Sim sim)
+        {
+            if (sim == null || ServerHostMain.IsServerRole || sim.SynchronizationTarget != null
+                || Sims3.SimIFace.Simulator.CurrentTask == sim.ObjectId)
+            {
+                return false;
+            }
+
+            EnsurePuppetResolved();
+            bool hasPuppetHook = sIsPuppet != null;
+            bool isPuppet = hasPuppetHook && IsPuppet(sim.ObjectId.Value);
+            bool isActiveActor = !hasPuppetHook && object.ReferenceEquals(sim, Sim.ActiveActor);
+            return ShouldSkipLoopIdleDecision(true, false, false, false, hasPuppetHook, isPuppet, isActiveActor);
+        }
+
+        private static void EnsurePuppetResolved()
+        {
+            if (sPuppetResolved)
+            {
+                return;
+            }
+
+            sPuppetResolved = true;
+            try
+            {
+                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (asm.GetName().Name != "Sims3GameplaySystems")
+                    {
+                        continue;
+                    }
+
+                    Type hook = asm.GetType("SimsOnline.Hooks.PresenterHook", false);
+                    MethodInfo m = hook == null ? null : hook.GetMethod("IsPuppet", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(ulong) }, null);
+                    if (m != null)
+                    {
+                        sIsPuppet = (IdTest)Delegate.CreateDelegate(typeof(IdTest), m);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Stock or incompatible gameplay assembly: fall back to non-puppet mode without breaking MethodSwap.
+                SwallowedErrors.Note();
+                sIsPuppet = null;
+            }
+        }
+
         // PresenterHook.IsPuppet, resolved on the first call (the fork's type; no fork: never a puppet).
         internal static bool IsPuppet(ulong simId)
         {
-            if (!sPuppetResolved)
-            {
-                sPuppetResolved = true;
-                try
-                {
-                    foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
-                    {
-                        if (asm.GetName().Name != "Sims3GameplaySystems")
-                        {
-                            continue;
-                        }
-
-                        Type hook = asm.GetType("SimsOnline.Hooks.PresenterHook", false);
-                        MethodInfo m = hook == null ? null : hook.GetMethod("IsPuppet", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(ulong) }, null);
-                        if (m != null)
-                        {
-                            sIsPuppet = (IdTest)Delegate.CreateDelegate(typeof(IdTest), m);
-                        }
-                    }
-                }
-                catch (Exception)
-                {
-                    sIsPuppet = null;
-                }
-            }
-
+            EnsurePuppetResolved();
             try
             {
                 return sIsPuppet != null && sIsPuppet(simId);
             }
             catch (Exception)
             {
+                // PresenterHook reflection probe must fail closed (treat as non-puppet).
+                SwallowedErrors.Note();
                 return false;
             }
         }

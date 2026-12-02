@@ -71,12 +71,24 @@ namespace SimsOnlineServerHost
         // Key: the line's first keyFields fields (kind|object|...), so a later change of the same state replaces it.
         internal static void Remember(string line, int keyFields)
         {
+            Remember(line, keyFields, false);
+        }
+
+        internal static void Remember(string line, int keyFields, bool updateInPlace)
+        {
             try
             {
                 string key = KeyOf(line, keyFields);
                 LinkedListNode<KeyValuePair<string, string>> node;
                 if (sByKey.TryGetValue(key, out node))
                 {
+                    if (updateInPlace)
+                    {
+                        node.Value = new KeyValuePair<string, string>(key, line);
+                        Remembered++;
+                        return;
+                    }
+
                     sOrder.Remove(node);
                 }
 
@@ -178,6 +190,7 @@ namespace SimsOnlineServerHost
         // An object that no longer exists: all its state.
         internal static void ForgetObject(ulong id)
         {
+            AudioRecorder.ForgetObjectHandles(id);
             sLastLine.Remove(id.ToString(CultureInfo.InvariantCulture));
             if (sOrder.Count == 0)
             {
@@ -285,9 +298,11 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
+                string[] auFields = kind == "Au" ? line.Split('|') : null;
                 bool relevant = targets == null || kind == "Wl" || kind == "En" || targets.ContainsKey(obj)
                     || (SacsRecorder.Props.ContainsKey(obj) && IsValidObject(obj))
-                    || ((kind == "Vp" || kind == "Vs") && VehicleRecorder.Concerns(obj, targets));
+                    || ((kind == "Vp" || kind == "Vs") && VehicleRecorder.Concerns(obj, targets))
+                    || (auFields != null && AudioSyncProtocol.AnyChildIn(auFields, 0, targets, SacsRecorder.Props));
                 if (!relevant)
                 {
                     continue;
@@ -304,6 +319,11 @@ namespace SimsOnlineServerHost
                 if ((kind == "Vh" || kind == "Vp" || kind == "Vs") && vehicle != 0uL)
                 {
                     SacsRecorder.DescribeSnapshotObject(vehicle, lines, announcedObjects);
+                }
+
+                if (auFields != null)
+                {
+                    SacsRecorder.AnnounceSnapshotAudio(auFields, 0, lines, announcedObjects);
                 }
 
                 lines.Add("0|" + line);
@@ -382,11 +402,17 @@ namespace SimsOnlineServerHost
         }
 
         internal static Dictionary<ulong, bool> LastTargets;
+        private static List<string> sPagedLines;
 
         // Paged like a driver's history: from offset, within maxChars; next = -1 at the end.
         internal static List<string> Page(int offset, int maxChars, out int next)
         {
-            List<string> all = Lines(LastTargets);
+            if (offset <= 0 || sPagedLines == null)
+            {
+                sPagedLines = Lines(LastTargets);
+            }
+
+            List<string> all = sPagedLines;
             List<string> page = new List<string>();
             int chars = 0;
             int i = Math.Max(0, offset);
@@ -402,6 +428,11 @@ namespace SimsOnlineServerHost
             }
 
             next = i < all.Count ? i : -1;
+            if (next < 0)
+            {
+                sPagedLines = null;
+            }
+
             return page;
         }
 

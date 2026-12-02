@@ -89,6 +89,7 @@
     <Compile Include="..\SimsOnlineServerHostMod\Presentation\RouteTaskCensus.cs" Link="Linked\RouteTaskCensus.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\Presentation\WalkTrack.cs" Link="Linked\WalkTrack.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ReplayStateCache.cs" Link="Linked\ReplayStateCache.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\AudioSyncState.cs" Link="Linked\AudioSyncState.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ReplayDriverRecovery.cs" Link="Linked\ReplayDriverRecovery.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\AdoptedStateSnapshot.cs" Link="Linked\AdoptedStateSnapshot.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\RoutedObjectPoseCapture.cs" Link="Linked\RoutedObjectPoseCapture.cs" />

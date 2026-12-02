@@ -19,7 +19,9 @@ PID_ALIVE = stackctl._pid_alive
 
 class Cleanup(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / ".omo")
+        omo = Path(__file__).resolve().parents[1] / ".omo"
+        omo.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=omo)
         self.addCleanup(self.tmp.cleanup)
         self.pid = Path(self.tmp.name) / "client2-ts3.pid"
         self.pid.write_text("103", encoding="utf-8")
@@ -236,11 +238,14 @@ class Cleanup(unittest.TestCase):
 
 
 class ControllerLaunch(unittest.TestCase):
-    def launch(self, platform):
+    def launch(self, platform, current_desktop="Default", env_overrides=None):
+        env_patch = env_overrides if env_overrides is not None else {}
         with (
+            mock.patch.dict(stackctl.os.environ, env_patch),
             mock.patch.object(stackctl.os, "name", platform),
             mock.patch.object(stackctl.os, "makedirs"),
             mock.patch.object(stackctl, "Path"),
+            mock.patch.object(stackctl, "current_windows_desktop", return_value=current_desktop),
             mock.patch.object(stackctl, "launch_fork_census", return_value={"state": "fork"}),
             mock.patch.object(stackctl.fork_census, "write_evidence"),
             mock.patch("builtins.open", mock.mock_open()),
@@ -256,6 +261,8 @@ class ControllerLaunch(unittest.TestCase):
             ),
             mock.patch.object(stackctl.subprocess, "Popen") as process,
         ):
+            if stackctl.WINDOWS_DESKTOP_ENV not in env_patch:
+                stackctl.os.environ.pop(stackctl.WINDOWS_DESKTOP_ENV, None)
             launched = stackctl.launch_controller(
                 ["controller"], "client2", "run/client2.log", "repo", {"EXPLICIT": "value"}
             )
@@ -275,6 +282,58 @@ class ControllerLaunch(unittest.TestCase):
         kwargs = self.launch("posix")
         self.assertTrue(kwargs.get("start_new_session", False))
         self.assertEqual(kwargs.get("creationflags", 0), 0)
+
+    def test_windows_controller_uses_default_desktop_when_on_virtual_desktop(self):
+        with (
+            mock.patch.dict(stackctl.os.environ, {}, clear=False),
+            mock.patch.object(stackctl.os, "name", "nt"),
+            mock.patch.object(stackctl.os, "makedirs"),
+            mock.patch.object(stackctl, "Path"),
+            mock.patch.object(stackctl, "current_windows_desktop", return_value="exebox-QIOSG6H3XW3ED5ONJOIESGC3KJ"),
+            mock.patch.object(stackctl, "launch_fork_census", return_value={"state": "fork"}),
+            mock.patch.object(stackctl.fork_census, "write_evidence"),
+            mock.patch("builtins.open", mock.mock_open()),
+            mock.patch.object(stackctl, "new_role_env", return_value={"SIMSONLINE_ROLE": "server"}),
+            mock.patch.object(stackctl.subprocess, "CREATE_NEW_CONSOLE", 16, create=True),
+            mock.patch.object(stackctl.subprocess, "STARTF_USESHOWWINDOW", 1, create=True),
+            mock.patch.object(stackctl.subprocess, "SW_HIDE", 0, create=True),
+            mock.patch.object(
+                stackctl.subprocess,
+                "STARTUPINFO",
+                side_effect=lambda: SimpleNamespace(dwFlags=0, wShowWindow=None),
+                create=True,
+            ),
+            mock.patch.object(stackctl, "spawn_on_windows_desktop") as spawn_desktop,
+            mock.patch.object(stackctl.subprocess, "Popen") as popen,
+        ):
+            stackctl.os.environ.pop(stackctl.WINDOWS_DESKTOP_ENV, None)
+            launched = stackctl.launch_controller(["server.exe"], "server", "run/server.log", "repo")
+        self.assertIs(launched, spawn_desktop.return_value)
+        popen.assert_not_called()
+        self.assertEqual(spawn_desktop.call_args.kwargs["desktop"], r"WinSta0\Default")
+        self.assertEqual(spawn_desktop.call_args.kwargs["cwd"], "repo")
+        self.assertEqual(spawn_desktop.call_args.kwargs["env"]["SIMSONLINE_ROLE"], "server")
+
+    def test_resolve_windows_desktop_and_cli_flag(self):
+        with mock.patch.dict(stackctl.os.environ, {}, clear=True):
+            self.assertEqual(stackctl.resolve_windows_desktop(None, "exebox-ABC"), r"WinSta0\Default")
+            self.assertIsNone(stackctl.resolve_windows_desktop(None, "Default"))
+            self.assertIsNone(stackctl.resolve_windows_desktop("inherit", "exebox-ABC"))
+            self.assertIsNone(stackctl.resolve_windows_desktop("0", "exebox-ABC"))
+            self.assertEqual(stackctl.resolve_windows_desktop("Default", "Default"), r"WinSta0\Default")
+            self.assertEqual(stackctl.resolve_windows_desktop(r"WinSta0\Default", "Default"), r"WinSta0\Default")
+        with (
+            mock.patch.dict(stackctl.os.environ, {}, clear=False),
+            mock.patch.object(sys, "argv", ["stackctl.py", "launch-server", "--windows-desktop", r"WinSta0\Default"]),
+            mock.patch.object(stackctl, "launch_fork_census", return_value={"state": "fork"}),
+            mock.patch.object(stackctl.fork_census, "write_evidence"),
+            mock.patch.object(stackctl, "cmd_launch", return_value=0) as cmd_launch,
+            mock.patch.object(stackctl, "sync_ts3_pid_files"),
+        ):
+            stackctl.os.environ.pop(stackctl.WINDOWS_DESKTOP_ENV, None)
+            self.assertEqual(stackctl.main(), 0)
+            self.assertEqual(cmd_launch.call_args.args[1].windows_desktop, r"WinSta0\Default")
+            self.assertEqual(stackctl.os.environ.get(stackctl.WINDOWS_DESKTOP_ENV), r"WinSta0\Default")
 
 
 if __name__ == "__main__":

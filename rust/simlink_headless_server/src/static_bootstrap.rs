@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use sim96_kernel_cleanroom::kernel_iface::{LockingPolicy, SlotIndex, SlotReservation, SlotReservationStore};
 use sim96_kernel_cleanroom::live_navigation::{
     Bindings, CellBinding, InputError, PortalBinding, Provenance, Request as NavRequest, Snapshot,
 };
@@ -18,9 +19,10 @@ use sim96_kernel_cleanroom::routing_astar::{
     PATHTYPE_DOOR_PORTAL, PATHTYPE_SIM_PATH,
 };
 use sim96_kernel_cleanroom::runtime_bridge::AuthorityWorld;
+use sim96_kernel_cleanroom::walk_coordination::WalkStepEvent;
 use sim96_kernel_cleanroom::wan_transport::RoleTag;
 use sim96_kernel_cleanroom::wire::PlayerId;
-use sim96_kernel_cleanroom::SimId;
+use sim96_kernel_cleanroom::{ObjectGuid, SimId};
 
 use crate::idmap::IdMap;
 use crate::messages::{self as m, Ack, Command, ErrFrame, RefusalCode};
@@ -179,6 +181,19 @@ fn build_static_nav() -> (SimNav, Vec<u8>, Bindings) {
     (nav, bytes, bindings)
 }
 
+/// How [`StaticBootstrapDriver`] advances coordinated walks after `NavigateAStar`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkExecutionMode {
+    /// Default `DEMO-SB-01` compatibility: steps the walk through `WalkCoordinator`
+    /// until idle (stopping cleanly only if an external slot claim blocks a doorway).
+    #[default]
+    Immediate,
+    /// Progressive tick-by-tick execution on each `poll_routed_events()` pump.
+    Stepped,
+    /// Deterministic lockstep progression driven by `AdvanceWalkTicks`.
+    ManualStep,
+}
+
 /// Deterministic offline [`GameDriver`] backed by an in-memory multi-room `SIMNAV01`
 /// installed into [`AuthorityWorld`]. Never touches disk or spawns `TS3W.exe`.
 pub struct StaticBootstrapDriver {
@@ -193,6 +208,9 @@ pub struct StaticBootstrapDriver {
     request_connection: Option<crate::ConnId>,
     kernel_corr: u64,
     observed_tick: u64,
+    walk_mode: WalkExecutionMode,
+    portal_yields_total: u64,
+    external_slot_claims: BTreeMap<(u64, u32), SlotReservation>,
 }
 
 impl Default for StaticBootstrapDriver {
@@ -250,6 +268,9 @@ impl StaticBootstrapDriver {
             request_connection: None,
             kernel_corr: 0,
             observed_tick: 1,
+            walk_mode: WalkExecutionMode::Immediate,
+            portal_yields_total: 0,
+            external_slot_claims: BTreeMap::new(),
         }
     }
 
@@ -257,6 +278,21 @@ impl StaticBootstrapDriver {
     #[must_use]
     pub fn sim_position_mm(&self, wire_sim: u64) -> Option<[i32; 3]> {
         self.sim_poses.get(&wire_sim).map(|pose| pose.xyz_mm)
+    }
+
+    /// Number of walks currently in flight inside [`WalkCoordinator`].
+    #[must_use]
+    pub fn active_walk_count(&self) -> usize {
+        self.world.walk_coordinator.active_count()
+    }
+
+    /// Current holder of `(object, slot)` in the authoritative slot reservation table.
+    #[must_use]
+    pub fn portal_slot_holder(&self, object: u64, slot: u32) -> Option<u64> {
+        self.world
+            .slots
+            .holder(ObjectGuid(object), SlotIndex(slot))
+            .map(|sim| self.ids.kernel_to_wire(sim).unwrap_or(u64::from(sim.0)))
     }
 
     fn player(&mut self, public: i32) -> Result<PlayerId, RefusalCode> {
@@ -386,7 +422,158 @@ impl StaticBootstrapDriver {
         Err(RefusalCode::RouteFailed)
     }
 
+    fn sim_label(&self, sim: SimId) -> String {
+        self.ids
+            .kernel_to_wire(sim)
+            .map_or_else(|| sim.0.to_string(), |w| w.to_string())
+    }
+
+    fn cell_identity(&self, cell_id: u32) -> (u64, u64, i16) {
+        self.bindings
+            .cells
+            .get(cell_id as usize)
+            .map_or((STATIC_LOT_ID, 0, 0), |b| (b.lot_id, b.room_id, b.level))
+    }
+
+    fn apply_walk_events(&mut self, corr: u64, events: &[WalkStepEvent], emit_progress: bool) {
+        for ev in events {
+            match ev {
+                WalkStepEvent::PortalReserved { sim, door_guid, slots, generation, tick } => {
+                    self.observed_tick = self.observed_tick.max(*tick);
+                    if emit_progress {
+                        let slot_csv = slots
+                            .iter()
+                            .map(|s| s.0.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        self.emit(
+                            corr,
+                            "PortalReserved",
+                            vec![
+                                self.sim_label(*sim),
+                                door_guid.to_string(),
+                                slot_csv,
+                                generation.to_string(),
+                            ],
+                            None,
+                        );
+                    }
+                }
+                WalkStepEvent::PortalReleased { sim, door_guid, slots, tick } => {
+                    self.observed_tick = self.observed_tick.max(*tick);
+                    if emit_progress {
+                        let slot_csv = slots
+                            .iter()
+                            .map(|s| s.0.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        self.emit(
+                            corr,
+                            "PortalReleased",
+                            vec![self.sim_label(*sim), door_guid.to_string(), slot_csv],
+                            None,
+                        );
+                    }
+                }
+                WalkStepEvent::WalkYielded { sim, blocker, door_guid, slot, leg_index, tick } => {
+                    self.observed_tick = self.observed_tick.max(*tick);
+                    self.portal_yields_total += 1;
+                    self.emit(
+                        corr,
+                        "WalkYielded",
+                        vec![
+                            self.sim_label(*sim),
+                            self.sim_label(*blocker),
+                            door_guid.to_string(),
+                            slot.0.to_string(),
+                            leg_index.to_string(),
+                        ],
+                        None,
+                    );
+                }
+                WalkStepEvent::WalkLegAdvanced { sim, corr: ev_corr, leg_index, cell_id, xyz_mm, tick, .. } => {
+                    self.observed_tick = self.observed_tick.max(*tick);
+                    let identity = self.cell_identity(*cell_id);
+                    if let Some(wire_sim) = self.ids.kernel_to_wire(*sim) {
+                        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+                            pose.xyz_mm = *xyz_mm;
+                            pose.identity = identity;
+                        }
+                        if emit_progress {
+                            self.emit(
+                                *ev_corr,
+                                "SimPoseUpdated",
+                                vec![
+                                    wire_sim.to_string(),
+                                    xyz_mm[0].to_string(),
+                                    xyz_mm[1].to_string(),
+                                    xyz_mm[2].to_string(),
+                                    identity.0.to_string(),
+                                    identity.1.to_string(),
+                                    identity.2.to_string(),
+                                    leg_index.to_string(),
+                                ],
+                                None,
+                            );
+                        }
+                    }
+                }
+                WalkStepEvent::WalkCompleted { sim, corr: ev_corr, goal_cell, xyz_mm, tick, yields } => {
+                    self.observed_tick = self.observed_tick.max(*tick);
+                    self.world.plans_served += 1;
+                    let identity = self.cell_identity(*goal_cell);
+                    if let Some(wire_sim) = self.ids.kernel_to_wire(*sim) {
+                        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+                            pose.xyz_mm = *xyz_mm;
+                            pose.identity = identity;
+                        }
+                        if emit_progress {
+                            self.emit(
+                                *ev_corr,
+                                "WalkCompleted",
+                                vec![
+                                    wire_sim.to_string(),
+                                    goal_cell.to_string(),
+                                    xyz_mm[0].to_string(),
+                                    xyz_mm[1].to_string(),
+                                    xyz_mm[2].to_string(),
+                                    yields.to_string(),
+                                ],
+                                None,
+                            );
+                        }
+                    }
+                }
+                WalkStepEvent::WalkCancelled { sim, corr: ev_corr, tick } => {
+                    self.observed_tick = self.observed_tick.max(*tick);
+                    if emit_progress {
+                        self.emit(
+                            *ev_corr,
+                            "WalkCancelled",
+                            vec![self.sim_label(*sim)],
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn release_sim(&mut self, kernel_sim: SimId, corr: u64, requester: Option<crate::ConnId>) {
+        if let Some(events) = self.world.cancel_coordinated_walk(kernel_sim) {
+            let emit_progress = self.walk_mode != WalkExecutionMode::Immediate;
+            self.apply_walk_events(corr, &events, emit_progress);
+        }
+        let held_keys: Vec<_> = self
+            .external_slot_claims
+            .iter()
+            .filter_map(|(key, res)| (res.sim == kernel_sim).then_some(*key))
+            .collect();
+        for key in held_keys {
+            if let Some(res) = self.external_slot_claims.remove(&key) {
+                let _ = self.world.slots.release(res);
+            }
+        }
         let wire_and_owner = self
             .ids
             .kernel_to_wire(kernel_sim)
@@ -681,8 +868,11 @@ impl StaticBootstrapDriver {
             flags,
         };
         self.world.navigate_requests += 1;
-        let pinned = match self.world.plan_navigation(request) {
-            Ok(pinned) => pinned,
+        let (pinned, start_events) = match self
+            .world
+            .start_coordinated_walk(request, current_pose.xyz_mm)
+        {
+            Ok(result) => result,
             Err(error) => {
                 return Ok(refusal_with_text(
                     cmd,
@@ -692,28 +882,11 @@ impl StaticBootstrapDriver {
             }
         };
 
-        let plan = pinned.plan();
-        let snapshot = pinned.snapshot();
-        // Verify every crossed door matches the installed portal bindings.
-        for crossing in &plan.door_crossings {
-            let valid_portal = snapshot.bindings().portals.iter().any(|b| {
-                b.portal_id == crossing.portal_id
-                    && b.object_id == crossing.door_guid
-                    && b.object_id != 0
-            });
-            if !valid_portal {
-                return Ok(refusal_with_text(
-                    cmd,
-                    RefusalCode::RouteFailed,
-                    "missing portal door binding",
-                ));
-            }
-        }
-
-        let boundary = snapshot.graph().boundary_legs(plan);
+        let boundary = pinned.snapshot().graph().boundary_legs(pinned.plan());
         let legs = u32::try_from(boundary.len()).unwrap_or(u32::MAX);
-        let hash = NavGraph::plan_hash(plan);
-        let cost_mm = plan.total_cost_mm;
+        let hash = NavGraph::plan_hash(pinned.plan());
+        let cost_mm = pinned.plan().total_cost_mm;
+        let goal_cell = pinned.plan().goal_cell;
         let mut frames = Vec::with_capacity(boundary.len() + 1);
         frames.push(format!(
             "Rt|{}|{}|{}|{:016x}|{}",
@@ -727,16 +900,9 @@ impl StaticBootstrapDriver {
             ));
         }
 
-        self.observed_tick += 1;
-        self.world.clock.native_tick_cnt = self.observed_tick;
-        self.world.plans_served += 1;
         self.world
             .routes
-            .insert(kernel_sim.0, (plan.goal_cell, legs, cost_mm, hash));
-        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
-            pose.xyz_mm = goal_xyz_mm;
-            pose.identity = goal_identity;
-        }
+            .insert(kernel_sim.0, (goal_cell, legs, cost_mm, hash));
 
         for batch in frames.chunks(crate::presentation::MAX_LINES) {
             let encoded: Vec<_> = batch
@@ -744,6 +910,18 @@ impl StaticBootstrapDriver {
                 .map(|line| m::hex_encode(&format!("0|{line}")))
                 .collect();
             self.emit(cmd.corr, "SimAnimation", vec![m::enc_list(&encoded)], None);
+        }
+
+        let emit_progress = self.walk_mode != WalkExecutionMode::Immediate;
+        self.apply_walk_events(cmd.corr, &start_events, emit_progress);
+        if self.walk_mode == WalkExecutionMode::Immediate {
+            let step_events = self.world.step_coordinated_walks_until_idle(256);
+            let blocked = step_events
+                .iter()
+                .any(|ev| matches!(ev, WalkStepEvent::WalkYielded { .. }));
+            self.apply_walk_events(cmd.corr, &step_events, blocked);
+        } else {
+            self.observed_tick = self.observed_tick.max(self.world.clock.native_tick_cnt);
         }
 
         encode_ack(
@@ -754,6 +932,144 @@ impl StaticBootstrapDriver {
                 format!("cost_mm={cost_mm}"),
                 format!("hash={hash:016x}"),
                 format!("tick={}", self.observed_tick),
+            ],
+        )
+    }
+
+    fn handle_set_walk_mode(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [mode_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let mode = match mode_s.as_str() {
+            "Immediate" => WalkExecutionMode::Immediate,
+            "Stepped" => WalkExecutionMode::Stepped,
+            "ManualStep" => WalkExecutionMode::ManualStep,
+            _ => return Err(RefusalCode::BadLine),
+        };
+        self.walk_mode = mode;
+        if mode == WalkExecutionMode::Immediate && !self.world.walk_coordinator.is_empty() {
+            let events = self.world.step_coordinated_walks_until_idle(256);
+            self.apply_walk_events(cmd.corr, &events, true);
+        }
+        encode_ack(cmd.corr, &cmd.verb, vec![mode_s.clone()])
+    }
+
+    fn handle_advance_walk_ticks(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [count_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let count: usize = parse_field(count_s)?;
+        if count == 0 || count > 1024 {
+            return Err(RefusalCode::BadLine);
+        }
+        for _ in 0..count {
+            let events = self.world.step_coordinated_walks();
+            self.apply_walk_events(cmd.corr, &events, true);
+        }
+        encode_ack(
+            cmd.corr,
+            &cmd.verb,
+            vec![
+                format!("ticks={count}"),
+                format!("active={}", self.world.walk_coordinator.active_count()),
+                format!("yields={}", self.portal_yields_total),
+            ],
+        )
+    }
+
+    fn handle_route_slot_claim(&mut self, cmd: &Command, release: bool) -> Result<Vec<u8>, RefusalCode> {
+        let [sim_s, obj_s, slot_s, gen_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let wire_sim: u64 = parse_field(sim_s)?;
+        let object_id: u64 = parse_field(obj_s)?;
+        let slot_id: u32 = parse_field(slot_s)?;
+        let generation: u32 = parse_field(gen_s)?;
+        let player = self.player(cmd.player_id)?;
+        let Some(kernel_sim) = self.wire_to_existing_kernel(wire_sim) else {
+            return Err(RefusalCode::UnauthorizedClientInsertion);
+        };
+        if self.world.authority.owners.get(&kernel_sim) != Some(&player) {
+            return Err(RefusalCode::UnauthorizedClientInsertion);
+        }
+        let reservation = SlotReservation {
+            sim: kernel_sim,
+            object: ObjectGuid(object_id),
+            slot: SlotIndex(slot_id),
+            policy: LockingPolicy::MustNotHaveKey,
+            generation,
+        };
+        if release {
+            if self.world.slots.release(reservation).is_none() {
+                return Ok(refusal_with_text(
+                    cmd,
+                    RefusalCode::SlotAlreadyReserved,
+                    "slot not held by sim/generation",
+                ));
+            }
+            self.external_slot_claims.remove(&(object_id, slot_id));
+            if self.walk_mode == WalkExecutionMode::Immediate && !self.world.walk_coordinator.is_empty() {
+                let events = self.world.step_coordinated_walks_until_idle(256);
+                self.apply_walk_events(cmd.corr, &events, true);
+            }
+            return encode_ack(
+                cmd.corr,
+                &cmd.verb,
+                vec![
+                    wire_sim.to_string(),
+                    object_id.to_string(),
+                    slot_id.to_string(),
+                    format!("tick={}", self.observed_tick),
+                ],
+            );
+        }
+        match self.world.slots.reserve(reservation) {
+            Ok(()) => {
+                self.external_slot_claims
+                    .insert((object_id, slot_id), reservation);
+                encode_ack(
+                    cmd.corr,
+                    &cmd.verb,
+                    vec![
+                        wire_sim.to_string(),
+                        object_id.to_string(),
+                        slot_id.to_string(),
+                        format!("tick={}", self.observed_tick),
+                    ],
+                )
+            }
+            Err(holder) => Ok(refusal_with_text(
+                cmd,
+                RefusalCode::SlotAlreadyReserved,
+                &self.sim_label(holder),
+            )),
+        }
+    }
+
+    fn handle_query_sim_pose(&self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [sim_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let wire_sim: u64 = parse_field(sim_s)?;
+        let pose = self
+            .sim_poses
+            .get(&wire_sim)
+            .ok_or(RefusalCode::SimNotFound)?;
+        let active = self
+            .wire_to_existing_kernel(wire_sim)
+            .is_some_and(|k| self.world.walk_coordinator.active_walk(k).is_some());
+        encode_ack(
+            cmd.corr,
+            &cmd.verb,
+            vec![
+                wire_sim.to_string(),
+                pose.xyz_mm[0].to_string(),
+                pose.xyz_mm[1].to_string(),
+                pose.xyz_mm[2].to_string(),
+                pose.identity.0.to_string(),
+                pose.identity.1.to_string(),
+                pose.identity.2.to_string(),
+                format!("active={}", u8::from(active)),
             ],
         )
     }
@@ -780,6 +1096,11 @@ impl StaticBootstrapDriver {
                 encode_ack(cmd.corr, &cmd.verb, Vec::new())
             }
             "NavigateAStar" => self.handle_navigate_astar(cmd),
+            "SetWalkExecutionMode" => self.handle_set_walk_mode(cmd),
+            "AdvanceWalkTicks" => self.handle_advance_walk_ticks(cmd),
+            "RouteSlotClaim" => self.handle_route_slot_claim(cmd, false),
+            "RouteSlotRelease" => self.handle_route_slot_claim(cmd, true),
+            "QuerySimPose" => self.handle_query_sim_pose(cmd),
             verb if crate::bridge_driver::PUBLIC_VERBS
                 .iter()
                 .any(|(known, _)| *known == verb) =>
@@ -811,6 +1132,10 @@ impl GameDriver for StaticBootstrapDriver {
     }
 
     fn poll_routed_events(&mut self) -> Result<Vec<RoutedEvent>, DriverError> {
+        if self.walk_mode == WalkExecutionMode::Stepped && !self.world.walk_coordinator.is_empty() {
+            let events = self.world.step_coordinated_walks();
+            self.apply_walk_events(0, &events, true);
+        }
         Ok(std::mem::take(&mut self.pending_events))
     }
 
@@ -852,13 +1177,15 @@ impl GameDriver for StaticBootstrapDriver {
 
     fn routing_state(&self) -> Option<String> {
         Some(format!(
-            "navigate_requests={}|plans_served={}|native_oracle_owned={}|road_place_requests={}|road_place_served={}|road_load_failures={}",
+            "navigate_requests={}|plans_served={}|native_oracle_owned={}|road_place_requests={}|road_place_served={}|road_load_failures={}|active_walks={}|portal_yields={}",
             self.world.navigate_requests,
             self.world.plans_served,
             self.world.native_oracle_owned_text(),
             self.world.road_place_requests,
             self.world.road_place_served,
-            self.world.road_load_failures
+            self.world.road_load_failures,
+            self.world.walk_coordinator.active_count(),
+            self.portal_yields_total
         ))
     }
 

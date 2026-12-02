@@ -387,3 +387,167 @@ fn static_bootstrap_cli_binary_runs_walk_with_zero_simnav_writes() {
     }
     assert_eq!(count_simnav_files(&temp.0), 0, "no .simnav files may be written to disk");
 }
+
+#[test]
+fn static_bootstrap_two_sims_simultaneous_doorway_coordination_and_pose_advancement() {
+    let server = static_server();
+    let mut c1 = common::Peer::connect(&server);
+    let mut c2 = common::Peer::connect(&server);
+
+    assert!(c1.exchange(&format!("CMD|1|JoinSession|1|1|{}|~", hex_encode("Alice"))).starts_with("ACK|1|JoinSession|"));
+    assert!(c2.exchange(&format!("CMD|1|JoinSession|1|2|{}|~", hex_encode("Bob"))).starts_with("ACK|1|JoinSession|"));
+    assert_eq!(c1.exchange("CMD|2|SetClientRole|2|1|Server"), "ACK|2|SetClientRole");
+    assert_eq!(c2.exchange("CMD|2|SetClientRole|2|2|Client"), "ACK|2|SetClientRole");
+    assert_eq!(c1.exchange(&format!("CMD|3|ClaimSim|3|1|{DEFAULT_ACTOR_ALICE}")), format!("ACK|3|ClaimSim|{DEFAULT_ACTOR_ALICE}"));
+    assert_eq!(c2.exchange(&format!("CMD|3|ClaimSim|3|2|{DEFAULT_ACTOR_BOB}")), format!("ACK|3|ClaimSim|{DEFAULT_ACTOR_BOB}"));
+
+    assert_eq!(c1.exchange("CMD|4|SetWalkExecutionMode|4|1|ManualStep"), "ACK|4|SetWalkExecutionMode|ManualStep");
+
+    // Start two simultaneous walks crossing Door 7001: Alice cell 0 -> cell 5, Bob cell 1 -> cell 4.
+    assert!(c1.exchange(&format!("CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|5|0")).starts_with("ACK|5|NavigateAStar|legs=10|"));
+    assert!(c2.exchange(&format!("CMD|4|NavigateAStar|4|2|{DEFAULT_ACTOR_BOB}|4|0")).starts_with("ACK|4|NavigateAStar|legs=8|"));
+
+    // Neither Sim teleported to goal at NavigateAStar time; both are active at their starting cells.
+    assert_eq!(
+        c1.exchange(&format!("CMD|6|QuerySimPose|6|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|6|QuerySimPose|{DEFAULT_ACTOR_ALICE}|1000|0|1000|100|0|0|active=1")
+    );
+    assert_eq!(
+        c2.exchange(&format!("CMD|5|QuerySimPose|5|2|{DEFAULT_ACTOR_BOB}")),
+        format!("ACK|5|QuerySimPose|{DEFAULT_ACTOR_BOB}|3000|0|1000|100|0|0|active=1")
+    );
+
+    // Tick 1: Alice cell 0 -> cell 1, Bob Approaches Door 7001 (center 4000 mm, destination cell 2 -> room 1).
+    assert_eq!(c1.exchange("CMD|7|AdvanceWalkTicks|7|1|1"), "ACK|7|AdvanceWalkTicks|ticks=1|active=2|yields=0");
+    assert_eq!(
+        c1.exchange(&format!("CMD|8|QuerySimPose|8|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|8|QuerySimPose|{DEFAULT_ACTOR_ALICE}|3000|0|1000|100|0|0|active=1")
+    );
+    assert_eq!(
+        c2.exchange(&format!("CMD|6|QuerySimPose|6|2|{DEFAULT_ACTOR_BOB}")),
+        format!("ACK|6|QuerySimPose|{DEFAULT_ACTOR_BOB}|4000|0|1000|100|1|0|active=1")
+    );
+
+    // Tick 2: Alice Approaches Door 7001, Bob reserves Door 7001 and crosses Through.
+    assert_eq!(c1.exchange("CMD|9|AdvanceWalkTicks|9|1|1"), "ACK|9|AdvanceWalkTicks|ticks=1|active=2|yields=0");
+    let (_, res_bob) = read_until_event_kind(&mut c1, "PortalReserved");
+    assert_eq!(res_bob[0], DEFAULT_ACTOR_BOB.to_string());
+    assert_eq!(res_bob[1], "7001");
+
+    // Tick 3: Alice tries Through Door 7001 while Bob still holds it -> deterministic yield!
+    // Bob completes Exit Door 7001 on the same tick and releases Door 7001.
+    assert_eq!(c1.exchange("CMD|10|AdvanceWalkTicks|10|1|1"), "ACK|10|AdvanceWalkTicks|ticks=1|active=2|yields=1");
+    let (_, yield_ev) = read_until_event_kind(&mut c1, "WalkYielded");
+    assert_eq!(yield_ev[0], DEFAULT_ACTOR_ALICE.to_string());
+    assert_eq!(yield_ev[1], DEFAULT_ACTOR_BOB.to_string());
+    assert_eq!(yield_ev[2], "7001");
+    let (_, rel_bob) = read_until_event_kind(&mut c1, "PortalReleased");
+    assert_eq!(rel_bob[0], DEFAULT_ACTOR_BOB.to_string());
+    assert_eq!(rel_bob[1], "7001");
+    // Alice held position at the Door 7001 threshold while yielding.
+    assert_eq!(
+        c1.exchange(&format!("CMD|11|QuerySimPose|11|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|11|QuerySimPose|{DEFAULT_ACTOR_ALICE}|4000|0|1000|100|1|0|active=1")
+    );
+
+    // Tick 4: Alice acquires Door 7001 and crosses Through.
+    assert_eq!(c1.exchange("CMD|12|AdvanceWalkTicks|12|1|1"), "ACK|12|AdvanceWalkTicks|ticks=1|active=2|yields=1");
+    let (_, res_alice) = read_until_event_kind(&mut c1, "PortalReserved");
+    assert_eq!(res_alice[0], DEFAULT_ACTOR_ALICE.to_string());
+    assert_eq!(res_alice[1], "7001");
+
+    // Finish both walks.
+    assert_eq!(c1.exchange("CMD|13|AdvanceWalkTicks|13|1|10"), "ACK|13|AdvanceWalkTicks|ticks=10|active=0|yields=1");
+    assert_eq!(
+        c1.exchange(&format!("CMD|14|QuerySimPose|14|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|14|QuerySimPose|{DEFAULT_ACTOR_ALICE}|11000|0|1000|100|2|0|active=0")
+    );
+    assert_eq!(
+        c2.exchange(&format!("CMD|7|QuerySimPose|7|2|{DEFAULT_ACTOR_BOB}")),
+        format!("ACK|7|QuerySimPose|{DEFAULT_ACTOR_BOB}|9000|0|1000|100|2|0|active=0")
+    );
+
+    let state = admin_query(server.admin_addr().unwrap(), "FRONT_DOOR_STATE");
+    assert!(state.contains("active_walks=0|portal_yields=1"), "{state}");
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn static_bootstrap_external_portal_slot_claim_blocks_walk_until_released() {
+    let server = static_server();
+    let mut c1 = common::Peer::connect(&server);
+    let mut c2 = common::Peer::connect(&server);
+
+    assert!(c1.exchange(&format!("CMD|1|JoinSession|1|1|{}|~", hex_encode("Alice"))).starts_with("ACK|1|JoinSession|"));
+    assert!(c2.exchange(&format!("CMD|1|JoinSession|1|2|{}|~", hex_encode("Bob"))).starts_with("ACK|1|JoinSession|"));
+    assert_eq!(c1.exchange(&format!("CMD|2|ClaimSim|2|1|{DEFAULT_ACTOR_ALICE}")), format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_ALICE}"));
+    assert_eq!(c2.exchange(&format!("CMD|2|ClaimSim|2|2|{DEFAULT_ACTOR_BOB}")), format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_BOB}"));
+
+    // Bob reserves Door 7001 slot 1 externally.
+    let claim = c2.exchange(&format!("CMD|3|RouteSlotClaim|3|2|{DEFAULT_ACTOR_BOB}|7001|1|1"));
+    assert!(claim.starts_with(&format!("ACK|3|RouteSlotClaim|{DEFAULT_ACTOR_BOB}|7001|1|")), "{claim}");
+
+    // Alice tries to claim the same slot and is refused SlotAlreadyReserved.
+    let conflict = c1.exchange(&format!("CMD|3|RouteSlotClaim|3|1|{DEFAULT_ACTOR_ALICE}|7001|1|1"));
+    assert!(conflict.starts_with("ERR|3|SlotAlreadyReserved|RouteSlotClaim|"), "{conflict}");
+
+    // Alice walks in Immediate mode: she advances up to Door 7001 center and yields without teleporting!
+    assert!(c1.exchange(&format!("CMD|4|NavigateAStar|4|1|{DEFAULT_ACTOR_ALICE}|5|0")).starts_with("ACK|4|NavigateAStar|legs=10|"));
+    let (_, yield_ev) = read_until_event_kind(&mut c1, "WalkYielded");
+    assert_eq!(yield_ev[0], DEFAULT_ACTOR_ALICE.to_string());
+    assert_eq!(yield_ev[1], DEFAULT_ACTOR_BOB.to_string());
+    assert_eq!(yield_ev[2], "7001");
+    assert_eq!(
+        c1.exchange(&format!("CMD|5|QuerySimPose|5|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|5|QuerySimPose|{DEFAULT_ACTOR_ALICE}|4000|0|1000|100|1|0|active=1")
+    );
+
+    // Bob releases slot 1; Alice completes automatically to cell 5!
+    let release = c2.exchange(&format!("CMD|4|RouteSlotRelease|4|2|{DEFAULT_ACTOR_BOB}|7001|1|1"));
+    assert!(release.starts_with(&format!("ACK|4|RouteSlotRelease|{DEFAULT_ACTOR_BOB}|7001|1|")), "{release}");
+    let (_, done_ev) = read_until_event_kind(&mut c1, "WalkCompleted");
+    assert_eq!(done_ev[0], DEFAULT_ACTOR_ALICE.to_string());
+    assert_eq!(done_ev[1], "5");
+    assert_eq!(
+        c1.exchange(&format!("CMD|6|QuerySimPose|6|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|6|QuerySimPose|{DEFAULT_ACTOR_ALICE}|11000|0|1000|100|2|0|active=0")
+    );
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn static_bootstrap_stepped_mode_advances_two_sims_on_pump_ticks() {
+    let server = static_server();
+    let mut c1 = common::Peer::connect(&server);
+    let mut c2 = common::Peer::connect(&server);
+
+    assert!(c1.exchange(&format!("CMD|1|JoinSession|1|1|{}|~", hex_encode("Alice"))).starts_with("ACK|1|JoinSession|"));
+    assert!(c2.exchange(&format!("CMD|1|JoinSession|1|2|{}|~", hex_encode("Bob"))).starts_with("ACK|1|JoinSession|"));
+    assert_eq!(c1.exchange(&format!("CMD|2|ClaimSim|2|1|{DEFAULT_ACTOR_ALICE}")), format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_ALICE}"));
+    assert_eq!(c2.exchange(&format!("CMD|2|ClaimSim|2|2|{DEFAULT_ACTOR_BOB}")), format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_BOB}"));
+    assert_eq!(c1.exchange("CMD|3|SetWalkExecutionMode|3|1|Stepped"), "ACK|3|SetWalkExecutionMode|Stepped");
+
+    assert!(c1.exchange(&format!("CMD|4|NavigateAStar|4|1|{DEFAULT_ACTOR_ALICE}|5|0")).starts_with("ACK|4|NavigateAStar|legs=10|"));
+    assert!(c2.exchange(&format!("CMD|3|NavigateAStar|3|2|{DEFAULT_ACTOR_BOB}|4|0")).starts_with("ACK|3|NavigateAStar|legs=8|"));
+
+    let mut completed = Vec::new();
+    while completed.len() < 2 {
+        let (_, fields) = read_until_event_kind(&mut c1, "WalkCompleted");
+        completed.push(fields[0].clone());
+    }
+    completed.sort();
+    assert_eq!(
+        completed,
+        vec![DEFAULT_ACTOR_ALICE.to_string(), DEFAULT_ACTOR_BOB.to_string()]
+    );
+    assert_eq!(
+        c1.exchange(&format!("CMD|5|QuerySimPose|5|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|5|QuerySimPose|{DEFAULT_ACTOR_ALICE}|11000|0|1000|100|2|0|active=0")
+    );
+    assert_eq!(
+        c2.exchange(&format!("CMD|4|QuerySimPose|4|2|{DEFAULT_ACTOR_BOB}")),
+        format!("ACK|4|QuerySimPose|{DEFAULT_ACTOR_BOB}|9000|0|1000|100|2|0|active=0")
+    );
+    server.shutdown().unwrap();
+}

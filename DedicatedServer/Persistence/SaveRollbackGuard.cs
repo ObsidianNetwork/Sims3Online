@@ -125,6 +125,7 @@ public static class SaveRollbackGuard
             return false;
         }
 
+        LastGoodSave.ClearReadOnlyAttributes(old);
         Directory.Move(old, target);
         return true;
     }
@@ -208,6 +209,7 @@ public static class SaveRollbackGuard
             bool movedExisting = false;
             if (Directory.Exists(target))
             {
+                LastGoodSave.ClearReadOnlyAttributes(target);
                 Directory.Move(target, old);
                 movedExisting = true;
             }
@@ -284,6 +286,7 @@ public static class SaveRollbackGuard
         if (saveFiles != null)
         {
             aside = UniqueBrokenFolderPath(canonical, now);
+            LastGoodSave.ClearReadOnlyAttributes(canonical);
             Directory.Move(canonical, aside);
         }
 
@@ -440,13 +443,7 @@ public static class SaveRollbackGuard
     private static List<WorldSaveFile> ReadTopLevelFiles(string folder) =>
         Directory.GetFiles(folder).Select(p => new WorldSaveFile(Path.GetFileName(p), File.ReadAllBytes(p))).ToList();
 
-    private static void DeleteIfPresent(string folder)
-    {
-        if (Directory.Exists(folder))
-        {
-            Directory.Delete(folder, recursive: true);
-        }
-    }
+    private static void DeleteIfPresent(string folder) => LastGoodSave.DeleteIfPresent(folder);
 
     private static string Sha256(ReadOnlySpan<byte> data) =>
         Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();

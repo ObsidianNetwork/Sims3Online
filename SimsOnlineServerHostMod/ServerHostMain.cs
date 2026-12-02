@@ -1532,6 +1532,14 @@ namespace SimsOnlineServerHost
                 SendLine(BridgeCodec.Error(command.CorrelationId, "SAVE_GAME requires a non-empty save name."));
                 return;
             }
+            saveName = saveName.Trim();
+            if (saveName.IndexOf("..", StringComparison.Ordinal) >= 0
+                || saveName.IndexOf('/') >= 0
+                || saveName.IndexOf('\\') >= 0)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "SAVE_GAME rejected unsafe save name: " + saveName));
+                return;
+            }
             OptionsModel optionsModel = Responder.Instance.OptionsModel as OptionsModel;
             if (optionsModel == null)
             {
@@ -1548,7 +1556,7 @@ namespace SimsOnlineServerHost
 
             // Saving the loaded save: use its own id ("Name.sims3"), as the game's Save does (OptionsModel.SaveGame).
             // CreateLoadSaveFileInfo("Name") writes the folder "Name" instead, which the next load of "Name.sims3"
-            // never sees (cold-test-075).
+            // never sees (cold-test-075). For save-as targets (such as checkpoint slots), CurrentSaveIdFor ensures ".sims3".
             saveName = CurrentSaveIdFor(saveName);
             LoadSaveFileInfo saveInfo = LoadSaveManager.CreateLoadSaveFileInfo(saveName);
             if (saveInfo == null)
@@ -2634,7 +2642,7 @@ namespace SimsOnlineServerHost
             return saveName + ".sims3";
         }
 
-        // The loaded save's id when saveName names it (with or without ".sims3"); otherwise saveName (a save-as).
+        // The loaded save's id when saveName names it (with or without ".sims3"); otherwise EnsureSims3Extension(saveName) (a save-as).
         private static string CurrentSaveIdFor(string saveName)
         {
             string id = CurrentSaveId();
@@ -2643,7 +2651,7 @@ namespace SimsOnlineServerHost
                 return id;
             }
 
-            return saveName;
+            return EnsureSims3Extension(saveName);
         }
 
         // The loaded save's id ("Name.sims3"), or null when the game has none or cannot say.

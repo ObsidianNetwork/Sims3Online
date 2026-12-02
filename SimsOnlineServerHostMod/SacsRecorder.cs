@@ -1075,6 +1075,22 @@ namespace SimsOnlineServerHost
             chars += line.Length + 1;
         }
 
+        internal static void AnnounceSnapshotAudio(string[] f, int kindIndex, List<string> lines, Dictionary<ulong, bool> seenObjects)
+        {
+            if (DescribeObject == null || f == null || lines == null)
+            {
+                return;
+            }
+
+            List<ulong> ids = new List<ulong>(4);
+            AudioSyncProtocol.CollectAnnouncedObjects(f, kindIndex, ids);
+            int dummyChars = 0;
+            for (int i = 0; i < ids.Count; i++)
+            {
+                AnnounceObject(ids[i], lines, ref dummyChars, true, false, seenObjects);
+            }
+        }
+
         // A Cv line concerns a client when any member is one of its targets, not only the pair's first (lower id): a Sim
         // just out of a rabbit hole is no target yet while its partner is, and an unchanged conversation is not sent again
         // (conv-client-cancel, run 20261031-173532: client 1 never got Iliana-Jennifer).
@@ -1275,11 +1291,20 @@ namespace SimsOnlineServerHost
                     AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
             }
-            else if ((kind == "An" || kind == "Wd" || kind == "Ob" || kind == "Au") && f.Length > 3)
+            else if ((kind == "An" || kind == "Wd" || kind == "Ob") && f.Length > 3)
             {
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
                     AnnounceObject(id, lines, ref chars, always, false, seenObjects);
+                }
+            }
+            else if (kind == "Au" && f.Length > 3)
+            {
+                List<ulong> ids = new List<ulong>(4);
+                AudioSyncProtocol.CollectAnnouncedObjects(f, 1, ids);
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    AnnounceObject(ids[i], lines, ref chars, always, false, seenObjects);
                 }
             }
             else if (kind == "Vx" && f.Length > 4)

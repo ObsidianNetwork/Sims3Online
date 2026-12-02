@@ -1,4 +1,4 @@
-"""One-command zero-TS3W static-bootstrap headless walk demo and self-test runner."""
+"""One-command zero-TS3W static-bootstrap headless walk demo and LAN host runner."""
 
 from __future__ import annotations
 
@@ -15,9 +15,18 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CARGO_MANIFEST = REPO_ROOT / "rust" / "simlink_headless_server" / "Cargo.toml"
+DEFAULT_ADMIN_ENDPOINT = ("127.0.0.1", 34029)
 DEFAULT_ACTOR_ALICE = 1001
 DEFAULT_ACTOR_BOB = 1002
 DOOR_PATH_TYPE = "2147483648"
+
+
+class CliInputError(ValueError):
+    """Invalid CLI option combination or endpoint format."""
+
+
+def _parse_int_or_raw(value: str) -> int | str:
+    return int(value) if value.isdigit() else value
 
 
 def _hex_encode(text: str) -> str:
@@ -65,6 +74,101 @@ def parse_admin_metrics(report: str) -> dict[str, str]:
                 key, val = token.split("=", 1)
                 metrics[key] = val
     return metrics
+
+
+def parse_front_door_report(report: str) -> dict[str, object]:
+    """Parse client rows and aggregate metrics from FRONT_DOOR_STATE."""
+    clients: list[dict[str, str]] = []
+    for line in report.splitlines():
+        parts = line.split("|")
+        if len(parts) >= 2 and parts[0] == "client":
+            entry: dict[str, str] = {"player_id": parts[1]}
+            for token in parts[2:]:
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    entry[k] = v
+            clients.append(entry)
+    return {"clients": clients, "metrics": parse_admin_metrics(report)}
+
+
+def parse_host_port(endpoint: str, *, allow_zero_port: bool = True) -> tuple[str, int]:
+    """Parse `<host>:<port>` (including bracketed IPv6) with explicit validation."""
+    text = endpoint.strip()
+    if not text:
+        raise ValueError("endpoint cannot be empty")
+    if ":" not in text:
+        raise ValueError(f"endpoint {endpoint!r} must be in <host>:<port> form")
+    host, port_s = text.rsplit(":", 1)
+    host = host.strip("[]")
+    if not host:
+        raise ValueError(f"endpoint {endpoint!r} is missing a host")
+    try:
+        port = int(port_s)
+    except ValueError as err:
+        raise ValueError(f"endpoint {endpoint!r} has non-numeric port") from err
+    min_port = 0 if allow_zero_port else 1
+    if not (min_port <= port <= 65535):
+        raise ValueError(f"endpoint port {port} out of range {min_port}..65535")
+    return host, port
+
+
+def parse_connect_target(value: str) -> tuple[str, int | None]:
+    """Parse `--connect-host` as `<host>` or `<host>:<port>`."""
+    text = value.strip()
+    if not text:
+        raise ValueError("--connect-host cannot be empty")
+    if text.startswith("["):
+        if "]:" in text:
+            host, port = parse_host_port(text, allow_zero_port=False)
+            return host, port
+        return text.strip("[]"), None
+    if text.count(":") == 1:
+        host, port = parse_host_port(text, allow_zero_port=False)
+        return host, port
+    return text, None
+
+
+def is_loopback_host(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def detect_lan_ipv4() -> str:
+    """Best-effort local LAN IPv4 discovery without sending packets."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("10.255.255.255", 1))
+            addr = sock.getsockname()[0]
+            if addr and not addr.startswith("127."):
+                return addr
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def resolve_connect_endpoint(
+    public_ep: tuple[str, int],
+    connect_host: str | None = None,
+) -> tuple[str, int]:
+    """Choose the reachable `(host, port)` clients should dial."""
+    if connect_host:
+        host, port = parse_connect_target(connect_host)
+        return (host, port if port is not None else public_ep[1])
+    if public_ep[0] in ("0.0.0.0", "::", "*"):
+        return (detect_lan_ipv4(), public_ep[1])
+    return public_ep
+
+
+def format_lan_join_hints(connect_ep: tuple[str, int]) -> dict[str, str]:
+    """Build exact LAN connect commands for Windows TS3W.exe / SimsOnline.Client."""
+    endpoint = f"{connect_ep[0]}:{connect_ep[1]}"
+    return {
+        "endpoint": endpoint,
+        "tester_kit_join": f'.\\join.ps1 -Server "{endpoint}" -Wire line -Player 2 -Sim "{DEFAULT_ACTOR_BOB}"',
+        "dotnet_client": (
+            f"dotnet run --project SimsOnline.Client -- --endpoint {endpoint} "
+            "--player 2 --display LanTester --wire line"
+        ),
+    }
 
 
 @dataclass
@@ -184,9 +288,9 @@ def find_or_build_binary(explicit: Path | None) -> Path:
     raise FileNotFoundError("built binary not found in expected target directory")
 
 
-def query_admin(host: str, port: int, cmd: str) -> dict[str, object]:
-    with socket.create_connection((host, port), timeout=5.0) as sock:
-        sock.settimeout(5.0)
+def query_admin(host: str, port: int, cmd: str, timeout: float = 5.0) -> dict[str, object]:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
         sock.sendall((cmd + "\n").encode("utf-8"))
         buf = bytearray()
         while True:
@@ -200,8 +304,164 @@ def query_admin(host: str, port: int, cmd: str) -> dict[str, object]:
             buf.extend(chunk)
 
 
-def run_demo(binary: Path | None = None, timeout: float = 15.0) -> dict[str, object]:
-    """Launch simlink_headless_server --static-bootstrap and run a 2-client multi-room walk."""
+def query_status(admin_host: str, admin_port: int, timeout: float = 5.0) -> dict[str, object]:
+    """Query a running simlink_headless_server's loopback admin socket."""
+    try:
+        front_door = query_admin(admin_host, admin_port, "FRONT_DOOR_STATE", timeout=timeout)
+        presentation = query_admin(admin_host, admin_port, "PRESENTATION_SENT", timeout=timeout)
+    except OSError as err:
+        return {
+            "passed": False,
+            "reachable": False,
+            "admin_endpoint": f"{admin_host}:{admin_port}",
+            "error": str(err),
+        }
+    report_text = str(front_door.get("report", ""))
+    parsed = parse_front_door_report(report_text)
+    return {
+        "passed": front_door.get("accepted") is True,
+        "reachable": True,
+        "admin_endpoint": f"{admin_host}:{admin_port}",
+        "clients": parsed["clients"],
+        "metrics": parsed["metrics"],
+        "presentation": presentation.get("report"),
+        "front_door_raw": report_text,
+    }
+
+
+def _verify_client_sessions(
+    connect_ep: tuple[str, int],
+    client_count: int,
+    timeout: float,
+) -> dict[str, object]:
+    if client_count < 1:
+        raise ValueError("--clients must be >= 1 for verification")
+    peers = [LineClient.connect(*connect_ep, timeout=timeout) for _ in range(client_count)]
+    try:
+        c1 = peers[0]
+        assert c1.exchange("CMD|1|RequestWorld|1|1") == "ACK|1|RequestWorld"
+        world_fields, _ = c1.next_event("WorldFile", time.monotonic() + timeout)
+        bulk_line = c1.read_line()
+        bulk_parts = bulk_line.split("|")
+        if len(bulk_parts) != 5 or bulk_parts[0] != "BULK":
+            raise AssertionError(f"unexpected bulk frame: {bulk_line!r}")
+        world_meta = base64.b64decode(bulk_parts[4]).decode("utf-8")
+        if "mode=static-bootstrap" not in world_meta:
+            raise AssertionError(f"unexpected world meta: {world_meta!r}")
+
+        for idx, peer in enumerate(peers):
+            player_id = idx + 1
+            corr = 2 if idx == 0 else 1
+            name = "AlicePlayer" if idx == 0 else f"LanPeer{player_id}"
+            ack = peer.exchange(f"CMD|{corr}|JoinSession|{corr}|{player_id}|{_hex_encode(name)}|~")
+            if not ack.startswith(f"ACK|{corr}|JoinSession|"):
+                raise AssertionError(f"join failed for player {player_id}: {ack!r}")
+            role = "Server" if idx == 0 else "Client"
+            assert peer.exchange(f"CMD|{corr + 1}|SetClientRole|{corr + 1}|{player_id}|{role}") == f"ACK|{corr + 1}|SetClientRole"
+
+        assert c1.exchange(f"CMD|4|ClaimSim|4|1|{DEFAULT_ACTOR_ALICE}") == f"ACK|4|ClaimSim|{DEFAULT_ACTOR_ALICE}"
+        if client_count >= 2:
+            assert peers[1].exchange(f"CMD|3|ClaimSim|3|2|{DEFAULT_ACTOR_BOB}") == f"ACK|3|ClaimSim|{DEFAULT_ACTOR_BOB}"
+
+        walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|5|0")
+        if not walk1_ack.startswith("ACK|5|NavigateAStar|legs=10|"):
+            raise AssertionError(f"unexpected walk1 ACK: {walk1_ack!r}")
+        anim1_list = [parse_sim_animation(p.next_event("SimAnimation", time.monotonic() + timeout)[0]) for p in peers]
+        lines1_c1 = anim1_list[0]
+        for other_lines in anim1_list[1:]:
+            if other_lines != lines1_c1:
+                raise AssertionError("broadcast mismatch between clients on walk 1")
+        waypoints1 = [parse_vp_rt(line) for line in lines1_c1[1:]]
+        door_legs = sum(1 for wp in waypoints1 if wp["path_type"] == DOOR_PATH_TYPE)
+        if door_legs != 2:
+            raise AssertionError(f"expected 2 door Through legs, got {door_legs}")
+
+        walk2_ack = c1.exchange(f"CMD|6|NavigateAStar|6|1|{DEFAULT_ACTOR_ALICE}|1000|0|1000|0")
+        if not walk2_ack.startswith("ACK|6|NavigateAStar|legs=10|"):
+            raise AssertionError(f"unexpected walk2 ACK: {walk2_ack!r}")
+        anim2_list = [parse_sim_animation(p.next_event("SimAnimation", time.monotonic() + timeout)[0]) for p in peers]
+        lines2_c1 = anim2_list[0]
+        for other_lines in anim2_list[1:]:
+            if other_lines != lines2_c1:
+                raise AssertionError("broadcast mismatch between clients on walk 2")
+        waypoints2 = [parse_vp_rt(line) for line in lines2_c1[1:]]
+        if (waypoints2[0]["x_cm"], waypoints2[0]["z_cm"]) != (900, 100):
+            raise AssertionError(f"walk 2 did not continue from cell 5: {waypoints2[0]}")
+        if (waypoints2[-1]["x_cm"], waypoints2[-1]["z_cm"]) != (100, 100):
+            raise AssertionError(f"walk 2 did not reach cell 0: {waypoints2[-1]}")
+
+        refused = c1.exchange("CMD|7|QueueInteraction|7|1|(1001;476f48657265;~;~;[])")
+        if refused != "ERR|7|StaticBootstrapUnsupported|QueueInteraction|":
+            raise AssertionError(f"unexpected refusal for TS3W verb: {refused!r}")
+
+        return {
+            "world_folder": _hex_decode(world_fields[0]),
+            "walk1_rt": lines1_c1[0].removeprefix("0|"),
+            "walk1_legs": len(waypoints1),
+            "walk1_door_legs": door_legs,
+            "walk2_rt": lines2_c1[0].removeprefix("0|"),
+            "walk2_first_cm": [waypoints2[0]["x_cm"], waypoints2[0]["y_cm"], waypoints2[0]["z_cm"]],
+            "walk2_last_cm": [waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]],
+            "unsupported_refusal": refused,
+        }
+    finally:
+        for peer in peers:
+            peer.close()
+
+
+def run_demo(
+    binary: Path | None = None,
+    timeout: float = 15.0,
+    *,
+    public: str | None = None,
+    connect_host: str | None = None,
+    admin: str | None = None,
+    clients: int = 2,
+    include_status: bool = False,
+    wait_seconds: float | None = None,
+) -> dict[str, object]:
+    """Launch simlink_headless_server --static-bootstrap (or connect to a LAN host) and run walk/status checks."""
+    if clients < 0:
+        raise CliInputError("--clients must be >= 0")
+
+    admin_bind = admin or "127.0.0.1:0"
+    try:
+        admin_host, _ = parse_host_port(admin_bind, allow_zero_port=True)
+    except ValueError as err:
+        raise CliInputError(str(err)) from err
+    if not is_loopback_host(admin_host):
+        raise CliInputError("--admin must bind a loopback address")
+
+    # Remote attach mode: --connect-host host:port with no local --public server requested.
+    if public is None and connect_host is not None:
+        try:
+            remote_host, remote_port = parse_connect_target(connect_host)
+        except ValueError as err:
+            raise CliInputError(str(err)) from err
+        if remote_port is not None:
+            if clients == 0:
+                raise CliInputError("--clients 0 requires hosting a local server (pass --public)")
+            connect_ep = (remote_host, remote_port)
+            walk = _verify_client_sessions(connect_ep, clients, timeout)
+            summary: dict[str, object] = {
+                "passed": True,
+                "mode": "static-bootstrap-remote",
+                "ts3w_processes": 0,
+                "clients": clients,
+                "connect_endpoint": f"{connect_ep[0]}:{connect_ep[1]}",
+                "lan_join_hints": format_lan_join_hints(connect_ep),
+                **walk,
+            }
+            if include_status:
+                adm_h, adm_p = parse_host_port(admin or f"{DEFAULT_ADMIN_ENDPOINT[0]}:{DEFAULT_ADMIN_ENDPOINT[1]}", allow_zero_port=False)
+                summary["status_report"] = query_status(adm_h, adm_p, timeout=timeout)
+            return summary
+
+    public_bind = public or "127.0.0.1:0"
+    try:
+        parse_host_port(public_bind, allow_zero_port=True)
+    except ValueError as err:
+        raise CliInputError(str(err)) from err
     exe = find_or_build_binary(binary)
     with tempfile.TemporaryDirectory(prefix="demo-sb01-") as tmp:
         tmp_dir = Path(tmp)
@@ -209,9 +469,9 @@ def run_demo(binary: Path | None = None, timeout: float = 15.0) -> dict[str, obj
             [
                 str(exe),
                 "--public",
-                "127.0.0.1:0",
+                public_bind,
                 "--admin",
-                "127.0.0.1:0",
+                admin_bind,
                 "--serve",
                 "--static-bootstrap",
             ],
@@ -246,70 +506,44 @@ def run_demo(binary: Path | None = None, timeout: float = 15.0) -> dict[str, obj
             if public_ep is None or admin_ep is None:
                 raise TimeoutError("server did not report bound endpoints")
 
-            c1 = LineClient.connect(*public_ep, timeout=timeout)
-            c2 = LineClient.connect(*public_ep, timeout=timeout)
-            try:
-                assert c1.exchange("CMD|1|RequestWorld|1|1") == "ACK|1|RequestWorld"
-                world_fields, _ = c1.next_event("WorldFile", time.monotonic() + timeout)
-                bulk_line = c1.read_line()
-                bulk_parts = bulk_line.split("|")
-                if len(bulk_parts) != 5 or bulk_parts[0] != "BULK":
-                    raise AssertionError(f"unexpected bulk frame: {bulk_line!r}")
-                world_meta = base64.b64decode(bulk_parts[4]).decode("utf-8")
-                if "mode=static-bootstrap" not in world_meta:
-                    raise AssertionError(f"unexpected world meta: {world_meta!r}")
+            connect_ep = resolve_connect_endpoint(public_ep, connect_host)
+            join_hints = format_lan_join_hints(connect_ep)
 
-                j1 = c1.exchange(f"CMD|2|JoinSession|2|1|{_hex_encode('AlicePlayer')}|~")
-                j2 = c2.exchange(f"CMD|1|JoinSession|1|2|{_hex_encode('BobPresenter')}|~")
-                if not (j1.startswith("ACK|2|JoinSession|") and j2.startswith("ACK|1|JoinSession|")):
-                    raise AssertionError(f"join failed: {j1!r}, {j2!r}")
-                assert c1.exchange("CMD|3|SetClientRole|3|1|Server") == "ACK|3|SetClientRole"
-                assert c2.exchange("CMD|2|SetClientRole|2|2|Client") == "ACK|2|SetClientRole"
-                assert c1.exchange(f"CMD|4|ClaimSim|4|1|{DEFAULT_ACTOR_ALICE}") == f"ACK|4|ClaimSim|{DEFAULT_ACTOR_ALICE}"
-                assert c2.exchange(f"CMD|3|ClaimSim|3|2|{DEFAULT_ACTOR_BOB}") == f"ACK|3|ClaimSim|{DEFAULT_ACTOR_BOB}"
-
-                walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|5|0")
-                if not walk1_ack.startswith("ACK|5|NavigateAStar|legs=10|"):
-                    raise AssertionError(f"unexpected walk1 ACK: {walk1_ack!r}")
-                anim1_c1, _ = c1.next_event("SimAnimation", time.monotonic() + timeout)
-                anim1_c2, _ = c2.next_event("SimAnimation", time.monotonic() + timeout)
-                lines1_c1 = parse_sim_animation(anim1_c1)
-                lines1_c2 = parse_sim_animation(anim1_c2)
-                if lines1_c1 != lines1_c2:
-                    raise AssertionError("broadcast mismatch between clients on walk 1")
-                waypoints1 = [parse_vp_rt(line) for line in lines1_c1[1:]]
-                door_legs = sum(1 for wp in waypoints1 if wp["path_type"] == DOOR_PATH_TYPE)
-                if door_legs != 2:
-                    raise AssertionError(f"expected 2 door Through legs, got {door_legs}")
-
-                # Consecutive walk back to Room 0 cell 0 [1000, 0, 1000] mm without specifying start.
-                walk2_ack = c1.exchange(f"CMD|6|NavigateAStar|6|1|{DEFAULT_ACTOR_ALICE}|1000|0|1000|0")
-                if not walk2_ack.startswith("ACK|6|NavigateAStar|legs=10|"):
-                    raise AssertionError(f"unexpected walk2 ACK: {walk2_ack!r}")
-                anim2_c1, _ = c1.next_event("SimAnimation", time.monotonic() + timeout)
-                anim2_c2, _ = c2.next_event("SimAnimation", time.monotonic() + timeout)
-                lines2_c1 = parse_sim_animation(anim2_c1)
-                if lines2_c1 != parse_sim_animation(anim2_c2):
-                    raise AssertionError("broadcast mismatch between clients on walk 2")
-                waypoints2 = [parse_vp_rt(line) for line in lines2_c1[1:]]
-                if (waypoints2[0]["x_cm"], waypoints2[0]["z_cm"]) != (900, 100):
-                    raise AssertionError(f"walk 2 did not continue from cell 5: {waypoints2[0]}")
-                if (waypoints2[-1]["x_cm"], waypoints2[-1]["z_cm"]) != (100, 100):
-                    raise AssertionError(f"walk 2 did not reach cell 0: {waypoints2[-1]}")
-
-                refused = c1.exchange("CMD|7|QueueInteraction|7|1|(1001;476f48657265;~;~;[])")
-                if refused != "ERR|7|StaticBootstrapUnsupported|QueueInteraction|":
-                    raise AssertionError(f"unexpected refusal for TS3W verb: {refused!r}")
-
-                front_door = query_admin(*admin_ep, "FRONT_DOOR_STATE")
-                if front_door.get("accepted") is not True:
-                    raise AssertionError(f"admin query failed: {front_door!r}")
-                metrics = parse_admin_metrics(str(front_door["report"]))
+            if clients == 0:
+                banner = {
+                    "passed": True,
+                    "mode": "static-bootstrap-lan-host",
+                    "ts3w_processes": 0,
+                    "simnav_files_written": 0,
+                    "clients": 0,
+                    "public_endpoint": f"{public_ep[0]}:{public_ep[1]}",
+                    "connect_endpoint": f"{connect_ep[0]}:{connect_ep[1]}",
+                    "admin_endpoint": f"{admin_ep[0]}:{admin_ep[1]}",
+                    "lan_join_hints": join_hints,
+                }
+                if include_status:
+                    banner["status_report"] = query_status(*admin_ep, timeout=timeout)
+                print(json.dumps(banner, indent=2), flush=True)
+                if wait_seconds is not None:
+                    end_wait = time.monotonic() + max(0.0, wait_seconds)
+                    while time.monotonic() < end_wait and proc.poll() is None:
+                        time.sleep(0.05)
+                else:
+                    try:
+                        while proc.poll() is None:
+                            time.sleep(0.2)
+                    except KeyboardInterrupt:
+                        pass
+                status_after = query_status(*admin_ep, timeout=timeout)
+                metrics = status_after.get("metrics", {})
+            else:
+                walk = _verify_client_sessions(connect_ep, clients, timeout)
+                status_after = query_status(*admin_ep, timeout=timeout)
+                if not status_after.get("passed"):
+                    raise AssertionError(f"admin query failed: {status_after!r}")
+                metrics = status_after["metrics"]
                 if metrics.get("tick_drops_during_join") != "0" or metrics.get("native_oracle_owned") != "0":
                     raise AssertionError(f"unexpected metrics: {metrics!r}")
-            finally:
-                c1.close()
-                c2.close()
 
             assert proc.stdin is not None
             proc.stdin.write("QUIT\n")
@@ -323,24 +557,26 @@ def run_demo(binary: Path | None = None, timeout: float = 15.0) -> dict[str, obj
             if simnav_files:
                 raise AssertionError(f"unexpected .simnav disk writes: {simnav_files}")
 
-            return {
+            summary = {
                 "passed": True,
                 "mode": "static-bootstrap",
                 "ts3w_processes": 0,
                 "simnav_files_written": 0,
-                "world_folder": _hex_decode(world_fields[0]),
-                "walk1_rt": lines1_c1[0].removeprefix("0|"),
-                "walk1_legs": len(waypoints1),
-                "walk1_door_legs": door_legs,
-                "walk2_rt": lines2_c1[0].removeprefix("0|"),
-                "walk2_first_cm": [waypoints2[0]["x_cm"], waypoints2[0]["y_cm"], waypoints2[0]["z_cm"]],
-                "walk2_last_cm": [waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]],
-                "unsupported_refusal": refused,
-                "join_drops": int(metrics["tick_drops_during_join"]),
-                "joins_completed": int(metrics["joins_completed"]),
-                "navigate_requests": int(metrics["navigate_requests"]),
-                "plans_served": int(metrics["plans_served"]),
+                "clients": clients,
+                "public_endpoint": f"{public_ep[0]}:{public_ep[1]}",
+                "connect_endpoint": f"{connect_ep[0]}:{connect_ep[1]}",
+                "admin_endpoint": f"{admin_ep[0]}:{admin_ep[1]}",
+                "lan_join_hints": join_hints,
+                "join_drops": _parse_int_or_raw(metrics.get("tick_drops_during_join", "0")),
+                "joins_completed": int(metrics.get("joins_completed", "0")),
+                "navigate_requests": int(metrics.get("navigate_requests", "0")),
+                "plans_served": int(metrics.get("plans_served", "0")),
             }
+            if clients > 0:
+                summary.update(walk)
+            if include_status:
+                summary["status_report"] = status_after
+            return summary
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -350,7 +586,7 @@ def run_demo(binary: Path | None = None, timeout: float = 15.0) -> dict[str, obj
                     stream.close()
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=None, help="optional path to simlink_headless_server binary")
     parser.add_argument("--timeout", type=float, default=15.0, help="per-step socket/process timeout seconds")
@@ -359,9 +595,79 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run the full offline deterministic static-bootstrap walk self-test",
     )
+    parser.add_argument(
+        "--public",
+        default=None,
+        help="public listener <host>:<port> for simlink_headless_server (e.g. 0.0.0.0:34019 for LAN)",
+    )
+    parser.add_argument(
+        "--connect-host",
+        default=None,
+        help="reachable LAN host (or <host>:<port> for an already-running server) that clients dial",
+    )
+    parser.add_argument(
+        "--admin",
+        default=None,
+        help="loopback admin listener <host>:<port> (default 127.0.0.1:0 when hosting, 127.0.0.1:34029 for --status)",
+    )
+    parser.add_argument(
+        "--clients",
+        type=int,
+        default=2,
+        help="number of synthetic clients to verify (use 0 to host for external TS3W.exe LAN clients)",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="query FRONT_DOOR_STATE/PRESENTATION_SENT on --admin (standalone when no server/test flags are passed)",
+    )
+    parser.add_argument(
+        "--wait-seconds",
+        type=float,
+        default=None,
+        help="optional bounded wait duration in seconds when hosting with --clients 0",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
-    summary = run_demo(binary=args.binary, timeout=args.timeout)
-    print(json.dumps(summary, indent=2))
+    standalone_status = (
+        args.status
+        and not args.offline_self_test
+        and args.public is None
+        and args.connect_host is None
+        and args.binary is None
+        and args.clients == 2
+        and args.wait_seconds is None
+    )
+    if standalone_status:
+        admin_ep = parse_host_port(
+            args.admin or f"{DEFAULT_ADMIN_ENDPOINT[0]}:{DEFAULT_ADMIN_ENDPOINT[1]}",
+            allow_zero_port=False,
+        )
+        if not is_loopback_host(admin_ep[0]):
+            parser.error("--admin must be a loopback address")
+        report = query_status(*admin_ep, timeout=args.timeout)
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("passed") else 1
+
+    try:
+        summary = run_demo(
+            binary=args.binary,
+            timeout=args.timeout,
+            public=args.public,
+            connect_host=args.connect_host,
+            admin=args.admin,
+            clients=args.clients,
+            include_status=args.status,
+            wait_seconds=args.wait_seconds,
+        )
+    except CliInputError as err:
+        parser.error(str(err))
+    if args.clients != 0:
+        print(json.dumps(summary, indent=2))
     return 0 if summary.get("passed") else 1
 
 

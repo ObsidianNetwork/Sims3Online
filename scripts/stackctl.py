@@ -853,7 +853,205 @@ def stop_for_reattach(pid: int):
     return stop_controller(pid, graceful=False)
 
 
-def launch_controller(args, role: str, log_path: str, working_dir: str, extra_env: dict = None):
+DEFAULT_WINDOWS_DESKTOP = r"WinSta0\Default"
+WINDOWS_DESKTOP_ENV = "SIMSONLINE_WINDOWS_DESKTOP"
+
+
+def current_windows_desktop() -> str | None:
+    """Return the current thread's Windows desktop name (e.g. 'Default' or 'exebox-...'), else None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return None
+        needed = wintypes.DWORD(0)
+        buf = ctypes.create_unicode_buffer(256)
+        if not user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            if needed.value == 0 or needed.value > 65536:
+                return None
+            buf = ctypes.create_unicode_buffer(needed.value // 2 + 1)
+            if not user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                return None
+        return buf.value or None
+    except OSError:
+        return None
+
+
+def resolve_windows_desktop(explicit: str | None = None, current_desktop: str | None = None) -> str | None:
+    """Resolve target lpDesktop for Windows CreateProcessW, or None to inherit normally."""
+    override = explicit if explicit is not None else os.environ.get(WINDOWS_DESKTOP_ENV)
+    if override is not None and override.strip():
+        value = override.strip()
+        if value.lower() in ("0", "inherit"):
+            return None
+        return value if "\\" in value else f"WinSta0\\{value}"
+    desktop = current_desktop if current_desktop is not None else current_windows_desktop()
+    if desktop and desktop.strip().lower() != "default":
+        return DEFAULT_WINDOWS_DESKTOP
+    return None
+
+
+def _build_windows_env_block(env: dict) -> bytes:
+    """Build a UTF-16LE NUL-terminated Windows CreateProcessW environment block."""
+    items = sorted(((str(k), str(v)) for k, v in env.items() if k and v is not None), key=lambda kv: kv[0].lower())
+    text = "".join(f"{k}={v}\0" for k, v in items) + "\0"
+    return text.encode("utf-16-le")
+
+
+class _DesktopProcess:
+    """Minimal subprocess.Popen-compatible wrapper around a Windows CreateProcessW handle."""
+
+    def __init__(self, pid: int, h_process: int):
+        self.pid = pid
+        self._h_process = h_process
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        wait = kernel32.WaitForSingleObject(wintypes.HANDLE(self._h_process), 0)
+        if wait == 0:  # WAIT_OBJECT_0
+            code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(wintypes.HANDLE(self._h_process), ctypes.byref(code)):
+                self.returncode = int(code.value)
+            else:
+                self.returncode = 0
+            kernel32.CloseHandle(wintypes.HANDLE(self._h_process))
+            self._h_process = 0
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ms = 0xFFFFFFFF if timeout is None else max(0, int(timeout * 1000))
+        wait = kernel32.WaitForSingleObject(wintypes.HANDLE(self._h_process), ms)
+        if wait == 0x00000102:  # WAIT_TIMEOUT
+            raise subprocess.TimeoutExpired(str(self.pid), timeout or 0)
+        code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(wintypes.HANDLE(self._h_process), ctypes.byref(code))
+        self.returncode = int(code.value)
+        kernel32.CloseHandle(wintypes.HANDLE(self._h_process))
+        self._h_process = 0
+        return self.returncode
+
+    def terminate(self) -> None:
+        if self.returncode is None and self._h_process:
+            import ctypes
+            from ctypes import wintypes
+
+            ctypes.WinDLL("kernel32", use_last_error=True).TerminateProcess(wintypes.HANDLE(self._h_process), 1)
+
+    kill = terminate
+
+
+def spawn_on_windows_desktop(
+    args,
+    *,
+    stdout,
+    stderr,
+    cwd: str,
+    env: dict,
+    creationflags: int,
+    startupinfo,
+    desktop: str,
+):
+    """Spawn a Windows child process with STARTUPINFOW.lpDesktop explicitly set."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+        wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = wintypes.BOOL
+
+    out_handle = msvcrt.get_osfhandle(stdout.fileno())
+    err_handle = msvcrt.get_osfhandle(stderr.fileno())
+    os.set_handle_inheritable(out_handle, True)
+    os.set_handle_inheritable(err_handle, True)
+
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(STARTUPINFOW)
+    si.lpDesktop = desktop
+    si.dwFlags = getattr(startupinfo, "dwFlags", 0) | 0x00000100  # STARTF_USESTDHANDLES
+    si.wShowWindow = getattr(startupinfo, "wShowWindow", 0) or 0
+    si.hStdInput = kernel32.GetStdHandle(ctypes.c_int(-10))  # STD_INPUT_HANDLE
+    si.hStdOutput = wintypes.HANDLE(out_handle)
+    si.hStdError = wintypes.HANDLE(err_handle)
+
+    cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+    env_bytes = _build_windows_env_block(env)
+    env_buf = ctypes.create_string_buffer(env_bytes)
+    pi = PROCESS_INFORMATION()
+    flags = creationflags | 0x00000400  # CREATE_UNICODE_ENVIRONMENT
+
+    if not kernel32.CreateProcessW(
+        None, cmdline, None, None, True, flags, env_buf, cwd, ctypes.byref(si), ctypes.byref(pi)
+    ):
+        err = ctypes.get_last_error()
+        raise ctypes.WinError(err)
+    kernel32.CloseHandle(pi.hThread)
+    return _DesktopProcess(int(pi.dwProcessId), int(pi.hProcess))
+
+
+def launch_controller(
+    args, role: str, log_path: str, working_dir: str, extra_env: dict = None, windows_desktop: str | None = None
+):
     """Launch a dotnet run process with role env tags + stdout redirect."""
     result = launch_fork_census(args)
     fork_census.write_evidence(result, Path(RUN_DIR) / f"{role}-fork-census.state.json")
@@ -867,24 +1065,40 @@ def launch_controller(args, role: str, log_path: str, working_dir: str, extra_en
     log_f = open(log_path, "w")
     err_f = open(log_path + ".err", "w")
     windows_console = {}
+    target_desktop = None
     if os.name == "nt":
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
         windows_console = {"creationflags": subprocess.CREATE_NEW_CONSOLE, "startupinfo": startup}
+        target_desktop = resolve_windows_desktop(windows_desktop)
 
-    proc = subprocess.Popen(
-        args,
-        stdout=log_f,
-        stderr=err_f,
-        cwd=working_dir,
-        env=env,
-        # The .NET CLI needs a console, but it must not share the short-lived launcher's.
-        start_new_session=os.name != "nt",
-        **windows_console,
-    )
-    log_f.close()
-    err_f.close()
+    try:
+        if target_desktop:
+            proc = spawn_on_windows_desktop(
+                args,
+                stdout=log_f,
+                stderr=err_f,
+                cwd=working_dir,
+                env=env,
+                creationflags=windows_console["creationflags"],
+                startupinfo=windows_console["startupinfo"],
+                desktop=target_desktop,
+            )
+        else:
+            proc = subprocess.Popen(
+                args,
+                stdout=log_f,
+                stderr=err_f,
+                cwd=working_dir,
+                env=env,
+                # The .NET CLI needs a console, but it must not share the short-lived launcher's.
+                start_new_session=os.name != "nt",
+                **windows_console,
+            )
+    finally:
+        log_f.close()
+        err_f.close()
     return proc
 
 
@@ -1332,6 +1546,7 @@ class Args:
     claim_sim3 = 0
     client3_wineprefix = None
     sandboxie_start = r"C:\Program Files\Sandboxie-Plus\Start.exe"
+    windows_desktop = None
     follow_logs = False
     # logs-specific
     log_server_only = False
@@ -1399,6 +1614,8 @@ def main():
     global_flags.add_argument("--client3-wineprefix", default=None,
                               help="client3 Wine prefix path (Linux; default ~/.sims3-client3)")
     global_flags.add_argument("--sandboxie-start", default=r"C:\Program Files\Sandboxie-Plus\Start.exe")
+    global_flags.add_argument("--windows-desktop", default=None,
+                              help="Windows target desktop for spawned controllers/TS3W (e.g. WinSta0\\Default, or 'inherit')")
 
     # Operator verbs
     for verb in ["up", "server", "client", "client2", "client3", "client-restart", "client2-down", "client3-down",
@@ -1488,6 +1705,9 @@ def main():
     A.sandboxie_box3 = args.sandboxie_box3
     A.client3_wineprefix = args.client3_wineprefix
     A.sandboxie_start = args.sandboxie_start
+    A.windows_desktop = getattr(args, "windows_desktop", None)
+    if A.windows_desktop:
+        os.environ[WINDOWS_DESKTOP_ENV] = A.windows_desktop
     A.timeout = getattr(args, "timeout", 600)
     A.interval = getattr(args, "interval", 0)
     A.probe_timeout = getattr(args, "probe_timeout", 15)
@@ -3747,6 +3967,15 @@ def run_script_tests():
                     "--client-save without --client-ts3 makes the client refuse to start, even at the default path.")
         assert_eq(CONTROLLER_DEFAULT_TS3_PATH, command[command.index("--client-ts3") + 1])
     test("ClientArgs.AlwaysForwardTs3PathWithSave", t14)
+
+    def t15():
+        from unittest.mock import patch
+        with patch.dict(os.environ, {}, clear=True):
+            assert_eq(DEFAULT_WINDOWS_DESKTOP, resolve_windows_desktop(None, "exebox-QIOSG6H3XW3ED5ONJOIESGC3KJ"))
+            assert_eq(None, resolve_windows_desktop(None, "Default"))
+            assert_eq(None, resolve_windows_desktop("inherit", "exebox-ABC"))
+            assert_eq(r"WinSta0\Default", resolve_windows_desktop("Default", "Default"))
+    test("WindowsDesktop.ResolvesNonDefaultAndExplicitOverride", t15)
 
     print(f"RESULT total={total} failed={failed}")
     return total, failed

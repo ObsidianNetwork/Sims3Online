@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using SimsOnline.DedicatedServer.Persistence;
 using SimsOnline.DedicatedServer.Protocol;
 
 namespace SimsOnline.DedicatedServer.Authority;
@@ -97,58 +98,11 @@ public static class LastGoodSave
 
     /// <summary>
     /// Keeps <paramref name="save"/> (the files TS3 just wrote to <paramref name="saveFolder"/>) as its last good copy
-    /// and returns that folder. Throws when the files are not a whole save, or when a written file does not read back
-    /// the same; the previous copy is then left as it was.
+    /// and returns that folder. Delegates to <see cref="SaveRollbackGuard.CommitLastGood"/> for atomic SHA-256
+    /// manifest verification and Window-2 crash recovery.
     /// </summary>
-    public static string Keep(string saveFolder, WorldSave save, DateTimeOffset now)
-    {
-        string? problem = Problem(save.Files);
-        if (problem != null)
-        {
-            throw new InvalidDataException($"not kept: the save is not whole ({problem})");
-        }
-
-        string target = FolderFor(saveFolder);
-        string staging = target + ".incoming";
-        DeleteIfPresent(staging);
-        Directory.CreateDirectory(staging);
-        try
-        {
-            List<ManifestEntry> entries = new();
-            foreach (WorldSaveFile file in save.Files)
-            {
-                if (file.Name == ManifestFileName)
-                {
-                    continue;
-                }
-
-                string path = Path.Combine(staging, file.Name);
-                using (FileStream stream = new(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, FileOptions.WriteThrough))
-                {
-                    stream.Write(file.Data);
-                    stream.Flush(flushToDisk: true);
-                }
-
-                string written = Sha256(File.ReadAllBytes(path));
-                string expected = Sha256(file.Data);
-                if (written != expected)
-                {
-                    throw new IOException($"{file.Name} read back as {written}, written as {expected}");
-                }
-
-                entries.Add(new ManifestEntry(file.Name, file.Data.Length, expected));
-            }
-
-            File.WriteAllText(Path.Combine(staging, ManifestFileName), FormatManifest(Path.GetFileName(saveFolder), now, entries));
-            Swap(staging, target);
-            return target;
-        }
-        catch
-        {
-            DeleteIfPresent(staging);
-            throw;
-        }
-    }
+    public static string Keep(string saveFolder, WorldSave save, DateTimeOffset now) =>
+        SaveRollbackGuard.CommitLastGood(saveFolder, save, now);
 
     /// <summary>What <see cref="EnsureBootable"/> found and did; <see cref="Restored"/> when it put the last good copy
     /// back.</summary>
@@ -187,6 +141,7 @@ public static class LastGoodSave
         if (files != null)
         {
             aside = $"{Path.TrimEndingDirectorySeparator(saveFolder)}.broken-{now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}";
+            ClearReadOnlyAttributes(saveFolder);
             Directory.Move(saveFolder, aside);
         }
 
@@ -281,25 +236,54 @@ public static class LastGoodSave
     private static List<WorldSaveFile> ReadFiles(string folder) =>
         Directory.GetFiles(folder).Select(p => new WorldSaveFile(Path.GetFileName(p), File.ReadAllBytes(p))).ToList();
 
-    // The new copy replaces the old one: old aside, new in, old removed. A failure between the two moves leaves the
-    // old copy at "<target>.old", which the next Keep clears.
-    private static void Swap(string staging, string target)
+    internal static void ClearReadOnlyAttributes(string path)
     {
-        string old = target + ".old";
-        DeleteIfPresent(old);
-        if (Directory.Exists(target))
+        if (File.Exists(path))
         {
-            Directory.Move(target, old);
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            }
+
+            return;
         }
 
-        Directory.Move(staging, target);
-        DeleteIfPresent(old);
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        foreach (string file in Directory.GetFiles(path, "*", SearchOption.AllDirectories))
+        {
+            FileAttributes attrs = File.GetAttributes(file);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        foreach (string dir in Directory.GetDirectories(path, "*", SearchOption.AllDirectories))
+        {
+            FileAttributes attrs = File.GetAttributes(dir);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(dir, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        FileAttributes rootAttrs = File.GetAttributes(path);
+        if ((rootAttrs & FileAttributes.ReadOnly) != 0)
+        {
+            File.SetAttributes(path, rootAttrs & ~FileAttributes.ReadOnly);
+        }
     }
 
-    private static void DeleteIfPresent(string folder)
+    internal static void DeleteIfPresent(string folder)
     {
         if (Directory.Exists(folder))
         {
+            ClearReadOnlyAttributes(folder);
             Directory.Delete(folder, recursive: true);
         }
     }

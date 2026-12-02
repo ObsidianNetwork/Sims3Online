@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using SimsOnline.DedicatedServer.HostBridge;
 using SimsOnline.DedicatedServer.Mirroring;
+using SimsOnline.DedicatedServer.Persistence;
 using SimsOnline.DedicatedServer.Protocol;
 
 namespace SimsOnline.DedicatedServer.Authority;
@@ -180,7 +181,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
                 Path.GetFileNameWithoutExtension(saveName), CheckpointSaveId(), StringComparison.OrdinalIgnoreCase);
             bool fingerprint = checkpointSave && await ArmJoinFingerprintAsync(cancellationToken);
             Stopwatch watch = Stopwatch.StartNew();
-            await SaveGameCoreAsync(saveName, cancellationToken);
+            await SaveGameWithError16RecoveryAsync(saveName, IsSeparateCheckpointSlot(saveName), cancellationToken);
             double savedMs = watch.Elapsed.TotalMilliseconds;
             string? fingerprintReport = fingerprint ? await TrySacsRecorderAsync(cancellationToken, "fingerprint-saved") : null;
             string? folder = FindNewestSaveFolder(Path.GetFileNameWithoutExtension(saveName));
@@ -908,11 +909,13 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         bool fingerprint = await ArmJoinFingerprintAsync(cancellationToken);
         DateTime started = DateTime.UtcNow;
         int refusals = 0;
+        bool recoveredFromBad = false;
         while (true)
         {
             try
             {
-                await SaveGameCoreAsync(saveName, cancellationToken);
+                SaveGameOutcome outcome = await SaveGameWithError16RecoveryAsync(saveName, IsSeparateCheckpointSlot(saveName), cancellationToken);
+                recoveredFromBad = outcome.RecoveredFromBad;
                 break;
             }
             catch (InvalidOperationException ex) when (IsNotReadyToSave(ex.Message) && DateTime.UtcNow - started < CheckpointReadyWait)
@@ -930,7 +933,9 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         double savedMs = (DateTime.UtcNow - started).TotalMilliseconds;
         JoinReuse.RecordSave(savedMs, joinCheckpoint: true);
         Console.WriteLine($"[world] checkpoint saved in {savedMs:F0} ms after {refusals} not-ready refusal(s).");
-        string? fingerprintReport = fingerprint ? await TrySacsRecorderAsync(cancellationToken, "fingerprint-saved") : null;
+        string? fingerprintReport = (fingerprint && !recoveredFromBad)
+            ? await TrySacsRecorderAsync(cancellationToken, "fingerprint-saved")
+            : null;
 
         string? folder = FindNewestSaveFolder(saveName);
         if (folder == null)
@@ -1084,7 +1089,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
     private readonly SemaphoreSlim _lastGoodGate = new(1, 1);
 
     /// <summary>after a save that answered OK, keep what TS3 wrote (read right after the save) as the save's
-    /// last good copy (LastGoodSave). Off the game's thread; one at a time; a failure is logged and never fails the
+    /// last good copy (SaveRollbackGuard). Off the game's thread; one at a time; a failure is logged and never fails the
     /// save.</summary>
     private async Task KeepLastGoodAsync(string folder, WorldSave save)
     {
@@ -1092,7 +1097,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         try
         {
             Stopwatch watch = Stopwatch.StartNew();
-            string kept = await Task.Run(() => LastGoodSave.Keep(folder, save, DateTimeOffset.UtcNow));
+            string kept = await Task.Run(() => SaveRollbackGuard.CommitLastGood(folder, save, DateTimeOffset.UtcNow));
             Console.WriteLine($"[save] last good copy kept: {Path.GetFileName(kept)} in {watch.ElapsedMilliseconds} ms.");
         }
         catch (Exception ex)
@@ -1105,28 +1110,353 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         }
     }
 
-    /// <summary>before the server loads its save, restore the last good copy if the save is missing or not
-    /// whole (LastGoodSave.EnsureBootable). Logged either way; a failure here never stops the load.</summary>
+    /// <summary>Before the server loads its save, recovers any Window-2 <c>.lastgood.old</c> backup and checks or
+    /// restores the save via <see cref="SaveRollbackGuard.EnsureBootableOrFailClosed"/>. Fails closed if the save on
+    /// disk is broken and no valid last-good copy exists.</summary>
     private static void CheckBootSave(string saveName)
     {
-        string folderName = saveName.EndsWith(".sims3", StringComparison.OrdinalIgnoreCase) ? saveName : saveName + ".sims3";
+        string folderName = EnsureSims3Extension(saveName);
         string? folder = SaveRoots()
             .Select(root => Path.Combine(root, folderName))
-            .FirstOrDefault(f => Directory.Exists(f) || Directory.Exists(LastGoodSave.FolderFor(f)));
+            .FirstOrDefault(f =>
+                Directory.Exists(f)
+                || Directory.Exists(LastGoodSave.FolderFor(f))
+                || Directory.Exists(LastGoodSave.FolderFor(f) + SaveRollbackGuard.OldSuffix));
         if (folder == null)
         {
             Console.WriteLine($"[save] boot save {folderName}: not found in the Saves folders, nor a last good copy.");
             return;
         }
 
+        BootRecoveryResult check = SaveRollbackGuard.EnsureBootableOrFailClosed(folder, DateTimeOffset.UtcNow);
+        string window2Note = check.RecoveredWindow2Backup ? " (recovered Window-2 .lastgood.old)" : string.Empty;
+        Console.WriteLine($"[save] boot save {folder}: {check.Detail}{window2Note}");
+        if (!check.CanBoot)
+        {
+            throw new InvalidDataException(check.Detail);
+        }
+    }
+
+    internal readonly record struct SaveGameOutcome(bool RecoveredFromBad);
+
+    internal static bool IsSaveError16(string? reason) =>
+        reason != null && reason.Contains("SaveGame error code 16", StringComparison.OrdinalIgnoreCase);
+
+    private bool IsSeparateCheckpointSlot(string saveName)
+    {
+        string targetStem = Path.GetFileNameWithoutExtension(saveName);
+        string bootStem = Path.GetFileNameWithoutExtension(_config.SaveName);
+        return string.Equals(targetStem, CheckpointSaveId(), StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(targetStem, bootStem, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<SaveGameOutcome> SaveGameWithError16RecoveryAsync(
+        string saveName,
+        bool isolateSeparateCheckpoint,
+        CancellationToken cancellationToken)
+    {
+        List<string> roots = SaveRoots();
+        using PreparedSaveTargets prepared = PrepareSaveTargets(saveName, isolateSeparateCheckpoint, roots);
         try
         {
-            LastGoodSave.BootCheck check = LastGoodSave.EnsureBootable(folder, DateTimeOffset.UtcNow);
-            Console.WriteLine($"[save] boot save {folder}: {check.Detail}");
+            await SaveGameCoreAsync(saveName, cancellationToken);
+            prepared.OnSuccess();
+            return new SaveGameOutcome(RecoveredFromBad: false);
         }
-        catch (Exception ex)
+        catch (InvalidOperationException ex) when (IsSaveError16(ex.Message))
         {
-            Console.WriteLine($"[save] boot save {folder}: CHECK FAILED: {ex.GetType().Name}: {ex.Message}");
+            Console.WriteLine($"[save] SaveGame error code 16 for '{saveName}'; cleaning ReadOnly/.bad/.backup and retrying once.");
+            List<string> preservedBad = PreserveWholeBadSaves(saveName, roots);
+            try
+            {
+                CleanSaveArtifactsForRetry(saveName, isolateSeparateCheckpoint, roots, prepared);
+                try
+                {
+                    await SaveGameCoreAsync(saveName, cancellationToken);
+                    DeleteFolders(preservedBad);
+                    prepared.OnSuccess();
+                    return new SaveGameOutcome(RecoveredFromBad: false);
+                }
+                catch (InvalidOperationException retryEx) when (IsSaveError16(retryEx.Message))
+                {
+                    if (TryPromoteWholeBadSave(saveName, roots, preservedBad))
+                    {
+                        DeleteFolders(preservedBad);
+                        prepared.OnSuccess();
+                        Console.WriteLine($"[save] Recovered whole save for '{saveName}' from verified .bad output after repeated error code 16.");
+                        return new SaveGameOutcome(RecoveredFromBad: true);
+                    }
+
+                    DeleteFolders(preservedBad);
+                    prepared.OnFailure();
+                    throw;
+                }
+            }
+            catch
+            {
+                DeleteFolders(preservedBad);
+                prepared.OnFailure();
+                throw;
+            }
+        }
+        catch
+        {
+            prepared.OnFailure();
+            throw;
+        }
+    }
+
+    internal sealed class PreparedSaveTargets : IDisposable
+    {
+        private readonly List<(string Target, string Aside)> _movedAside = new();
+        private bool _completed;
+
+        internal void AddMovedAside(string target, string aside) => _movedAside.Add((target, aside));
+
+        public void OnSuccess()
+        {
+            _completed = true;
+            foreach ((_, string aside) in _movedAside)
+            {
+                LastGoodSave.DeleteIfPresent(aside);
+            }
+        }
+
+        public void OnFailure()
+        {
+            if (_completed)
+            {
+                return;
+            }
+
+            _completed = true;
+            foreach ((string target, string aside) in _movedAside)
+            {
+                if (!Directory.Exists(aside))
+                {
+                    continue;
+                }
+
+                if (!Directory.Exists(target) || Directory.GetFiles(target, "*.nhd").Length == 0)
+                {
+                    LastGoodSave.DeleteIfPresent(target);
+                    LastGoodSave.ClearReadOnlyAttributes(aside);
+                    Directory.Move(aside, target);
+                }
+                else
+                {
+                    LastGoodSave.DeleteIfPresent(aside);
+                }
+            }
+        }
+
+        public void Dispose() => OnFailure();
+    }
+
+    internal static PreparedSaveTargets PrepareSaveTargets(
+        string saveName,
+        bool isolateSeparateCheckpoint,
+        IEnumerable<string> roots)
+    {
+        PreparedSaveTargets prepared = new();
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            string target = Path.Combine(root, canonicalName);
+            string extensionless = Path.Combine(root, stem);
+            string backup = target + ".backup";
+            string bad = target + ".bad";
+            string extBackup = extensionless + ".backup";
+            string extBad = extensionless + ".bad";
+
+            foreach (string path in new[] { target, extensionless, backup, bad, extBackup, extBad })
+            {
+                LastGoodSave.ClearReadOnlyAttributes(path);
+            }
+
+            LastGoodSave.DeleteIfPresent(bad);
+            LastGoodSave.DeleteIfPresent(extBad);
+            LastGoodSave.DeleteIfPresent(extBackup);
+
+            if (Directory.Exists(backup)
+                && (isolateSeparateCheckpoint
+                    || Directory.GetFileSystemEntries(backup).Length == 0
+                    || IsFolderWhole(target)))
+            {
+                LastGoodSave.DeleteIfPresent(backup);
+            }
+
+            if (isolateSeparateCheckpoint && Directory.Exists(target))
+            {
+                string aside = target + ".pre-save-aside";
+                LastGoodSave.DeleteIfPresent(aside);
+                Directory.Move(target, aside);
+                prepared.AddMovedAside(target, aside);
+            }
+
+            if (isolateSeparateCheckpoint && Directory.Exists(extensionless))
+            {
+                LastGoodSave.DeleteIfPresent(extensionless);
+            }
+        }
+
+        return prepared;
+    }
+
+    private static void CleanSaveArtifactsForRetry(
+        string saveName,
+        bool isolateSeparateCheckpoint,
+        IEnumerable<string> roots,
+        PreparedSaveTargets prepared)
+    {
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            string target = Path.Combine(root, canonicalName);
+            string extensionless = Path.Combine(root, stem);
+            foreach (string path in new[] { target, extensionless, target + ".backup", target + ".bad", extensionless + ".backup", extensionless + ".bad" })
+            {
+                LastGoodSave.ClearReadOnlyAttributes(path);
+            }
+
+            LastGoodSave.DeleteIfPresent(target + ".bad");
+            LastGoodSave.DeleteIfPresent(target + ".backup");
+            LastGoodSave.DeleteIfPresent(extensionless + ".bad");
+            LastGoodSave.DeleteIfPresent(extensionless + ".backup");
+
+            if (isolateSeparateCheckpoint && Directory.Exists(target))
+            {
+                string aside = target + ".pre-save-aside";
+                if (!Directory.Exists(aside))
+                {
+                    Directory.Move(target, aside);
+                    prepared.AddMovedAside(target, aside);
+                }
+                else
+                {
+                    LastGoodSave.DeleteIfPresent(target);
+                }
+            }
+        }
+    }
+
+    private static List<string> PreserveWholeBadSaves(string saveName, IEnumerable<string> roots)
+    {
+        List<string> preserved = new();
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            foreach (string bad in new[] { Path.Combine(root, canonicalName + ".bad"), Path.Combine(root, stem + ".bad") })
+            {
+                if (!IsFolderWhole(bad))
+                {
+                    continue;
+                }
+
+                string recovery = bad + "-recovery";
+                LastGoodSave.DeleteIfPresent(recovery);
+                LastGoodSave.ClearReadOnlyAttributes(bad);
+                Directory.Move(bad, recovery);
+                preserved.Add(recovery);
+            }
+        }
+
+        return preserved;
+    }
+
+    private static bool TryPromoteWholeBadSave(string saveName, IEnumerable<string> roots, IReadOnlyList<string> preservedBad)
+    {
+        string canonicalName = EnsureSims3Extension(Path.GetFileName(saveName));
+        string stem = Path.GetFileNameWithoutExtension(canonicalName);
+
+        List<string> candidates = new();
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                continue;
+            }
+
+            candidates.Add(Path.Combine(root, canonicalName + ".bad"));
+            candidates.Add(Path.Combine(root, stem + ".bad"));
+        }
+
+        candidates.AddRange(preservedBad);
+
+        foreach (string candidate in candidates)
+        {
+            if (!IsFolderWhole(candidate))
+            {
+                continue;
+            }
+
+            string? parent = Path.GetDirectoryName(candidate);
+            if (string.IsNullOrEmpty(parent))
+            {
+                continue;
+            }
+
+            string target = Path.Combine(parent, canonicalName);
+            if (Directory.Exists(target))
+            {
+                LastGoodSave.ClearReadOnlyAttributes(target);
+                string brokenAside = $"{target}.broken-err16-{DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture)}";
+                LastGoodSave.DeleteIfPresent(brokenAside);
+                Directory.Move(target, brokenAside);
+            }
+
+            LastGoodSave.ClearReadOnlyAttributes(candidate);
+            Directory.Move(candidate, target);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFolderWhole(string folder)
+    {
+        if (!Directory.Exists(folder))
+        {
+            return false;
+        }
+
+        try
+        {
+            WorldSave save = WorldSave.ReadFolder(folder, Path.GetFileName(folder));
+            return LastGoodSave.Problem(save.Files) == null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void DeleteFolders(IEnumerable<string> folders)
+    {
+        foreach (string folder in folders)
+        {
+            LastGoodSave.DeleteIfPresent(folder);
         }
     }
 
@@ -1865,6 +2195,9 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         return process;
     }
 
+    /// <summary>Seam for launching child Windows processes (defaults to <see cref="DesktopProcessLauncher.StartProcess"/>).</summary>
+    internal Func<ProcessStartInfo, Process> StartProcess { get; set; } = DesktopProcessLauncher.StartProcess;
+
     private Process LaunchHostProcess(CancellationToken cancellationToken)
     {
         if (!string.IsNullOrEmpty(_config.Ts3SandboxieBoxName))
@@ -1888,7 +2221,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
             return LaunchWineHostProcess(startInfo, cancellationToken);
         }
 
-        Process process = Process.Start(startInfo) ?? throw new InvalidOperationException("TS3W.exe did not start.");
+        Process process = StartProcess(startInfo);
         _ownsHostProcess = true;
         return process;
     }
@@ -2026,8 +2359,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         HashSet<int> existingProcessIds = SnapshotProcessIds(processName);
         ProcessStartInfo startInfo = BuildSandboxieStartInfo(sandboxieStartPath, boxName, _config.Ts3ExecutablePath);
 
-        using Process launcher = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Sandboxie Start.exe did not start.");
+        using Process launcher = StartProcess(startInfo);
 
         Process? process = WaitForNewHostProcess(processName, _config.Ts3ExecutablePath, existingProcessIds, SandboxieProcessDiscoveryTimeout, cancellationToken);
         if (process == null)
