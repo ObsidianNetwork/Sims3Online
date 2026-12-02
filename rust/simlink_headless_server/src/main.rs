@@ -85,7 +85,21 @@ fn run() -> io::Result<()> {
     if let Some(dir) = value(&args, "--card59-scorecard-dir")? {
         return simlink_headless_server::card59_scorecard::emit(std::path::Path::new(dir));
     }
-    for ignored in unrecognized_args(&args) {
+    let world_dbpf = value(&args, "--world-dbpf")?;
+    let mut args_for_unknown_check = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in &args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--world-dbpf" {
+            skip_next = true;
+            continue;
+        }
+        args_for_unknown_check.push(arg.clone());
+    }
+    for ignored in unrecognized_args(&args_for_unknown_check) {
         eprintln!("simlink_headless_server: ignoring unrecognized argument '{ignored}'");
     }
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
@@ -96,12 +110,26 @@ fn run() -> io::Result<()> {
     if has("--static-bootstrap") && (has("--fake-driver") || pid.is_some() || has("--attach-ts3w")) {
         return Err(io::Error::other("--static-bootstrap cannot be combined with --fake-driver or a live attach"));
     }
+    if world_dbpf.is_some() && (has("--fake-driver") || pid.is_some() || has("--attach-ts3w")) {
+        return Err(io::Error::other("--world-dbpf cannot be combined with --fake-driver or a live attach"));
+    }
     if pid.is_some() && has("--attach-ts3w") {
         return Err(io::Error::other("choose --pid or --attach-ts3w, not both"));
     }
     if has("--bind-only") && (has("--serve") || has("--resident") || has("--fake-driver") || has("--static-bootstrap") || pid.is_some() || has("--attach-ts3w")) {
         return Err(io::Error::other("--bind-only cannot be combined with resident/live flags"));
     }
+    let preloaded_dbpf: Option<std::sync::Arc<Vec<u8>>> = if let Some(path) = world_dbpf {
+        let bytes = std::fs::read(path)?;
+        let driver = StaticBootstrapDriver::from_dbpf_bytes(&bytes).map_err(io::Error::other)?;
+        println!("simlink_headless_server: {}", driver.dbpf_world_summary_line());
+        if !has("--serve") && !has("--resident") && !has("--static-bootstrap") && !has("--bind-only") {
+            return Ok(());
+        }
+        Some(std::sync::Arc::new(bytes))
+    } else {
+        None
+    };
     let limit = value(&args, "--connections")?.unwrap_or("32").parse::<usize>().map_err(io::Error::other)?;
     let resident = has("--serve") || has("--resident") || has("--fake-driver") || has("--static-bootstrap") || pid.is_some() || has("--attach-ts3w");
     let admin_addr = simlink_headless_server::bind::admin_from_args(&args, resident).map_err(io::Error::other)?;
@@ -133,8 +161,11 @@ fn run() -> io::Result<()> {
             driver.configure_saves(save, checkpoint);
             Ok(driver)
         }, limit, options)?
-    } else if has("--static-bootstrap") {
-        RunningServer::start_configured(listener, admin_listener, || Ok(StaticBootstrapDriver::new()), limit, options)?
+    } else if has("--static-bootstrap") || preloaded_dbpf.is_some() {
+        RunningServer::start_configured(listener, admin_listener, move || match &preloaded_dbpf {
+            Some(bytes) => StaticBootstrapDriver::from_dbpf_bytes(bytes).map_err(io::Error::other),
+            None => Ok(StaticBootstrapDriver::new()),
+        }, limit, options)?
     } else if has("--fake-driver") {
         RunningServer::start_configured(listener, admin_listener, move || {
             let mut driver = BridgeGameDriver::new(OfflineBridge);

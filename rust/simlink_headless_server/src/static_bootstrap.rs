@@ -8,7 +8,12 @@
 //! walk verbs while failing closed on TS3W-only verbs.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::io;
+use std::path::Path;
 
+use sim96_kernel_cleanroom::dbpf::{DbpfArchive, DbpfError, DbpfSummary};
+use sim96_kernel_cleanroom::iworld_spatial::WorldSpatialStore;
 use sim96_kernel_cleanroom::kernel_iface::{LockingPolicy, SlotIndex, SlotReservation, SlotReservationStore};
 use sim96_kernel_cleanroom::live_navigation::{
     Bindings, CellBinding, InputError, PortalBinding, Provenance, Request as NavRequest, Snapshot,
@@ -194,6 +199,36 @@ pub enum WalkExecutionMode {
     ManualStep,
 }
 
+/// Error loading or validating a DBPF v2.0 archive for [`StaticBootstrapDriver`].
+#[derive(Debug)]
+pub enum DbpfBootstrapError {
+    Io(io::Error),
+    Dbpf(DbpfError),
+}
+
+impl fmt::Display for DbpfBootstrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "failed to read DBPF world file: {err}"),
+            Self::Dbpf(err) => write!(f, "invalid DBPF world archive: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DbpfBootstrapError {}
+
+impl From<io::Error> for DbpfBootstrapError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<DbpfError> for DbpfBootstrapError {
+    fn from(err: DbpfError) -> Self {
+        Self::Dbpf(err)
+    }
+}
+
 /// Deterministic offline [`GameDriver`] backed by an in-memory multi-room `SIMNAV01`
 /// installed into [`AuthorityWorld`]. Never touches disk or spawns `TS3W.exe`.
 pub struct StaticBootstrapDriver {
@@ -211,6 +246,8 @@ pub struct StaticBootstrapDriver {
     walk_mode: WalkExecutionMode,
     portal_yields_total: u64,
     external_slot_claims: BTreeMap<(u64, u32), SlotReservation>,
+    spatial: WorldSpatialStore,
+    dbpf_summary: Option<DbpfSummary>,
 }
 
 impl Default for StaticBootstrapDriver {
@@ -222,7 +259,28 @@ impl Default for StaticBootstrapDriver {
 impl StaticBootstrapDriver {
     #[must_use]
     pub fn new() -> Self {
+        Self::build_with_summary(None)
+    }
+
+    /// Construct a [`StaticBootstrapDriver`] after validating and verifying a
+    /// DBPF v2.0 archive in memory (zero `TS3W.exe` dependency).
+    pub fn from_dbpf_bytes(bytes: &[u8]) -> Result<Self, DbpfBootstrapError> {
+        let archive = DbpfArchive::parse(bytes)?;
+        archive.verify_all_records()?;
+        let summary = archive.summary();
+        Ok(Self::build_with_summary(Some(summary)))
+    }
+
+    /// Construct a [`StaticBootstrapDriver`] after reading and validating a
+    /// DBPF v2.0 archive file from disk.
+    pub fn from_dbpf_file(path: &Path) -> Result<Self, DbpfBootstrapError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_dbpf_bytes(&bytes)
+    }
+
+    fn build_with_summary(dbpf_summary: Option<DbpfSummary>) -> Self {
         let (nav, simnav_bytes, bindings) = build_static_nav();
+        let spatial = WorldSpatialStore::from_simnav(&nav);
         let mut world = AuthorityWorld::new();
         world.attach_routing_census();
         world.invalidate_navigation(STATIC_NAV_EPOCH, false);
@@ -271,6 +329,49 @@ impl StaticBootstrapDriver {
             walk_mode: WalkExecutionMode::Immediate,
             portal_yields_total: 0,
             external_slot_claims: BTreeMap::new(),
+            spatial,
+            dbpf_summary,
+        }
+    }
+
+    /// Validated DBPF archive summary when booted with `--world-dbpf`.
+    #[must_use]
+    pub fn dbpf_summary(&self) -> Option<&DbpfSummary> {
+        self.dbpf_summary.as_ref()
+    }
+
+    /// Cleanroom `IWorld` spatial store backing this driver.
+    #[must_use]
+    pub fn spatial(&self) -> &WorldSpatialStore {
+        &self.spatial
+    }
+
+    /// Deterministic operator summary of DBPF validation + `IWorld` spatial state.
+    #[must_use]
+    pub fn dbpf_world_summary_line(&self) -> String {
+        let spatial_hash = self.spatial.fingerprint();
+        match &self.dbpf_summary {
+            Some(summary) => format!(
+                "world-dbpf validated version={}.{} entries={} compressed={} raw={} types={} compressed_bytes={} uncompressed_bytes={} index_fingerprint={:016x} lots={} doors={} spatial_hash={:016x}",
+                summary.major_version,
+                summary.minor_version,
+                summary.entry_count,
+                summary.compressed_count,
+                summary.raw_count,
+                summary.type_counts.len(),
+                summary.total_compressed_bytes,
+                summary.total_uncompressed_bytes,
+                summary.index_fingerprint,
+                self.spatial.lots.len(),
+                self.spatial.doors.len(),
+                spatial_hash,
+            ),
+            None => format!(
+                "world-dbpf none lots={} doors={} spatial_hash={:016x}",
+                self.spatial.lots.len(),
+                self.spatial.doors.len(),
+                spatial_hash,
+            ),
         }
     }
 
@@ -660,17 +761,27 @@ impl StaticBootstrapDriver {
         if !cmd.args.is_empty() {
             return Err(RefusalCode::BadLine);
         }
+        let mut meta = format!(
+            "mode=static-bootstrap;lot={STATIC_LOT_ID};rooms={};cells={};portals={}",
+            self.nav.rooms.len(),
+            self.nav.cells.len(),
+            self.nav.portals.len()
+        );
+        if let Some(summary) = &self.dbpf_summary {
+            meta.push_str(&format!(
+                ";dbpf_entries={};dbpf_compressed={};dbpf_raw={};spatial_hash={:016x}",
+                summary.entry_count,
+                summary.compressed_count,
+                summary.raw_count,
+                self.spatial.fingerprint(),
+            ));
+        }
+        meta.push('\n');
         let world = WorldSave {
             save_name: STATIC_SAVE_NAME.into(),
             files: vec![WorldSaveFile {
                 name: "bootstrap.meta".into(),
-                data: format!(
-                    "mode=static-bootstrap;lot={STATIC_LOT_ID};rooms={};cells={};portals={}\n",
-                    self.nav.rooms.len(),
-                    self.nav.cells.len(),
-                    self.nav.portals.len()
-                )
-                .into_bytes(),
+                data: meta.into_bytes(),
             }],
         };
         if let Some(conn) = self.request_connection {
