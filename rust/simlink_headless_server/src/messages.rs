@@ -368,6 +368,7 @@ pub enum RefusalCode {
     // The front door's own codes (§D.2, §C.1.2, §F.2).
     LineTooLong,
     BulkMalformed,
+    StaticBootstrapUnsupported,
 }
 
 impl RefusalCode {
@@ -402,6 +403,7 @@ impl RefusalCode {
             Self::NotRun => "NotRun",
             Self::LineTooLong => "line_too_long",
             Self::BulkMalformed => "bulk_malformed",
+            Self::StaticBootstrapUnsupported => "StaticBootstrapUnsupported",
         }
     }
 
@@ -412,7 +414,7 @@ impl RefusalCode {
     }
 
     /// Every code in the table, for the gate-3 artifact and its coverage test.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::UnauthorizedClientInsertion,
         Self::ClientWorldServiceSuppressed,
         Self::NativeOracleOwned,
@@ -439,6 +441,7 @@ impl RefusalCode {
         Self::NotRun,
         Self::LineTooLong,
         Self::BulkMalformed,
+        Self::StaticBootstrapUnsupported,
     ];
 }
 

@@ -1,0 +1,932 @@
+#![forbid(unsafe_code)]
+//! Zero-TS3W static-bootstrap driver for deterministic offline headless walks.
+//!
+//! Installs a memory-only multi-room `SIMNAV01` navmesh and authored `Bindings`
+//! directly into [`AuthorityWorld`] (zero `.simnav` files written to disk, zero
+//! `simlink_bridge` or native `TS3W.exe` process dependency) and serves the
+//! public session, world bootstrap, Sim claim, client role, and `NavigateAStar`
+//! walk verbs while failing closed on TS3W-only verbs.
+
+use std::collections::{BTreeMap, HashMap};
+
+use sim96_kernel_cleanroom::live_navigation::{
+    Bindings, CellBinding, InputError, PortalBinding, Provenance, Request as NavRequest, Snapshot,
+};
+use sim96_kernel_cleanroom::routing_astar::{
+    NavCell, NavGraph, NavHeader, NavPortal, NavRoom, NavVertex, SimNav,
+    FLAG_ALLOW_WATER, NAV_FLAG_PORTALS_BIDIRECTIONAL, NAV_FORMAT_VERSION, NAV_MAGIC,
+    PATHTYPE_DOOR_PORTAL, PATHTYPE_SIM_PATH,
+};
+use sim96_kernel_cleanroom::runtime_bridge::AuthorityWorld;
+use sim96_kernel_cleanroom::wan_transport::RoleTag;
+use sim96_kernel_cleanroom::wire::PlayerId;
+use sim96_kernel_cleanroom::SimId;
+
+use crate::idmap::IdMap;
+use crate::messages::{self as m, Ack, Command, ErrFrame, RefusalCode};
+use crate::routing::RoutedEvent;
+use crate::snapshot::{Object as SnapshotObject, Sim as SnapshotSim, Snapshot as WorldSnapshot};
+use crate::transport::{DriverError, GameDriver};
+use crate::wire_v1 as w;
+use crate::world_save::{WorldSave, WorldSaveFile};
+
+pub const STATIC_LOT_ID: u64 = 100;
+pub const STATIC_WORLD_NAME: &str = "StaticBootstrap";
+pub const STATIC_SAVE_NAME: &str = "StaticBootstrap";
+pub const DEFAULT_ACTOR_ALICE: u64 = 1001;
+pub const DEFAULT_ACTOR_BOB: u64 = 1002;
+pub const DOOR_LIVING_TO_HALLWAY: u64 = 7001;
+pub const DOOR_HALLWAY_TO_STUDY: u64 = 7002;
+const STATIC_NAV_EPOCH: u64 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimPose {
+    xyz_mm: [i32; 3],
+    identity: (u64, u64, i16),
+    name: String,
+    household_id: u64,
+}
+
+impl SimPose {
+    fn default_for(wire_sim: u64) -> Self {
+        Self {
+            xyz_mm: [1_000, 0, 1_000],
+            identity: (STATIC_LOT_ID, 0, 0),
+            name: format!("Sim{wire_sim}"),
+            household_id: 1,
+        }
+    }
+
+    fn position_m(&self) -> [f32; 3] {
+        [
+            self.xyz_mm[0] as f32 / 1000.0,
+            self.xyz_mm[1] as f32 / 1000.0,
+            self.xyz_mm[2] as f32 / 1000.0,
+        ]
+    }
+}
+
+/// Build the cleanroom 3-room, 6-cell, 2-door `SIMNAV01` navmesh + authored `Bindings` in memory.
+///
+/// Layout (all cells 200 cm x 200 cm on lot 100, level 0):
+/// - Room 0 (Entry): cell 0 `[0..200, 0..200]` <-> cell 1 `[200..400, 0..200]`
+/// - Portal 1 (door `7001`): cell 1 <-> cell 2
+/// - Room 1 (Hallway): cell 2 `[400..600, 0..200]` <-> cell 3 `[600..800, 0..200]`
+/// - Portal 3 (door `7002`): cell 3 <-> cell 4
+/// - Room 2 (Study): cell 4 `[800..1000, 0..200]` <-> cell 5 `[1000..1200, 0..200]`
+fn build_static_nav() -> (SimNav, Vec<u8>, Bindings) {
+    let rooms = vec![
+        NavRoom { room_id: 0, level: 0, portal_first: 0, portal_len: 2, cell_first: 0, cell_len: 2, reserved: 0 },
+        NavRoom { room_id: 1, level: 0, portal_first: 1, portal_len: 3, cell_first: 2, cell_len: 2, reserved: 0 },
+        NavRoom { room_id: 2, level: 0, portal_first: 3, portal_len: 2, cell_first: 4, cell_len: 2, reserved: 0 },
+    ];
+    let mut cells = Vec::with_capacity(6);
+    let mut vertices = Vec::with_capacity(24);
+    let mut cell_bindings = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let x0 = i as i32 * 200;
+        let room_id = i / 2;
+        vertices.extend([
+            NavVertex { x_cm: x0, y_cm: 0, z_cm: 0 },
+            NavVertex { x_cm: x0, y_cm: 0, z_cm: 200 },
+            NavVertex { x_cm: x0 + 200, y_cm: 0, z_cm: 200 },
+            NavVertex { x_cm: x0 + 200, y_cm: 0, z_cm: 0 },
+        ]);
+        let (portal_first, portal_len) = match i {
+            0 => (0, 1),
+            1 => (0, 2),
+            2 => (1, 2),
+            3 => (2, 2),
+            4 => (3, 2),
+            _ => (4, 1),
+        };
+        cells.push(NavCell {
+            cell_id: i,
+            room_id,
+            vertex_first: (i * 4) as u16,
+            vertex_len: 4,
+            portal_first,
+            portal_len,
+            centroid_cm: [x0 + 100, 0, 100],
+            flags: 0,
+        });
+        cell_bindings.push(CellBinding {
+            cell_id: i,
+            lot_id: STATIC_LOT_ID,
+            room_id: u64::from(room_id),
+            level: 0,
+        });
+    }
+    let portals = vec![
+        NavPortal {
+            portal_id: 0, cell_a: 0, cell_b: 1, path_type: PATHTYPE_SIM_PATH, door_id: 0,
+            jamb_a_cm: [200, 50], jamb_b_cm: [200, 150], portal_y_cm: 0, width_cm: 100, lock_key: 0,
+        },
+        NavPortal {
+            portal_id: 1, cell_a: 1, cell_b: 2, path_type: PATHTYPE_DOOR_PORTAL, door_id: DOOR_LIVING_TO_HALLWAY,
+            jamb_a_cm: [400, 50], jamb_b_cm: [400, 150], portal_y_cm: 0, width_cm: 100, lock_key: 0,
+        },
+        NavPortal {
+            portal_id: 2, cell_a: 2, cell_b: 3, path_type: PATHTYPE_SIM_PATH, door_id: 0,
+            jamb_a_cm: [600, 50], jamb_b_cm: [600, 150], portal_y_cm: 0, width_cm: 100, lock_key: 0,
+        },
+        NavPortal {
+            portal_id: 3, cell_a: 3, cell_b: 4, path_type: PATHTYPE_DOOR_PORTAL, door_id: DOOR_HALLWAY_TO_STUDY,
+            jamb_a_cm: [800, 50], jamb_b_cm: [800, 150], portal_y_cm: 0, width_cm: 100, lock_key: 0,
+        },
+        NavPortal {
+            portal_id: 4, cell_a: 4, cell_b: 5, path_type: PATHTYPE_SIM_PATH, door_id: 0,
+            jamb_a_cm: [1000, 50], jamb_b_cm: [1000, 150], portal_y_cm: 0, width_cm: 100, lock_key: 0,
+        },
+    ];
+    let portal_bindings = vec![
+        PortalBinding { portal_id: 0, object_id: 0, entry_slot: 0, exit_slot: 0, cross_lot: false },
+        PortalBinding { portal_id: 1, object_id: DOOR_LIVING_TO_HALLWAY, entry_slot: 1, exit_slot: 2, cross_lot: false },
+        PortalBinding { portal_id: 2, object_id: 0, entry_slot: 0, exit_slot: 0, cross_lot: false },
+        PortalBinding { portal_id: 3, object_id: DOOR_HALLWAY_TO_STUDY, entry_slot: 3, exit_slot: 4, cross_lot: false },
+        PortalBinding { portal_id: 4, object_id: 0, entry_slot: 0, exit_slot: 0, cross_lot: false },
+    ];
+    let nav = SimNav {
+        header: NavHeader {
+            magic: *NAV_MAGIC,
+            format_version: NAV_FORMAT_VERSION,
+            flags: NAV_FLAG_PORTALS_BIDIRECTIONAL,
+            lot_id: STATIC_LOT_ID,
+            world_seed: 1,
+            ..NavHeader::default()
+        },
+        rooms,
+        cells,
+        portals,
+        templates: Vec::new(),
+        vertices,
+    };
+    let bytes = nav.to_bytes();
+    let bindings = Bindings {
+        schema_version: 1,
+        epoch: STATIC_NAV_EPOCH,
+        generation: 1,
+        provenance: Provenance::Authored,
+        cells: cell_bindings,
+        portals: portal_bindings,
+        keys_held: Vec::new(),
+        obstacles: Vec::new(),
+        actors: vec![
+            (DEFAULT_ACTOR_ALICE, SimId(2)),
+            (DEFAULT_ACTOR_BOB, SimId(3)),
+        ],
+    };
+    (nav, bytes, bindings)
+}
+
+/// Deterministic offline [`GameDriver`] backed by an in-memory multi-room `SIMNAV01`
+/// installed into [`AuthorityWorld`]. Never touches disk or spawns `TS3W.exe`.
+pub struct StaticBootstrapDriver {
+    world: AuthorityWorld,
+    nav: SimNav,
+    simnav_bytes: Vec<u8>,
+    bindings: Bindings,
+    ids: IdMap,
+    players: HashMap<i32, PlayerId>,
+    sim_poses: BTreeMap<u64, SimPose>,
+    pending_events: Vec<RoutedEvent>,
+    request_connection: Option<crate::ConnId>,
+    kernel_corr: u64,
+    observed_tick: u64,
+}
+
+impl Default for StaticBootstrapDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticBootstrapDriver {
+    #[must_use]
+    pub fn new() -> Self {
+        let (nav, simnav_bytes, bindings) = build_static_nav();
+        let mut world = AuthorityWorld::new();
+        world.attach_routing_census();
+        world.invalidate_navigation(STATIC_NAV_EPOCH, false);
+        world
+            .install_navigation(&simnav_bytes, bindings.clone())
+            .expect("static bootstrap navmesh must install cleanly");
+
+        let mut ids = IdMap::starting_at(2);
+        let alice_kernel = ids.map_wire(DEFAULT_ACTOR_ALICE).expect("alice id");
+        let bob_kernel = ids.map_wire(DEFAULT_ACTOR_BOB).expect("bob id");
+        debug_assert_eq!(alice_kernel, SimId(2));
+        debug_assert_eq!(bob_kernel, SimId(3));
+
+        let mut sim_poses = BTreeMap::new();
+        sim_poses.insert(
+            DEFAULT_ACTOR_ALICE,
+            SimPose {
+                xyz_mm: [1_000, 0, 1_000],
+                identity: (STATIC_LOT_ID, 0, 0),
+                name: "Alice".into(),
+                household_id: 1,
+            },
+        );
+        sim_poses.insert(
+            DEFAULT_ACTOR_BOB,
+            SimPose {
+                xyz_mm: [3_000, 0, 1_000],
+                identity: (STATIC_LOT_ID, 0, 0),
+                name: "Bob".into(),
+                household_id: 2,
+            },
+        );
+
+        Self {
+            world,
+            nav,
+            simnav_bytes,
+            bindings,
+            ids,
+            players: HashMap::new(),
+            sim_poses,
+            pending_events: Vec::new(),
+            request_connection: None,
+            kernel_corr: 0,
+            observed_tick: 1,
+        }
+    }
+
+    /// Current authoritative position in millimetres for a tracked Sim.
+    #[must_use]
+    pub fn sim_position_mm(&self, wire_sim: u64) -> Option<[i32; 3]> {
+        self.sim_poses.get(&wire_sim).map(|pose| pose.xyz_mm)
+    }
+
+    fn player(&mut self, public: i32) -> Result<PlayerId, RefusalCode> {
+        if let Some(player) = self.players.get(&public) {
+            return Ok(*player);
+        }
+        let next = u32::try_from(self.players.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(RefusalCode::IdSpaceFull)?;
+        let player = PlayerId(next);
+        self.players.insert(public, player);
+        Ok(player)
+    }
+
+    fn wire_to_existing_kernel(&self, wire_sim: u64) -> Option<SimId> {
+        self.bindings
+            .actors
+            .iter()
+            .find_map(|(wire, kernel)| (*wire == wire_sim).then_some(*kernel))
+    }
+
+    fn ensure_actor_bound(&mut self, wire_sim: u64) -> Result<SimId, RefusalCode> {
+        if wire_sim == 0 {
+            return Err(RefusalCode::BadLine);
+        }
+        let kernel_sim = self.ids.map_wire(wire_sim)?;
+        if !self.bindings.actors.iter().any(|(w, _)| *w == wire_sim) {
+            self.bindings.generation = self
+                .bindings
+                .generation
+                .checked_add(1)
+                .ok_or(RefusalCode::IdSpaceFull)?;
+            self.bindings.actors.push((wire_sim, kernel_sim));
+            self.world
+                .install_navigation(&self.simnav_bytes, self.bindings.clone())
+                .map_err(|_| RefusalCode::BadLine)?;
+        }
+        self.sim_poses
+            .entry(wire_sim)
+            .or_insert_with(|| SimPose::default_for(wire_sim));
+        Ok(kernel_sim)
+    }
+
+    fn emit(&mut self, corr: u64, kind: &str, fields: Vec<String>, requester: Option<crate::ConnId>) {
+        self.pending_events.push(RoutedEvent {
+            event: m::Event {
+                seq: 0,
+                tick: self.observed_tick,
+                corr,
+                kind: kind.into(),
+                fields,
+            },
+            owner: None,
+            requester,
+        });
+    }
+
+    fn snapshot_model(&self) -> WorldSnapshot {
+        let sims = self
+            .sim_poses
+            .iter()
+            .map(|(&wire_sim, pose)| SnapshotSim {
+                object_id: wire_sim,
+                name: pose.name.clone(),
+                household_id: pose.household_id,
+                position: pose.position_m(),
+                interaction_id: None,
+                owning_player_id: self.owner(wire_sim),
+                interaction_key: None,
+                lot_id: Some(pose.identity.0),
+                queue_count: Some(0),
+                posture_container: None,
+                posture_type: None,
+                description_id: Some(wire_sim),
+            })
+            .collect();
+        let objects = vec![
+            SnapshotObject {
+                object_id: DOOR_LIVING_TO_HALLWAY,
+                script_class: "Sims3.Gameplay.Objects.Door.DoorSingle".into(),
+                position: [4.0, 0.0, 1.0],
+                lot_id: Some(STATIC_LOT_ID),
+            },
+            SnapshotObject {
+                object_id: DOOR_HALLWAY_TO_STUDY,
+                script_class: "Sims3.Gameplay.Objects.Door.DoorSingle".into(),
+                position: [8.0, 0.0, 1.0],
+                lot_id: Some(STATIC_LOT_ID),
+            },
+        ];
+        WorldSnapshot {
+            tick: self.observed_tick as i64,
+            world_name: STATIC_WORLD_NAME.into(),
+            save_name: STATIC_SAVE_NAME.into(),
+            speed: "Normal".into(),
+            sims,
+            objects,
+        }
+    }
+
+    fn cell_target(&self, cell_id: u32) -> Option<([i32; 3], (u64, u64, i16))> {
+        let cell = self.nav.cells.get(cell_id as usize)?;
+        let binding = self.bindings.cells.get(cell_id as usize)?;
+        let xyz_mm = [
+            cell.centroid_cm[0].checked_mul(10)?,
+            cell.centroid_cm[1].checked_mul(10)?,
+            cell.centroid_cm[2].checked_mul(10)?,
+        ];
+        Some((xyz_mm, (binding.lot_id, binding.room_id, binding.level)))
+    }
+
+    fn resolve_goal_identity(&self, goal_xyz_mm: [i32; 3]) -> Result<(u64, u64, i16), RefusalCode> {
+        let point_cm = Snapshot::quantize_mm(goal_xyz_mm);
+        let snapshot = self
+            .world
+            .current_navigation()
+            .map_err(|_| RefusalCode::RouteFailed)?;
+        for b in &self.bindings.cells {
+            if snapshot
+                .map_cm(point_cm, b.lot_id, b.room_id, b.level, false)
+                .is_ok()
+            {
+                return Ok((b.lot_id, b.room_id, b.level));
+            }
+        }
+        Err(RefusalCode::RouteFailed)
+    }
+
+    fn release_sim(&mut self, kernel_sim: SimId, corr: u64, requester: Option<crate::ConnId>) {
+        let wire_and_owner = self
+            .ids
+            .kernel_to_wire(kernel_sim)
+            .and_then(|wire| self.owner(wire).map(|player| (wire, player)));
+        self.world.authority.owners.remove(&kernel_sim);
+        self.world.private_navigation.claim_changed(kernel_sim);
+        self.world.authority.claimed_sims.remove(&kernel_sim);
+        self.world.aspirations.claim_remove(kernel_sim);
+        self.world.authority.active_households.retain(|hh| {
+            self.world
+                .authority
+                .members
+                .get(hh)
+                .is_some_and(|members| {
+                    members
+                        .iter()
+                        .any(|s| self.world.authority.claimed_sims.contains(s))
+                })
+        });
+        if let Some((wire, player)) = wire_and_owner {
+            self.emit(corr, "SimReleased", vec![player.to_string(), wire.to_string()], requester);
+            self.emit(corr, "SimAutonomyChanged", vec![wire.to_string(), "0".into()], requester);
+        }
+    }
+
+    fn release_player_claims(&mut self, public: i32, corr: u64, requester: Option<crate::ConnId>) {
+        if let Some(player) = self.players.get(&public).copied() {
+            self.world.client_roles.remove(&player.0);
+            let sims: Vec<_> = self
+                .world
+                .authority
+                .owners
+                .iter()
+                .filter(|(_, owner)| **owner == player)
+                .map(|(sim, _)| *sim)
+                .collect();
+            for sim in sims {
+                self.release_sim(sim, corr, requester);
+            }
+            self.world.private_navigation.disconnected(player);
+        }
+    }
+
+    fn handle_join_session(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [name_hex, screen] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        m::hex_decode(name_hex).map_err(|_| RefusalCode::BadLine)?;
+        if screen != m::NULL_FIELD {
+            m::hex_decode(screen).map_err(|_| RefusalCode::BadLine)?;
+        }
+        self.player(cmd.player_id)?;
+        self.release_player_claims(cmd.player_id, 0, None);
+        self.emit(
+            cmd.corr,
+            "SessionJoined",
+            vec![
+                cmd.player_id.to_string(),
+                name_hex.clone(),
+                "~".into(),
+                m::enc_list(&[m::hex_encode("presentation_stream")]),
+            ],
+            None,
+        );
+        self.emit(cmd.corr, "GameSpeedChanged", vec!["Normal".into()], None);
+        if let Some(conn) = self.request_connection {
+            self.emit(
+                cmd.corr,
+                "FullSnapshot",
+                vec![self.snapshot_model().wire_body()],
+                Some(conn),
+            );
+            self.emit(
+                cmd.corr,
+                "LotLocalAuthorityModeChanged",
+                vec![cmd.player_id.to_string(), "FullPuppetFallback".into()],
+                Some(conn),
+            );
+        }
+        encode_ack(cmd.corr, &cmd.verb, Vec::new())
+    }
+
+    fn handle_request_world(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        if !cmd.args.is_empty() {
+            return Err(RefusalCode::BadLine);
+        }
+        let world = WorldSave {
+            save_name: STATIC_SAVE_NAME.into(),
+            files: vec![WorldSaveFile {
+                name: "bootstrap.meta".into(),
+                data: format!(
+                    "mode=static-bootstrap;lot={STATIC_LOT_ID};rooms={};cells={};portals={}\n",
+                    self.nav.rooms.len(),
+                    self.nav.cells.len(),
+                    self.nav.portals.len()
+                )
+                .into_bytes(),
+            }],
+        };
+        if let Some(conn) = self.request_connection {
+            let folder = m::hex_encode(&world.folder_name());
+            let total = world.files.len().to_string();
+            for (index, file) in world.files.iter().enumerate() {
+                self.emit(
+                    cmd.corr,
+                    "WorldFile",
+                    vec![
+                        folder.clone(),
+                        index.to_string(),
+                        total.clone(),
+                        m::hex_encode(&file.name),
+                        file.data.len().to_string(),
+                        w::b64_encode(&file.data),
+                    ],
+                    Some(conn),
+                );
+            }
+        }
+        encode_ack(cmd.corr, &cmd.verb, Vec::new())
+    }
+
+    fn handle_claim_sim(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [sim_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let wire_sim: u64 = parse_field(sim_s)?;
+        let player = self.player(cmd.player_id)?;
+        let prior_owner = self
+            .wire_to_existing_kernel(wire_sim)
+            .and_then(|k| self.world.authority.owners.get(&k).copied());
+        if let Some(existing_owner) = prior_owner {
+            if existing_owner != player {
+                return Err(RefusalCode::UnauthorizedClientInsertion);
+            }
+        }
+        let kernel_sim = self.ensure_actor_bound(wire_sim)?;
+        self.kernel_corr = self
+            .kernel_corr
+            .checked_add(1)
+            .ok_or(RefusalCode::BadLine)?;
+        let line = format!(
+            "CMD|{}|ClaimSim|{}|{}",
+            self.kernel_corr, kernel_sim.0, kernel_sim.0
+        );
+        let mut replies = Vec::new();
+        self.world
+            .handle_line(player, RoleTag::Client, &line, &mut replies);
+        if let Some(code) = first_kernel_refusal(&replies) {
+            return Err(code);
+        }
+        if prior_owner.is_none() {
+            self.emit(
+                cmd.corr,
+                "SimClaimed",
+                vec![
+                    cmd.player_id.to_string(),
+                    wire_sim.to_string(),
+                    STATIC_LOT_ID.to_string(),
+                ],
+                None,
+            );
+            self.emit(
+                cmd.corr,
+                "SimAutonomyChanged",
+                vec![wire_sim.to_string(), "1".into()],
+                None,
+            );
+        }
+        encode_ack(cmd.corr, &cmd.verb, vec![wire_sim.to_string()])
+    }
+
+    fn handle_release_sim(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [sim_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let wire_sim: u64 = parse_field(sim_s)?;
+        let player = self.player(cmd.player_id)?;
+        let Some(kernel_sim) = self.wire_to_existing_kernel(wire_sim) else {
+            return Err(RefusalCode::UnauthorizedClientInsertion);
+        };
+        if self.world.authority.owners.get(&kernel_sim) != Some(&player) {
+            return Err(RefusalCode::UnauthorizedClientInsertion);
+        }
+        self.release_sim(kernel_sim, cmd.corr, self.request_connection);
+        encode_ack(cmd.corr, &cmd.verb, Vec::new())
+    }
+
+    fn handle_set_client_role(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [role_s] = cmd.args.as_slice() else {
+            return Err(RefusalCode::BadLine);
+        };
+        let kernel_role = match role_s.as_str() {
+            "Server" => "player",
+            "Client" => "presenter",
+            _ => return Err(RefusalCode::BadLine),
+        };
+        let player = self.player(cmd.player_id)?;
+        self.kernel_corr = self
+            .kernel_corr
+            .checked_add(1)
+            .ok_or(RefusalCode::BadLine)?;
+        let line = format!("CMD|{}|SetClientRole|{kernel_role}", self.kernel_corr);
+        let mut replies = Vec::new();
+        self.world
+            .handle_line(player, RoleTag::Client, &line, &mut replies);
+        if let Some(code) = first_kernel_refusal(&replies) {
+            return Err(code);
+        }
+        encode_ack(cmd.corr, &cmd.verb, Vec::new())
+    }
+
+    fn handle_navigate_astar(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let wire_sim: u64 = match cmd.args.first() {
+            Some(s) => parse_field(s)?,
+            None => return Err(RefusalCode::BadLine),
+        };
+        let player = self.player(cmd.player_id)?;
+        let Some(kernel_sim) = self.wire_to_existing_kernel(wire_sim) else {
+            return Err(RefusalCode::UnauthorizedClientInsertion);
+        };
+        if self.world.authority.owners.get(&kernel_sim) != Some(&player) {
+            return Err(RefusalCode::UnauthorizedClientInsertion);
+        }
+        let current_pose = self
+            .sim_poses
+            .get(&wire_sim)
+            .cloned()
+            .ok_or(RefusalCode::SimNotFound)?;
+
+        let (start_xyz_mm, start_identity, goal_xyz_mm, goal_identity, flags) =
+            match cmd.args.as_slice() {
+                // Goal cell only: start from the Sim's current authoritative position.
+                [_, goal_cell_s, flags_s] => {
+                    let goal_cell: u32 = parse_field(goal_cell_s)?;
+                    let flags: u32 = parse_field(flags_s)?;
+                    let Some((goal_xyz_mm, goal_identity)) = self.cell_target(goal_cell) else {
+                        return Ok(refusal_with_text(cmd, RefusalCode::RouteFailed, "unknown goal cell"));
+                    };
+                    (current_pose.xyz_mm, current_pose.identity, goal_xyz_mm, goal_identity, flags)
+                }
+                // Explicit start cell (or "~" for current position) + goal cell.
+                [_, start_cell_s, goal_cell_s, flags_s] => {
+                    let goal_cell: u32 = parse_field(goal_cell_s)?;
+                    let flags: u32 = parse_field(flags_s)?;
+                    let (start_xyz_mm, start_identity) = if start_cell_s == m::NULL_FIELD {
+                        (current_pose.xyz_mm, current_pose.identity)
+                    } else {
+                        let start_cell: u32 = parse_field(start_cell_s)?;
+                        let Some(target) = self.cell_target(start_cell) else {
+                            return Ok(refusal_with_text(cmd, RefusalCode::RouteFailed, "unknown start cell"));
+                        };
+                        target
+                    };
+                    let Some((goal_xyz_mm, goal_identity)) = self.cell_target(goal_cell) else {
+                        return Ok(refusal_with_text(cmd, RefusalCode::RouteFailed, "unknown goal cell"));
+                    };
+                    (start_xyz_mm, start_identity, goal_xyz_mm, goal_identity, flags)
+                }
+                // Goal XYZ in mm: start from the Sim's current authoritative position.
+                [_, gx_s, gy_s, gz_s, flags_s] => {
+                    let goal_xyz_mm = [parse_field(gx_s)?, parse_field(gy_s)?, parse_field(gz_s)?];
+                    let flags: u32 = parse_field(flags_s)?;
+                    let Ok(goal_identity) = self.resolve_goal_identity(goal_xyz_mm) else {
+                        return Ok(refusal_with_text(cmd, RefusalCode::RouteFailed, "goal out of bounds"));
+                    };
+                    (current_pose.xyz_mm, current_pose.identity, goal_xyz_mm, goal_identity, flags)
+                }
+                // Goal XYZ in mm + explicit (lot, room, level): start from current authoritative position.
+                [_, gx_s, gy_s, gz_s, lot_s, room_s, level_s, flags_s] => {
+                    let goal_xyz_mm = [parse_field(gx_s)?, parse_field(gy_s)?, parse_field(gz_s)?];
+                    let goal_identity = (parse_field(lot_s)?, parse_field(room_s)?, parse_field(level_s)?);
+                    let flags: u32 = parse_field(flags_s)?;
+                    (current_pose.xyz_mm, current_pose.identity, goal_xyz_mm, goal_identity, flags)
+                }
+                _ => return Err(RefusalCode::BadLine),
+            };
+
+        if flags & !FLAG_ALLOW_WATER != 0 {
+            return Ok(refusal_with_text(cmd, RefusalCode::RouteFailed, "unsupported navigation flags"));
+        }
+
+        let request = NavRequest {
+            epoch: self.bindings.epoch,
+            generation: self.bindings.generation,
+            corr: cmd.corr,
+            actor_sim_id: wire_sim,
+            kernel_sim,
+            start_xyz_mm,
+            goal_xyz_mm,
+            start_identity,
+            goal_identity,
+            flags,
+        };
+        self.world.navigate_requests += 1;
+        let pinned = match self.world.plan_navigation(request) {
+            Ok(pinned) => pinned,
+            Err(error) => {
+                return Ok(refusal_with_text(
+                    cmd,
+                    RefusalCode::RouteFailed,
+                    &nav_error_text(error),
+                ));
+            }
+        };
+
+        let plan = pinned.plan();
+        let snapshot = pinned.snapshot();
+        // Verify every crossed door matches the installed portal bindings.
+        for crossing in &plan.door_crossings {
+            let valid_portal = snapshot.bindings().portals.iter().any(|b| {
+                b.portal_id == crossing.portal_id
+                    && b.object_id == crossing.door_guid
+                    && b.object_id != 0
+            });
+            if !valid_portal {
+                return Ok(refusal_with_text(
+                    cmd,
+                    RefusalCode::RouteFailed,
+                    "missing portal door binding",
+                ));
+            }
+        }
+
+        let boundary = snapshot.graph().boundary_legs(plan);
+        let legs = u32::try_from(boundary.len()).unwrap_or(u32::MAX);
+        let hash = NavGraph::plan_hash(plan);
+        let cost_mm = plan.total_cost_mm;
+        let mut frames = Vec::with_capacity(boundary.len() + 1);
+        frames.push(format!(
+            "Rt|{}|{}|{}|{:016x}|{}",
+            cmd.corr, wire_sim, legs, hash, cost_mm
+        ));
+        for (leg_index, leg) in (0u32..).zip(&boundary) {
+            let [x, y, z] = leg.to_cm;
+            frames.push(format!(
+                "Vp|rt|{}|{}|{}|{}|{}|{}|{}",
+                cmd.corr, wire_sim, leg_index, leg.path_type, x, y, z
+            ));
+        }
+
+        self.observed_tick += 1;
+        self.world.clock.native_tick_cnt = self.observed_tick;
+        self.world.plans_served += 1;
+        self.world
+            .routes
+            .insert(kernel_sim.0, (plan.goal_cell, legs, cost_mm, hash));
+        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+            pose.xyz_mm = goal_xyz_mm;
+            pose.identity = goal_identity;
+        }
+
+        for batch in frames.chunks(crate::presentation::MAX_LINES) {
+            let encoded: Vec<_> = batch
+                .iter()
+                .map(|line| m::hex_encode(&format!("0|{line}")))
+                .collect();
+            self.emit(cmd.corr, "SimAnimation", vec![m::enc_list(&encoded)], None);
+        }
+
+        encode_ack(
+            cmd.corr,
+            &cmd.verb,
+            vec![
+                format!("legs={legs}"),
+                format!("cost_mm={cost_mm}"),
+                format!("hash={hash:016x}"),
+                format!("tick={}", self.observed_tick),
+            ],
+        )
+    }
+
+    fn dispatch(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        match cmd.verb.as_str() {
+            "JoinSession" => self.handle_join_session(cmd),
+            "LeaveSession" => {
+                if !cmd.args.is_empty() {
+                    return Err(RefusalCode::BadLine);
+                }
+                self.release_player_claims(cmd.player_id, cmd.corr, self.request_connection);
+                encode_ack(cmd.corr, &cmd.verb, Vec::new())
+            }
+            "RequestWorld" => self.handle_request_world(cmd),
+            "ClaimSim" => self.handle_claim_sim(cmd),
+            "ReleaseSim" => self.handle_release_sim(cmd),
+            "SetClientRole" => self.handle_set_client_role(cmd),
+            "AckSnapshot" => {
+                let [tick_s] = cmd.args.as_slice() else {
+                    return Err(RefusalCode::BadLine);
+                };
+                let _: i64 = parse_field(tick_s)?;
+                encode_ack(cmd.corr, &cmd.verb, Vec::new())
+            }
+            "NavigateAStar" => self.handle_navigate_astar(cmd),
+            verb if crate::bridge_driver::PUBLIC_VERBS
+                .iter()
+                .any(|(known, _)| *known == verb) =>
+            {
+                Err(RefusalCode::StaticBootstrapUnsupported)
+            }
+            _ => Err(RefusalCode::BadLine),
+        }
+    }
+}
+
+impl GameDriver for StaticBootstrapDriver {
+    fn adjudicate(&mut self, cmd: &Command) -> Result<Vec<u8>, DriverError> {
+        Ok(match self.dispatch(cmd) {
+            Ok(reply) => reply,
+            Err(code) => refusal(cmd, code),
+        })
+    }
+
+    fn adjudicate_for(&mut self, conn: crate::ConnId, cmd: &Command) -> Result<Vec<u8>, DriverError> {
+        self.request_connection = Some(conn);
+        let reply = self.adjudicate(cmd);
+        self.request_connection = None;
+        reply
+    }
+
+    fn poll_event_lines(&mut self) -> Result<Vec<Vec<u8>>, DriverError> {
+        Ok(Vec::new())
+    }
+
+    fn poll_routed_events(&mut self) -> Result<Vec<RoutedEvent>, DriverError> {
+        Ok(std::mem::take(&mut self.pending_events))
+    }
+
+    fn take_pending_events(&mut self) -> Vec<RoutedEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn recorder(&mut self, args: &[String]) -> Result<String, DriverError> {
+        Ok(match args.first().map(String::as_str) {
+            Some("ring-on") => "recorder=on;ring=on".into(),
+            Some("snapshot") => "drivers=".into(),
+            Some("push-off") => "push=off".into(),
+            _ => "seq=0;more=0".into(),
+        })
+    }
+
+    fn claimed_sims(&self) -> Vec<u64> {
+        let mut sims: Vec<_> = self
+            .world
+            .authority
+            .owners
+            .keys()
+            .filter_map(|sim| self.ids.kernel_to_wire(*sim))
+            .collect();
+        sims.sort_unstable();
+        sims
+    }
+
+    fn owner(&self, sim: u64) -> Option<i32> {
+        self.world.authority.owners.iter().find_map(|(kernel, owner)| {
+            if self.ids.kernel_to_wire(*kernel) != Some(sim) {
+                return None;
+            }
+            self.players
+                .iter()
+                .find_map(|(public, player)| (*player == *owner).then_some(*public))
+        })
+    }
+
+    fn routing_state(&self) -> Option<String> {
+        Some(format!(
+            "navigate_requests={}|plans_served={}|native_oracle_owned={}|road_place_requests={}|road_place_served={}|road_load_failures={}",
+            self.world.navigate_requests,
+            self.world.plans_served,
+            self.world.native_oracle_owned_text(),
+            self.world.road_place_requests,
+            self.world.road_place_served,
+            self.world.road_load_failures
+        ))
+    }
+
+    fn release_player(&mut self, public: i32) {
+        self.release_player_claims(public, 0, None);
+    }
+}
+
+fn parse_field<T: std::str::FromStr>(field: &str) -> Result<T, RefusalCode> {
+    field.parse().map_err(|_| RefusalCode::BadLine)
+}
+
+fn encode_ack(corr: u64, verb: &str, fields: Vec<String>) -> Result<Vec<u8>, RefusalCode> {
+    w::encode_ack(&Ack {
+        corr,
+        verb: verb.to_owned(),
+        fields,
+    })
+    .map(String::into_bytes)
+    .map_err(|_| RefusalCode::BadLine)
+}
+
+fn refusal(cmd: &Command, code: RefusalCode) -> Vec<u8> {
+    w::encode_err(&ErrFrame {
+        corr: cmd.corr,
+        code,
+        verb: cmd.verb.clone(),
+        hex_text: String::new(),
+    })
+    .expect("validated refusal fields")
+    .into_bytes()
+}
+
+fn refusal_with_text(cmd: &Command, code: RefusalCode, text: &str) -> Vec<u8> {
+    w::encode_err(&ErrFrame {
+        corr: cmd.corr,
+        code,
+        verb: cmd.verb.clone(),
+        hex_text: m::hex_encode(text),
+    })
+    .expect("validated refusal fields")
+    .into_bytes()
+}
+
+fn first_kernel_refusal(replies: &[String]) -> Option<RefusalCode> {
+    replies
+        .iter()
+        .filter(|line| line.starts_with("ERR|"))
+        .filter_map(|line| line.split('|').nth(2))
+        .filter_map(RefusalCode::parse)
+        .find(|code| {
+            matches!(
+                code,
+                RefusalCode::UnauthorizedClientInsertion
+                    | RefusalCode::ClientWorldServiceSuppressed
+                    | RefusalCode::SlotAlreadyReserved
+                    | RefusalCode::NativeOracleOwned
+                    | RefusalCode::ClientReselectForbidden
+            )
+        })
+}
+
+fn nav_error_text(error: InputError) -> String {
+    match error {
+        InputError::NoData => "no navigation data".into(),
+        InputError::StaleGeneration => "stale navigation generation".into(),
+        InputError::InvalidBinding => "invalid navigation binding".into(),
+        InputError::AmbiguousCell => "ambiguous navigation cell".into(),
+        InputError::Kernel(k) => format!("{k:?}"),
+    }
+}

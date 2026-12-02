@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Write};
 use simlink_headless_server::bind::{bind_all, posture_from_args, unrecognized_args};
 use simlink_headless_server::bridge_driver::{BridgeGameDriver, OfflineBridge};
 use simlink_headless_server::serve::{RunningServer, StreamOptions, read_bounded_line};
+use simlink_headless_server::static_bootstrap::StaticBootstrapDriver;
 use simlink_headless_server::wire_v1 as w;
 
 fn value<'a>(args: &'a [String], flag: &str) -> io::Result<Option<&'a str>> {
@@ -92,14 +93,17 @@ fn run() -> io::Result<()> {
     if has("--fake-driver") && (pid.is_some() || has("--attach-ts3w")) {
         return Err(io::Error::other("--fake-driver cannot be combined with a live attach"));
     }
+    if has("--static-bootstrap") && (has("--fake-driver") || pid.is_some() || has("--attach-ts3w")) {
+        return Err(io::Error::other("--static-bootstrap cannot be combined with --fake-driver or a live attach"));
+    }
     if pid.is_some() && has("--attach-ts3w") {
         return Err(io::Error::other("choose --pid or --attach-ts3w, not both"));
     }
-    if has("--bind-only") && (has("--serve") || has("--resident") || has("--fake-driver") || pid.is_some() || has("--attach-ts3w")) {
+    if has("--bind-only") && (has("--serve") || has("--resident") || has("--fake-driver") || has("--static-bootstrap") || pid.is_some() || has("--attach-ts3w")) {
         return Err(io::Error::other("--bind-only cannot be combined with resident/live flags"));
     }
     let limit = value(&args, "--connections")?.unwrap_or("32").parse::<usize>().map_err(io::Error::other)?;
-    let resident = has("--serve") || has("--resident") || has("--fake-driver") || pid.is_some() || has("--attach-ts3w");
+    let resident = has("--serve") || has("--resident") || has("--fake-driver") || has("--static-bootstrap") || pid.is_some() || has("--attach-ts3w");
     let admin_addr = simlink_headless_server::bind::admin_from_args(&args, resident).map_err(io::Error::other)?;
     let options = StreamOptions::from_args(&args).map_err(io::Error::other)?;
     let posture = posture_from_args(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -129,6 +133,8 @@ fn run() -> io::Result<()> {
             driver.configure_saves(save, checkpoint);
             Ok(driver)
         }, limit, options)?
+    } else if has("--static-bootstrap") {
+        RunningServer::start_configured(listener, admin_listener, || Ok(StaticBootstrapDriver::new()), limit, options)?
     } else if has("--fake-driver") {
         RunningServer::start_configured(listener, admin_listener, move || {
             let mut driver = BridgeGameDriver::new(OfflineBridge);
@@ -136,7 +142,7 @@ fn run() -> io::Result<()> {
             Ok(driver)
         }, limit, options)?
     } else {
-        return Err(io::Error::other("resident mode requires --fake-driver, --pid <pid>, or --attach-ts3w"));
+        return Err(io::Error::other("resident mode requires --fake-driver, --static-bootstrap, --pid <pid>, or --attach-ts3w"));
     };
     let shutdown = server.shutdown_handle();
     ctrlc::set_handler(move || shutdown.shutdown()).map_err(io::Error::other)?;

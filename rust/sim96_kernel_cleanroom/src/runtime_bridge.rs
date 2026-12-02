@@ -684,6 +684,11 @@ impl AuthorityWorld {
         self.navigation.plan(request)
     }
 
+    pub fn current_navigation(&self)
+        -> Result<std::sync::Arc<crate::live_navigation::Snapshot>, crate::live_navigation::InputError> {
+        self.navigation.current()
+    }
+
     pub fn validate_navigation_offer(&self, plan: &crate::live_navigation::PinnedPlan)
         -> Result<(), crate::live_navigation::InputError> {
         self.navigation.validate_pending(plan)
