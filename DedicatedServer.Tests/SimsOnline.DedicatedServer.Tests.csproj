@@ -150,6 +150,11 @@
     <Compile Include="..\SimsOnlineServerHostMod\RustPrivateNavigation.cs" Link="Linked\RustPrivateNavigation.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\ClientBoundaryRoute.cs" Link="Linked\ClientBoundaryRoute.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\RustLiveSimNavBuilder.cs" Link="Linked\RustLiveSimNavBuilder.cs" />
+    <!-- freed-object / Boehm GC callback-pin and validity guards for server host recorders. C#2-only pure helpers. -->
+    <Compile Include="..\SimsOnlineServerHostMod\ObjectsRecorder.cs" Link="Linked\ObjectsRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\EventQueueRecorder.cs" Link="Linked\EventQueueRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\WorldRecorder.cs" Link="Linked\WorldRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\RouteRecorder.cs" Link="Linked\RouteRecorder.cs" />
   </ItemGroup>
   <!-- P5.6: MirrorCoordinator.cs needs SimsOnline.Client namespace; the test project already references
        SimsOnline.DedicatedServer which provides MirrorEngine, IMirrorHost, Protocol types. -->

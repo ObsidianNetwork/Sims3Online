@@ -2,12 +2,158 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+#if !CARD55_PURE
+using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.Interactions;
 using Sims3.Gameplay.ObjectComponents;
 using Sims3.SimIFace;
+#endif
 
 namespace SimsOnlineServerHost
 {
+    // PURE C#2 callback-pinning table and freed-object sweep policy for RouteRecorder (linked into DedicatedServer.Tests).
+    internal sealed class RouteCallbackPinTable
+    {
+        internal const int MaxCallbacks = 256;
+
+        private sealed class PinPair
+        {
+            internal Delegate Callback;
+            internal Delegate Condition;
+        }
+
+        private readonly List<PinPair> mPins = new List<PinPair>();
+
+        internal int Count { get { return mPins.Count; } }
+
+        internal void Pin(Delegate callback, Delegate condition)
+        {
+            if (callback == null && condition == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < mPins.Count; i++)
+            {
+                if (Delegate.Equals(mPins[i].Callback, callback) && Delegate.Equals(mPins[i].Condition, condition))
+                {
+                    return;
+                }
+            }
+
+            if (mPins.Count >= MaxCallbacks)
+            {
+                mPins.RemoveAt(0);
+            }
+
+            PinPair pair = new PinPair();
+            pair.Callback = callback;
+            pair.Condition = condition;
+            mPins.Add(pair);
+        }
+
+        internal void Unpin(Delegate callback)
+        {
+            if (callback == null)
+            {
+                return;
+            }
+
+            for (int i = mPins.Count - 1; i >= 0; i--)
+            {
+                if (Delegate.Equals(mPins[i].Callback, callback))
+                {
+                    mPins.RemoveAt(i);
+                }
+            }
+        }
+
+        internal void TransferTo(RouteCallbackPinTable target)
+        {
+            if (target == null || object.ReferenceEquals(target, this))
+            {
+                return;
+            }
+
+            for (int i = 0; i < mPins.Count; i++)
+            {
+                target.Pin(mPins[i].Callback, mPins[i].Condition);
+            }
+
+            mPins.Clear();
+        }
+
+        internal void Clear()
+        {
+            mPins.Clear();
+        }
+    }
+
+    internal static class RouteGuardPolicy
+    {
+        internal static bool IsSimAlive(bool guidValid, bool objectsValid, bool simFound, bool hasBeenDestroyed)
+        {
+            return guidValid && objectsValid && simFound && !hasBeenDestroyed;
+        }
+
+        internal static bool IsGameObjectAlive(bool guidValid, bool objectsValid, bool objFound, bool hasBeenDestroyed)
+        {
+            return guidValid && objectsValid && objFound && !hasBeenDestroyed;
+        }
+
+        internal static bool ShouldRetainStoppingRoute(bool routeNull, bool routeDisposed, bool simAlive)
+        {
+            return !routeNull && !routeDisposed && simAlive;
+        }
+
+        internal static string EvaluateOpenRoute(
+            bool routeNull,
+            bool routeDisposed,
+            bool routeSent,
+            bool simAlive,
+            bool stopping,
+            bool routeActive,
+            bool betweenFootLegs,
+            bool stillFollowing,
+            long elapsedStopMs,
+            long stopRestCapMs,
+            out bool dropWithoutStop)
+        {
+            if (routeNull)
+            {
+                dropWithoutStop = true;
+                return null;
+            }
+
+            if (routeDisposed)
+            {
+                dropWithoutStop = !routeSent;
+                return routeSent ? "inactive" : null;
+            }
+
+            if (!simAlive)
+            {
+                dropWithoutStop = false;
+                return "inactive";
+            }
+
+            dropWithoutStop = false;
+            if (stopping)
+            {
+                return (!stillFollowing || elapsedStopMs > stopRestCapMs) ? "stop" : null;
+            }
+
+            if (!routeActive)
+            {
+                return betweenFootLegs ? null : "inactive";
+            }
+
+            return stillFollowing ? null : "arrived";
+        }
+    }
+
+#if !CARD55_PURE
     // The motion boundary (docs/architecture-deep-dive/boundary-seams.md). Every walk in the game is a Sims3.SimIFace.Route, built from
     // the constructor the engine leaves in AppDomain data ("RouteCtor", cached in Route.sCtorInfo), and starts moving in
     // Route.Start(RouteAnimationSpec, RouteStartFlags): the path is planned by then, and the spec is the walk style. On the
@@ -33,6 +179,8 @@ namespace SimsOnlineServerHost
         internal static long StopsRefused;
 
         private bool mSent;
+        private bool mDisposed;
+        private uint mCachedHandle;
         private ulong mSim;
         private int mLeg; // the leg the motion watch notes (route_fields): Starts on this Route before this one (RouteLegIndex)
         private int mStartsOnRoute; // every Start on this Route instance; never reset by a stop or an Rx
@@ -51,17 +199,179 @@ namespace SimsOnlineServerHost
         // adds one with the matrix's forward): a route that does not move the Sim is that turn (SendTurn).
         private Vector3 mDestFacing;
         private bool mHasDestFacing;
+        private readonly RouteCallbackPinTable mCallbackPins = new RouteCallbackPinTable();
         // A stopped walk still routing this long after its Stop ends where its Sim is (the slowest rest seen: 0.9 s).
         private const long StopRestCapMs = 3000L;
 
         public RouteRecorder()
         {
+            mCachedHandle = SafeBaseHandle();
         }
 
         public RouteRecorder(IScriptProxy simObj, uint ageGenderFlags)
             : base(simObj, ageGenderFlags)
         {
             mAgeGenderFlags = ageGenderFlags;
+            mCachedHandle = SafeBaseHandle();
+        }
+
+        private uint SafeBaseHandle()
+        {
+            if (mDisposed)
+            {
+                return mCachedHandle;
+            }
+
+            try
+            {
+                uint handle = base.Handle;
+                if (handle != 0u)
+                {
+                    mCachedHandle = handle;
+                }
+                return handle != 0u ? handle : mCachedHandle;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return mCachedHandle;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return mCachedHandle;
+            }
+        }
+
+        private static bool SafeObjectsIsValid(ObjectGuid id)
+        {
+            if (!id.IsValid)
+            {
+                return false;
+            }
+
+            try
+            {
+                return Objects.IsValid(id);
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+        }
+
+        private static Sim SafeLookupSim(ulong simId)
+        {
+            return simId == 0uL ? null : SafeLookupSim(new ObjectGuid(simId));
+        }
+
+        private static Sim SafeLookupSim(ObjectGuid id)
+        {
+            bool guidValid = id.IsValid;
+            bool objectsValid = guidValid && SafeObjectsIsValid(id);
+            if (!objectsValid)
+            {
+                return null;
+            }
+
+            try
+            {
+                Sim sim = id.ObjectFromId<Sim>();
+                return RouteGuardPolicy.IsSimAlive(guidValid, objectsValid, sim != null, sim != null && sim.HasBeenDestroyed) ? sim : null;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
+        }
+
+        private static GameObject SafeLookupGameObject(ObjectGuid id)
+        {
+            bool guidValid = id.IsValid;
+            bool objectsValid = guidValid && SafeObjectsIsValid(id);
+            if (!objectsValid)
+            {
+                return null;
+            }
+
+            try
+            {
+                GameObject obj = id.ObjectFromId<GameObject>();
+                return RouteGuardPolicy.IsGameObjectAlive(guidValid, objectsValid, obj != null, obj != null && obj.HasBeenDestroyed) ? obj : null;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
+        }
+
+        private static bool IsDestroyedManagedObject(ObjectGuid id)
+        {
+            if (!id.IsValid)
+            {
+                return true;
+            }
+
+            try
+            {
+                GameObject obj = id.ObjectFromId<GameObject>();
+                return obj != null && obj.HasBeenDestroyed;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return true;
+            }
+        }
+
+        private static InteractionInstance SafeCurrentInteraction(Sim follower)
+        {
+            if (follower == null || follower.HasBeenDestroyed)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (follower.InteractionQueue == null)
+                {
+                    return null;
+                }
+                return follower.InteractionQueue.GetCurrentInteraction();
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
         }
 
         private static FieldInfo CtorField()
@@ -73,9 +383,17 @@ namespace SimsOnlineServerHost
         {
             get
             {
-                FieldInfo field = CtorField();
-                ConstructorInfo ctor = field == null ? null : field.GetValue(null) as ConstructorInfo;
-                return ctor != null && ctor.DeclaringType == typeof(RouteRecorder);
+                try
+                {
+                    FieldInfo field = CtorField();
+                    ConstructorInfo ctor = field == null ? null : field.GetValue(null) as ConstructorInfo;
+                    return ctor != null && ctor.DeclaringType == typeof(RouteRecorder);
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                    return false;
+                }
             }
         }
 
@@ -122,6 +440,11 @@ namespace SimsOnlineServerHost
         // anything else is the native search, counted by its reason (RustRoutePlan.Report).
         public override RoutePlanResult Plan()
         {
+            if (mDisposed)
+            {
+                return new RoutePlanResult();
+            }
+
             RoutePlanResult rust;
             if (TryRustPlan(RustRoutePlan.EntryPlan, false, Vector3.Zero, out rust))
             {
@@ -151,6 +474,11 @@ namespace SimsOnlineServerHost
 
         public override RoutePlanResult PlanFromPoint(Vector3 startPosition)
         {
+            if (mDisposed)
+            {
+                return new RoutePlanResult();
+            }
+
             RoutePlanResult rust;
             if (TryRustPlan(RustRoutePlan.EntryPlanFromPoint, true, startPosition, out rust))
             {
@@ -180,6 +508,11 @@ namespace SimsOnlineServerHost
 
         public override RoutePlanResult Replan()
         {
+            if (mDisposed)
+            {
+                return new RoutePlanResult();
+            }
+
             RoutePlanResult rust;
             if (TryRustPlan(RustRoutePlan.EntryReplan, false, Vector3.Zero, out rust))
             {
@@ -209,6 +542,11 @@ namespace SimsOnlineServerHost
 
         public override RoutePlanResult ReplanFromPoint(Vector3 fromPt)
         {
+            if (mDisposed)
+            {
+                return new RoutePlanResult();
+            }
+
             RoutePlanResult rust;
             if (TryRustPlan(RustRoutePlan.EntryReplanFromPoint, true, fromPt, out rust))
             {
@@ -244,9 +582,8 @@ namespace SimsOnlineServerHost
         // For the census: the Sim's current interaction (or "none") and the nearest game callers of this search.
         private static string GameAsker(ulong sim)
         {
-            Sim follower = new ObjectGuid(sim).ObjectFromId<Sim>();
-            Sims3.Gameplay.Interactions.InteractionInstance head = follower != null && follower.InteractionQueue != null
-                ? follower.InteractionQueue.GetCurrentInteraction() : null;
+            Sim follower = SafeLookupSim(sim);
+            InteractionInstance head = SafeCurrentInteraction(follower);
             return (head == null ? "none" : head.GetType().Name) + "@" + MotionWatch.Callers(4);
         }
 
@@ -274,8 +611,8 @@ namespace SimsOnlineServerHost
 
                 // With no current interaction the asker is a game system (the stuck check, a reset's placement, a turn):
                 // refusing it makes the game think the Sim is stuck and reset it (boot claude-v18k), so it plans.
-                Sim follower = new ObjectGuid(sim).ObjectFromId<Sim>();
-                if (follower == null || follower.InteractionQueue == null || follower.InteractionQueue.GetCurrentInteraction() == null)
+                Sim follower = SafeLookupSim(sim);
+                if (SafeCurrentInteraction(follower) == null)
                 {
                     return false;
                 }
@@ -318,14 +655,14 @@ namespace SimsOnlineServerHost
                 }
 
                 ulong sim = SimFollower();
-                Sim follower = sim != 0uL ? new ObjectGuid(sim).ObjectFromId<Sim>() : null;
+                Sim follower = SafeLookupSim(sim);
                 string why = "";
                 if (!copyWalk)
                 {
                     why = "object";
                     if (follower != null)
                     {
-                        Sims3.Gameplay.Interactions.InteractionInstance head = follower.InteractionQueue != null ? follower.InteractionQueue.GetCurrentInteraction() : null;
+                        InteractionInstance head = SafeCurrentInteraction(follower);
                         why = head == null ? "none@" + MotionWatch.Callers(4) : head.GetType().Name;
                     }
 
@@ -333,7 +670,8 @@ namespace SimsOnlineServerHost
                 }
 
                 bool slow = ms >= PlanCensus.SlowMs;
-                string fullName = follower != null && follower.FullName != null ? follower.FullName.Replace(' ', '_') : null;
+                string fullName = follower != null && !follower.HasBeenDestroyed && follower.FullName != null
+                    ? follower.FullName.Replace(' ', '_') : null;
                 PlanCensus.Census.Plan(sim, fullName, !succeeded, slow);
                 if (!slow)
                 {
@@ -385,15 +723,16 @@ namespace SimsOnlineServerHost
         // that fails leaves its field "-".
         private void FillSlowRow(RoutePlanRow row, RoutePlanResult planned, Sim follower, bool hasStart, Vector3 start, bool cleared)
         {
+            bool liveFollower = follower != null && !follower.HasBeenDestroyed;
             try
             {
-                if (hasStart || follower != null)
+                if (hasStart || liveFollower)
                 {
                     row.From = PlaceOf(hasStart ? start : follower.Position);
                 }
 
                 Vector3 dest;
-                if (GetDestPoint(out dest))
+                if (!mDisposed && GetDestPoint(out dest))
                 {
                     row.To = PlaceOf(dest);
                 }
@@ -404,12 +743,14 @@ namespace SimsOnlineServerHost
                 {
                     throw;
                 }
+
+                SwallowedErrors.Note();
             }
 
             try
             {
                 long bits = 0L;
-                for (int i = 0; i < sRowOptions.Length; i++)
+                for (int i = 0; !mDisposed && i < sRowOptions.Length; i++)
                 {
                     if (GetOption(sRowOptions[i]))
                     {
@@ -428,13 +769,17 @@ namespace SimsOnlineServerHost
                 {
                     throw;
                 }
+
+                SwallowedErrors.Note();
             }
 
             try
             {
-                if (follower != null)
+                if (liveFollower && !follower.HasBeenDestroyed)
                 {
-                    bool inVehicle = follower.Parent is Sims3.Gameplay.Objects.Vehicles.Vehicle;
+                    GameObject parentObj = follower.Parent as GameObject;
+                    bool inVehicle = (parentObj == null || !parentObj.HasBeenDestroyed)
+                        && follower.Parent is Sims3.Gameplay.Objects.Vehicles.Vehicle;
                     row.Car = (inVehicle ? "1:" : "0:") + (follower.Posture != null ? follower.Posture.GetType().Name : "none");
                 }
             }
@@ -444,6 +789,8 @@ namespace SimsOnlineServerHost
                 {
                     throw;
                 }
+
+                SwallowedErrors.Note();
             }
         }
 
@@ -636,7 +983,7 @@ namespace SimsOnlineServerHost
             public bool Portal(RustPrivateNavigation.Leg approach, RustPrivateNavigation.Leg through, RustPrivateNavigation.Leg exit)
             {
                 ObjectGuid id = new ObjectGuid(through.Object);
-                Sims3.Gameplay.Abstracts.GameObject obj = id.ObjectFromId<Sims3.Gameplay.Abstracts.GameObject>();
+                GameObject obj = SafeLookupGameObject(id);
                 PortalComponent portal = obj == null ? null : obj.PortalComponent;
                 if (portal == null) throw new FormatException("portal object unavailable");
                 Slot[] pair = portal.GetSlotsForLaneIndex(0);
@@ -673,25 +1020,100 @@ namespace SimsOnlineServerHost
                     false, true, PathType.SimPath);
             }
         }
-        internal bool PrivateFinished { get { return !IsActive || !StillFollowing(mSim); } }
+        internal bool PrivateFinished
+        {
+            get
+            {
+                if (mDisposed)
+                {
+                    return true;
+                }
+
+                try { return !IsActive || !StillFollowing(mSim); }
+                catch (NullReferenceException) { SwallowedErrors.Note(); return true; }
+                catch (ObjectDisposedException) { SwallowedErrors.Note(); return true; }
+            }
+        }
+
         internal void RevokePrivatePlan()
         {
             mPrivateRequest = 0;
-            Stop(StopMode.kStop_Hard);
+            if (!mDisposed)
+            {
+                try { Stop(StopMode.kStop_Hard); }
+                catch (NullReferenceException) { SwallowedErrors.Note(); }
+                catch (ObjectDisposedException) { SwallowedErrors.Note(); }
+            }
         }
+
         internal void RetirePrivatePlan()
         {
             ulong id = mPrivateRequest; mPrivateRequest = 0;
             RustLiveSimNavBuilder.Cancel(id);
         }
+
+        public override void RegisterCallback(RouteCallback callback, RouteCallbackType triggerType, RouteCallbackCondition triggerCondition)
+        {
+            if (mDisposed)
+            {
+                return;
+            }
+
+            mCallbackPins.Pin(callback, triggerCondition);
+            try { base.RegisterCallback(callback, triggerType, triggerCondition); }
+            catch (NullReferenceException) { SwallowedErrors.Note(); }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); }
+        }
+
+        public override void UnregisterCallback(RouteCallback callback)
+        {
+            mCallbackPins.Unpin(callback);
+            if (mDisposed)
+            {
+                return;
+            }
+
+            try { base.UnregisterCallback(callback); }
+            catch (NullReferenceException) { SwallowedErrors.Note(); }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); }
+        }
+
+        public override void TransferCallbacksTo(Sims3.SimIFace.Route targetRoute)
+        {
+            if (mDisposed)
+            {
+                return;
+            }
+
+            RouteRecorder target = targetRoute as RouteRecorder;
+            if (target != null && !target.mDisposed)
+            {
+                mCallbackPins.TransferTo(target.mCallbackPins);
+            }
+
+            try { base.TransferCallbacksTo(targetRoute); }
+            catch (NullReferenceException) { SwallowedErrors.Note(); }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); }
+        }
+
         public override void ClearDestinationList()
         {
             mHasDestFacing = false;
+            if (mDisposed)
+            {
+                return;
+            }
+
             base.ClearDestinationList();
         }
 
         public override void AddDestination(RouteDestination destination)
         {
+            if (mDisposed)
+            {
+                return;
+            }
+
             try
             {
                 Sims3.SimIFace.RouteDestinations.PointDestination point = destination as Sims3.SimIFace.RouteDestinations.PointDestination;
@@ -709,19 +1131,100 @@ namespace SimsOnlineServerHost
             base.AddDestination(destination);
         }
 
+        private void CleanupOpenAndStopping()
+        {
+            if (mSim == 0uL)
+            {
+                return;
+            }
+
+            RouteRecorder held;
+            if (Stopping.TryGetValue(mSim, out held) && ReferenceEquals(held, this))
+            {
+                Stopping.Remove(mSim);
+            }
+
+            WeakReference open;
+            if (Open.TryGetValue(mSim, out open) && ReferenceEquals(open.Target, this))
+            {
+                Open.Remove(mSim);
+            }
+        }
+
         public override void Dispose()
         {
-            try { sObjectPoses.Finish(this); RetirePrivatePlan(); }
-            finally { base.Dispose(); }
+            if (mDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                sObjectPoses.Finish(this);
+                RetirePrivatePlan();
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            mDisposed = true;
+            try
+            {
+                if (mSent)
+                {
+                    OnStopped("inactive");
+                }
+                else
+                {
+                    CleanupOpenAndStopping();
+                }
+
+                mCallbackPins.Clear();
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+            finally
+            {
+                try
+                {
+                    base.Dispose();
+                }
+                catch (NullReferenceException)
+                {
+                    SwallowedErrors.Note();
+                }
+                catch (ObjectDisposedException)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
         }
 
         // Routes can change followers at a vehicle/subpath boundary. Observe the current
         // native owner, rather than the Sim that originally constructed the route.
         public override IScriptProxy Follower
         {
-            get { return base.Follower; }
+            get
+            {
+                if (mDisposed)
+                {
+                    return null;
+                }
+
+                try { return base.Follower; }
+                catch (NullReferenceException) { SwallowedErrors.Note(); return null; }
+                catch (ObjectDisposedException) { SwallowedErrors.Note(); return null; }
+            }
             set
             {
+                if (mDisposed)
+                {
+                    return;
+                }
+
                 sObjectPoses.Finish(this);
                 base.Follower = value;
                 WatchRoutedObject();
@@ -736,24 +1239,34 @@ namespace SimsOnlineServerHost
         {
             owner = 0uL; pose = null; active = false;
             RouteRecorder route = source as RouteRecorder;
-            if (route == null || !ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled) return false;
-            IScriptProxy follower = route.Follower;
+            if (route == null || route.mDisposed || !ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled) return false;
+            IScriptProxy follower;
+            try { follower = route.Follower; }
+            catch (NullReferenceException) { SwallowedErrors.Note(); return false; }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); return false; }
             if (follower == null) return false;
-            ObjectGuid id = follower.ObjectId;
-            if (!id.IsValid || !Objects.IsValid(id) || id.ObjectFromId<Sim>() != null) return false;
+            ObjectGuid id;
+            try { id = follower.ObjectId; }
+            catch (NullReferenceException) { SwallowedErrors.Note(); return false; }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); return false; }
+            if (!SafeObjectsIsValid(id) || SafeLookupSim(id) != null || IsDestroyedManagedObject(id)) return false;
             owner = id.Value;
             pose = BoundaryState.CurrentTransform(owner);
-            active = route.IsActive;
-            return true;
+            try { active = !route.mDisposed && route.IsActive; }
+            catch (NullReferenceException) { SwallowedErrors.Note(); active = false; }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); active = false; }
+            return pose != null;
         }
 
         private void WatchRoutedObject()
         {
             try
             {
-                if (!ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn || !IsActive) return;
+                if (mDisposed || !ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn || !IsActive) return;
                 IScriptProxy follower = Follower;
-                if (follower == null || !follower.ObjectId.IsValid || follower.ObjectId.ObjectFromId<Sim>() != null) return;
+                if (follower == null) return;
+                ObjectGuid id = follower.ObjectId;
+                if (!SafeObjectsIsValid(id) || SafeLookupSim(id) != null || IsDestroyedManagedObject(id)) return;
                 if (sObjectPoses.Watch(this) && !sObjectPoseTask)
                 {
                     Simulator.AddObject((object)new ObjectPoseTask());
@@ -768,14 +1281,26 @@ namespace SimsOnlineServerHost
         {
             public override void Simulate()
             {
-                if (!ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn)
+                try
+                {
+                    if (!ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn)
+                        sObjectPoses.Clear();
+                    else
+                        sObjectPoses.Tick();
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
                     sObjectPoses.Clear();
-                else
-                    sObjectPoses.Tick();
+                }
+
                 if (sObjectPoses.Count == 0)
                 {
                     sObjectPoseTask = false;
-                    Simulator.DestroyObject(ObjectId);
+                    if (ObjectId.IsValid)
+                    {
+                        Simulator.DestroyObject(ObjectId);
+                    }
                 }
             }
         }
@@ -795,8 +1320,15 @@ namespace SimsOnlineServerHost
 
         private static Vector3 SimPosition(ulong sim)
         {
-            Sim s = new ObjectGuid(sim).ObjectFromId<Sim>();
-            return s != null ? s.Position : Vector3.Zero;
+            Sim s = SafeLookupSim(sim);
+            if (s == null)
+            {
+                return Vector3.Zero;
+            }
+
+            try { return s.Position; }
+            catch (NullReferenceException) { SwallowedErrors.Note(); return Vector3.Zero; }
+            catch (ObjectDisposedException) { SwallowedErrors.Note(); return Vector3.Zero; }
         }
 
         // The engine side of RustRoutePlan.RequestAndWait: yielding is allowed only inside a Sim task (CheckYieldingContext
@@ -834,6 +1366,11 @@ namespace SimsOnlineServerHost
 
         private ulong SimFollower()
         {
+            if (mDisposed)
+            {
+                return 0uL;
+            }
+
             try
             {
                 IScriptProxy follower = Follower;
@@ -843,10 +1380,11 @@ namespace SimsOnlineServerHost
                 }
 
                 ObjectGuid id = follower.ObjectId;
-                return id.IsValid && id.ObjectFromId<Sim>() != null ? id.Value : 0uL;
+                return SafeLookupSim(id) != null ? id.Value : 0uL;
             }
             catch (Exception)
             {
+                SwallowedErrors.Note();
                 return 0uL;
             }
         }
@@ -898,12 +1436,69 @@ namespace SimsOnlineServerHost
         // 2026-11-15). It is over when the Sim no longer routes, no path is left, or the next path is not on foot (a car).
         private bool BetweenFootLegs(ulong sim)
         {
+            if (mDisposed)
+            {
+                return false;
+            }
+
             return StillFollowing(sim) && GetNumPaths() > 0 && FootPath(GetPathData(0u).PathType);
+        }
+
+        private ulong SafeDestObjectId()
+        {
+            if (mDisposed)
+            {
+                return 0uL;
+            }
+
+            try
+            {
+                if (DestObjInvalid)
+                {
+                    return 0uL;
+                }
+
+                IHasScriptProxy destObj = DestObj;
+                if (destObj == null)
+                {
+                    return 0uL;
+                }
+
+                GameObject gameObj = destObj as GameObject;
+                if (gameObj != null && gameObj.HasBeenDestroyed)
+                {
+                    return 0uL;
+                }
+
+                IScriptProxy proxy = destObj.Proxy;
+                if (proxy == null)
+                {
+                    return 0uL;
+                }
+
+                ObjectGuid id = proxy.ObjectId;
+                return SafeObjectsIsValid(id) ? id.Value : 0uL;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return 0uL;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return 0uL;
+            }
         }
 
         private void OnStart(RouteAnimationSpec animSpec, RouteStartFlags flags)
         {
             if (mPrivateRequest != 0) RustLiveSimNavBuilder.Started(mPrivateRequest);
+            if (mDisposed)
+            {
+                return;
+            }
+
             try
             {
                 if (!SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn)
@@ -921,7 +1516,7 @@ namespace SimsOnlineServerHost
                 EndStoppedWalk(sim); // a stopped walk still open ends before the Sim's next walk starts
 
                 RoutePlanResult plan = PlanResult;
-                Sim follower = new ObjectGuid(sim).ObjectFromId<Sim>();
+                Sim follower = SafeLookupSim(sim);
                 Vector3 goal = FootGoal(plan.mDestination);
                 if (!plan.Succeeded() || follower == null)
                 {
@@ -935,11 +1530,8 @@ namespace SimsOnlineServerHost
                 }
 
                 CultureInfo c = CultureInfo.InvariantCulture;
-                ulong destObj = 0uL;
-                if (DestObj != null && DestObj.Proxy != null)
-                {
-                    destObj = DestObj.Proxy.ObjectId.Value;
-                }
+                ulong destObj = SafeDestObjectId();
+                uint handle = SafeBaseHandle();
 
                 mSim = sim;
                 mSent = true;
@@ -955,7 +1547,7 @@ namespace SimsOnlineServerHost
                 string line = "Rs|" + sim.ToString(c) + "|" + goal.x.ToString("F3", c) + "|" + goal.y.ToString("F3", c) + "|" + goal.z.ToString("F3", c)
                     + "|" + plan.mDestinationTag.ToString(c) + "|" + plan.mDestSlotNameHash.ToString(c) + "|" + destObj.ToString(c)
                     + "|" + ServerHostMain.RouteWaypointsForStream(this) + "|" + mStartMs.ToString(c)
-                    + "|" + Spec(animSpec) + "|" + ((uint)flags).ToString(c) + "|" + Handle.ToString(c)
+                    + "|" + Spec(animSpec) + "|" + ((uint)flags).ToString(c) + "|" + handle.ToString(c)
                     + "|" + ServerHostMain.RoutePathsForStream(this);
                 SacsRecorder.RingLine(line);
                 mLeg = RouteLegIndex.OnStart(mStartsOnRoute);
@@ -975,7 +1567,7 @@ namespace SimsOnlineServerHost
         // social (ride 207, 2026-11-17: both copies ended the greeting facing away from the server's Sims).
         private void SendTurn(ulong sim)
         {
-            if (!mHasDestFacing)
+            if (mDisposed || !mHasDestFacing)
             {
                 return;
             }
@@ -991,12 +1583,17 @@ namespace SimsOnlineServerHost
             string fz = (mDestFacing.z / length).ToString("F4", c);
             Turns++;
             SacsRecorder.RingLine("Rn|" + sim.ToString(c) + "|" + fx + "|" + fz + "|"
-                + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(c) + "|" + Handle.ToString(c));
+                + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(c) + "|" + SafeBaseHandle().ToString(c));
             WatchNote("route turn fx=" + fx + " fz=" + fz);
         }
 
         public override bool Start(RouteAnimationSpec animSpec, RouteStartFlags routeStartFlags)
         {
+            if (mDisposed)
+            {
+                return false;
+            }
+
             OnStart(animSpec, routeStartFlags);
             bool started = base.Start(animSpec, routeStartFlags);
             if (started) WatchRoutedObject();
@@ -1005,6 +1602,11 @@ namespace SimsOnlineServerHost
 
         public override bool Start(RouteAnimationSpec animSpec, uint[] slaveAnimSpecsPacked, ulong[] slaveRoutingObjects, bool bSlavesRoute, RouteStartFlags routeStartFlags)
         {
+            if (mDisposed)
+            {
+                return false;
+            }
+
             OnStart(animSpec, routeStartFlags);
             bool started = base.Start(animSpec, slaveAnimSpecsPacked, slaveRoutingObjects, bSlavesRoute, routeStartFlags);
             if (started) WatchRoutedObject();
@@ -1013,12 +1615,22 @@ namespace SimsOnlineServerHost
 
         public override void UpdateRouteAnimationSpec(ObjectGuid simObjId, RouteAnimationSpec rSpec)
         {
+            if (mDisposed)
+            {
+                return;
+            }
+
             base.UpdateRouteAnimationSpec(simObjId, rSpec);
             OnStyle(rSpec);
         }
 
         public override void UpdateRouteAnimationSpec(ObjectGuid simObjId, RouteAnimationSpec rSpec, uint[] slaveAnimSpecsPacked, ulong[] slaveRoutingObjects)
         {
+            if (mDisposed)
+            {
+                return;
+            }
+
             base.UpdateRouteAnimationSpec(simObjId, rSpec, slaveAnimSpecsPacked, slaveRoutingObjects);
             OnStyle(rSpec);
         }
@@ -1027,11 +1639,11 @@ namespace SimsOnlineServerHost
         {
             try
             {
-                if (mSent && SacsRecorder.RingEnabled)
+                if (!mDisposed && mSent && SacsRecorder.RingEnabled)
                 {
                     StyleChanges++;
                     WatchNote("route style leg=" + mLeg.ToString(CultureInfo.InvariantCulture) + " style=" + Spec(spec));
-                    SacsRecorder.RingLine("Ru|" + mSim.ToString(CultureInfo.InvariantCulture) + "|" + Spec(spec) + "|" + Handle.ToString(CultureInfo.InvariantCulture));
+                    SacsRecorder.RingLine("Ru|" + mSim.ToString(CultureInfo.InvariantCulture) + "|" + Spec(spec) + "|" + SafeBaseHandle().ToString(CultureInfo.InvariantCulture));
                 }
             }
             catch (Exception)
@@ -1042,6 +1654,11 @@ namespace SimsOnlineServerHost
 
         public override bool Stop(StopMode stopMode)
         {
+            if (mDisposed)
+            {
+                return false;
+            }
+
             float before = Remaining();
             bool stopped = base.Stop(stopMode);
             mRemainingBefore = before;
@@ -1055,12 +1672,18 @@ namespace SimsOnlineServerHost
         // into the 0.667 m walk (the planned length, it seems).
         private float Remaining()
         {
+            if (mDisposed)
+            {
+                return -1f;
+            }
+
             try
             {
                 return GetDistanceRemaining();
             }
             catch (Exception)
             {
+                // Native route handle may be inactive or disposed when querying remaining distance.
                 return -1f;
             }
         }
@@ -1085,7 +1708,7 @@ namespace SimsOnlineServerHost
             if (stopped) RetirePrivatePlan();
             try
             {
-                if (!mSent)
+                if (mDisposed || !mSent)
                 {
                     return;
                 }
@@ -1105,11 +1728,11 @@ namespace SimsOnlineServerHost
                     Stopping[mSim] = this;
                     if (SacsRecorder.RingEnabled)
                     {
-                        Sim follower = new ObjectGuid(mSim).ObjectFromId<Sim>();
+                        Sim follower = SafeLookupSim(mSim);
                         Vector3 at = follower == null ? mStartPosition : follower.Position;
                         CultureInfo c = CultureInfo.InvariantCulture;
                         SacsRecorder.RingLine("Rh|" + mSim.ToString(c) + "|" + at.x.ToString("F3", c) + "|" + at.y.ToString("F3", c) + "|" + at.z.ToString("F3", c)
-                            + "|" + Handle.ToString(c) + "|" + mStopMs.ToString(c) + "|" + mStopMode.ToString(c) + "|" + (at - mStartPosition).Length().ToString("F3", c)
+                            + "|" + SafeBaseHandle().ToString(c) + "|" + mStopMs.ToString(c) + "|" + mStopMode.ToString(c) + "|" + (at - mStartPosition).Length().ToString("F3", c)
                             + "|" + mRemainingBefore.ToString("F3", c) + "|" + mRemainingAfter.ToString("F3", c)
                             + WalkHaltTiming.Fields(mStopMs - mStartMs, Sims3.Gameplay.Utilities.SimClock.CurrentTicks - mStartTicks));
                         WatchNote("route halt leg=" + mLeg.ToString(c) + " mode=" + mStopMode.ToString(c));
@@ -1128,7 +1751,13 @@ namespace SimsOnlineServerHost
             RouteRecorder stopped;
             if (Stopping.TryGetValue(sim, out stopped))
             {
-                stopped.OnStopped("stop");
+                if (stopped == null)
+                {
+                    Stopping.Remove(sim);
+                    return;
+                }
+
+                stopped.OnStopped(stopped.mDisposed ? "inactive" : "stop");
             }
         }
 
@@ -1139,11 +1768,7 @@ namespace SimsOnlineServerHost
             RetirePrivatePlan();
             try
             {
-                RouteRecorder held;
-                if (Stopping.TryGetValue(mSim, out held) && ReferenceEquals(held, this))
-                {
-                    Stopping.Remove(mSim);
-                }
+                CleanupOpenAndStopping();
 
                 if (!mSent || !SacsRecorder.RingEnabled)
                 {
@@ -1154,20 +1779,15 @@ namespace SimsOnlineServerHost
                 mStopping = false;
                 Stops++;
                 BoundaryState.ForgetKey("Rs|" + mSim.ToString(CultureInfo.InvariantCulture));
-                WeakReference open;
-                if (Open.TryGetValue(mSim, out open) && ReferenceEquals(open.Target, this))
-                {
-                    Open.Remove(mSim);
-                }
 
-                Sim follower = new ObjectGuid(mSim).ObjectFromId<Sim>();
+                Sim follower = SafeLookupSim(mSim);
                 Vector3 end = follower == null ? Vector3.Zero : follower.Position;
                 Vector3 forward = follower == null ? Vector3.Zero : follower.ForwardVector;
                 CultureInfo c = CultureInfo.InvariantCulture;
                 // Rx|sim|x|y|z|route|ms|fx|fz|by|stopMode|stopAccepted|stopMs: where and facing which way the server's Sim
                 // stopped, what ended it, and the walk's last Stop call (-1|0|0: none).
                 SacsRecorder.RingLine("Rx|" + mSim.ToString(c) + "|" + end.x.ToString("F3", c) + "|" + end.y.ToString("F3", c) + "|" + end.z.ToString("F3", c)
-                    + "|" + Handle.ToString(c) + "|" + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(c)
+                    + "|" + SafeBaseHandle().ToString(c) + "|" + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(c)
                     + "|" + forward.x.ToString("F4", c) + "|" + forward.z.ToString("F4", c) + "|" + by
                     + "|" + mStopMode.ToString(c) + "|" + (mStopAccepted ? "1" : "0") + "|" + mStopMs.ToString(c));
                 WatchNote("route end leg=" + mLeg.ToString(c) + " by=" + by);
@@ -1184,13 +1804,76 @@ namespace SimsOnlineServerHost
         // Whether the Sim still has a route action (RoutingComponent.IsRouting): false once its FollowRouteAction finished.
         private static bool StillFollowing(ulong simId)
         {
-            Sim sim = new ObjectGuid(simId).ObjectFromId<Sim>();
-            RoutingComponent routing = sim == null ? null : sim.RoutingComponent;
-            return routing == null || routing.IsRouting;
+            Sim sim = SafeLookupSim(simId);
+            if (sim == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                RoutingComponent routing = sim.RoutingComponent;
+                return routing != null && routing.IsRouting;
+            }
+            catch (NullReferenceException)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
         }
 
         // Sims whose recorded walk is still open (Start sent, no end yet; a stopped walk until its Sim rests), by Sim.
         private static readonly Dictionary<ulong, WeakReference> Open = new Dictionary<ulong, WeakReference>();
+
+        private static void SweepStaleStopping()
+        {
+            if (Stopping.Count == 0)
+            {
+                return;
+            }
+
+            List<RouteRecorder> staleRoutes = null;
+            List<ulong> nullSims = null;
+            foreach (KeyValuePair<ulong, RouteRecorder> pair in Stopping)
+            {
+                RouteRecorder held = pair.Value;
+                bool simAlive = SafeLookupSim(pair.Key) != null;
+                if (!RouteGuardPolicy.ShouldRetainStoppingRoute(held == null, held != null && held.mDisposed, simAlive))
+                {
+                    if (held == null)
+                    {
+                        if (nullSims == null) nullSims = new List<ulong>();
+                        nullSims.Add(pair.Key);
+                    }
+                    else
+                    {
+                        if (staleRoutes == null) staleRoutes = new List<RouteRecorder>();
+                        staleRoutes.Add(held);
+                    }
+                }
+            }
+
+            if (nullSims != null)
+            {
+                for (int i = 0; i < nullSims.Count; i++)
+                {
+                    Stopping.Remove(nullSims[i]);
+                }
+            }
+
+            if (staleRoutes != null)
+            {
+                for (int i = 0; i < staleRoutes.Count; i++)
+                {
+                    staleRoutes[i].OnStopped("inactive");
+                }
+            }
+        }
 
         // Every push observe (~250 ms): a walk that arrived ends without a Stop call. It has ended when its route goes
         // inactive, or when its Sim no longer follows a route: the script's FollowRouteAction wakes on arrival, runs
@@ -1199,6 +1882,7 @@ namespace SimsOnlineServerHost
         // A route collected while open ends too.
         internal static void PublishEnds()
         {
+            SweepStaleStopping();
             if (Open.Count == 0)
             {
                 return;
@@ -1211,43 +1895,43 @@ namespace SimsOnlineServerHost
             foreach (KeyValuePair<ulong, WeakReference> pair in Open)
             {
                 RouteRecorder route = pair.Value.Target as RouteRecorder;
-                if (route == null)
-                {
-                    lost.Add(pair.Key);
-                    continue;
-                }
-
+                bool simAlive = SafeLookupSim(pair.Key) != null;
                 string by = null;
+                bool dropWithoutStop = false;
                 try
                 {
-                    if (route.mStopping)
-                    {
-                        // Stopped: at rest once the Sim no longer routes (the motion watch's walking flag drops then,
-                        // not at the Stop call; the native route's own active flag is not trusted to say when it moved
-                        // last). One still routing long after the Stop ends where it is.
-                        if (!StillFollowing(pair.Key) || nowMs - route.mStopMs > StopRestCapMs)
-                        {
-                            by = "stop";
-                        }
-                    }
-                    else if (!route.IsActive)
-                    {
-                        if (!route.BetweenFootLegs(pair.Key))
-                        {
-                            by = "inactive";
-                        }
-                    }
-                    else if (!StillFollowing(pair.Key))
-                    {
-                        by = "arrived";
-                    }
+                    bool routeDisposed = route != null && route.mDisposed;
+                    bool routeSent = route != null && route.mSent;
+                    bool stopping = route != null && route.mStopping;
+                    bool routeActive = route != null && !routeDisposed && route.IsActive;
+                    bool stillFollowing = simAlive && StillFollowing(pair.Key);
+                    bool betweenFootLegs = route != null && !routeDisposed && !stopping && !routeActive && simAlive && route.BetweenFootLegs(pair.Key);
+                    long elapsedStopMs = route != null ? nowMs - route.mStopMs : 0L;
+
+                    by = RouteGuardPolicy.EvaluateOpenRoute(
+                        route == null,
+                        routeDisposed,
+                        routeSent,
+                        simAlive,
+                        stopping,
+                        routeActive,
+                        betweenFootLegs,
+                        stillFollowing,
+                        elapsedStopMs,
+                        StopRestCapMs,
+                        out dropWithoutStop);
                 }
                 catch (Exception)
                 {
+                    SwallowedErrors.Note();
                     by = "inactive";
                 }
 
-                if (by != null)
+                if (dropWithoutStop)
+                {
+                    lost.Add(pair.Key);
+                }
+                else if (by != null && route != null)
                 {
                     ended.Add(route);
                     endedBy.Add(by);
@@ -1265,4 +1949,5 @@ namespace SimsOnlineServerHost
             }
         }
     }
+#endif
 }
