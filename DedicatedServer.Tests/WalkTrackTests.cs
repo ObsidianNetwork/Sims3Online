@@ -272,6 +272,11 @@ internal static partial class Program
             "A point at or before the newest time replaces the newest (one replay batch), never reorders.");
         step = TrackDecide(1.0, buffer, 1000, float.NaN, 0f);
         Assert(step.Action == WalkTrackAction.NoData, "A copy place that is not a number: no data.");
+        step = TrackDecide(1.0, buffer, 1000, float.PositiveInfinity, 0f);
+        Assert(step.Action == WalkTrackAction.NoData, "An infinite copy place: no data.");
+        step = WalkTrack.Decide(1.0, true, false, false, buffer, 1000, 100f, 1.0f, 1.0f, true, float.PositiveInfinity, 1.0f, 0.18f, 3f);
+        Assert(step.Action == WalkTrackAction.Move && step.Step <= 0.18f + 1e-5f,
+            "An infinite previous tracker place falls back to the copy's current position.");
 
         // A walk's seed and the same batch's Pz: the seed is moved back to the walk's pace, not a 1 ms line.
         buffer = new WalkTrackBuffer();

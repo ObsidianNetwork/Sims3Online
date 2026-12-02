@@ -367,13 +367,16 @@ namespace SimsOnline.Presentation
 
             float tx;
             float tz;
-            if (buffer == null || float.IsNaN(copyX) || float.IsNaN(copyZ) || !buffer.At(nowMs - DelayOf(delayMs), out tx, out tz))
+            if (buffer == null || float.IsNaN(copyX) || float.IsNaN(copyZ)
+                || float.IsInfinity(copyX) || float.IsInfinity(copyZ)
+                || !buffer.At(nowMs - DelayOf(delayMs), out tx, out tz))
             {
                 result.Action = WalkTrackAction.NoData;
                 return result;
             }
 
-            bool usePrev = hasPrev && !float.IsNaN(prevX) && !float.IsNaN(prevZ);
+            bool usePrev = hasPrev && !float.IsNaN(prevX) && !float.IsNaN(prevZ)
+                && !float.IsInfinity(prevX) && !float.IsInfinity(prevZ);
             float fromX = usePrev ? prevX : copyX;
             float fromZ = usePrev ? prevZ : copyZ;
             float error = Distance(tx, tz, copyX, copyZ);
