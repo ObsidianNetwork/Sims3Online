@@ -1,6 +1,7 @@
 """Unit tests for scenarios.py's automatic exclusion of polluted runs: python -m unittest scripts.scenarios_test"""
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -4274,6 +4275,90 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(record["verdict"], "BLOCKED")
         self.assertEqual(record["failures"], ["step sleep:3 not run: watchdog: server: game gone (not running)"])
 
+    def test_watchdog_scrubs_card55_coordinates_and_preserves_non_card55_end_to_end(self) -> None:
+        import run_watchdog
+
+        card55_spec = {
+            "name": "card55_watchdog_hang",
+            "summary": "Card 55 watchdog output must scrub coordinates",
+            "expect": "pass",
+            "steps": ["sleep:1"],
+            "after": ["sims:Jennifer --e5"],
+        }
+        non_card55_spec = {
+            "name": "non_card55_watchdog_hang",
+            "summary": "Non-Card-55 watchdog output preserves coordinates verbatim",
+            "expect": "pass",
+            "steps": ["sleep:1"],
+            "after": [],
+        }
+        self.assertTrue(sc.is_card55_scenario(card55_spec))
+        self.assertFalse(sc.is_card55_scenario(non_card55_spec))
+
+        Watchdog.FIRE = "server bridge stuck at placed=120,457 pos|Jennifer|121.5,458.25"
+        card55_out = io.StringIO()
+        non_card55_out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            card55_dir = Path(tmp) / "card55"
+            non_card55_dir = Path(tmp) / "non_card55"
+            card55_dir.mkdir()
+            non_card55_dir.mkdir()
+            with mock.patch.object(sc, "WATCHDOG", True), \
+                    mock.patch.object(run_watchdog, "Watchdog", Watchdog.FakeDog), \
+                    mock.patch.object(sc, "stop_children"), \
+                    mock.patch.object(sc, "newest_crash", return_value="crash_1"), \
+                    mock.patch.object(sc, "crash_name", return_value="moved=123,460"), \
+                    mock.patch.object(sc, "ledger_line", return_value="at=124.5,461.5"), \
+                    mock.patch.object(sc, "ledger_record"), \
+                    mock.patch.object(sc, "resume_paused", return_value=""), \
+                    mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                    mock.patch.object(sc, "reset", return_value="ok"), \
+                    mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                    mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                    mock.patch.object(sc, "note_replay"):
+                with contextlib.redirect_stdout(card55_out):
+                    rec_card55 = sc.watched(sc.run_scenario, card55_spec, card55_dir)
+                sc.report(card55_dir, [rec_card55])
+                with contextlib.redirect_stdout(non_card55_out):
+                    rec_non_card55 = sc.watched(sc.run_scenario, non_card55_spec, non_card55_dir)
+                sc.report(non_card55_dir, [rec_non_card55])
+
+            card55_report_md = (card55_dir / "report.md").read_text(encoding="utf-8")
+            card55_records_raw = (card55_dir / "records.json").read_text(encoding="utf-8")
+            card55_records_decoded = json.loads(card55_records_raw)
+
+            non_card55_report_md = (non_card55_dir / "report.md").read_text(encoding="utf-8")
+            non_card55_records_raw = (non_card55_dir / "records.json").read_text(encoding="utf-8")
+            non_card55_records_decoded = json.loads(non_card55_records_raw)
+
+        self.assertEqual(rec_card55["verdict"], "CRASHED")
+        self.assertIn("placed=<redacted>", card55_out.getvalue())
+        self.assertIn("pos|<redacted>", card55_out.getvalue())
+        self.assertIn("placed=<redacted>", rec_card55["failures"][-1])
+        self.assertIn("moved=<redacted>", rec_card55["failures"][-1])
+        self.assertIn("at=<redacted>", rec_card55["failures"][-1])
+        for artifact in (
+            card55_out.getvalue(),
+            json.dumps(rec_card55),
+            card55_report_md,
+            card55_records_raw,
+            json.dumps(card55_records_decoded),
+        ):
+            for forbidden in ("120", "457", "121.5", "458.25", "123", "460", "124.5", "461.5"):
+                self.assertNotIn(forbidden, artifact)
+
+        self.assertEqual(rec_non_card55["verdict"], "CRASHED")
+        self.assertIn("placed=120,457 pos|Jennifer|121.5,458.25", non_card55_out.getvalue())
+        self.assertIn("placed=120,457 pos|Jennifer|121.5,458.25", rec_non_card55["failures"][-1])
+        self.assertIn("moved=123,460; at=124.5,461.5", rec_non_card55["failures"][-1])
+        self.assertIn("placed=120,457 pos/Jennifer/121.5,458.25", non_card55_report_md)
+        self.assertIn("moved=123,460; at=124.5,461.5", non_card55_report_md)
+        self.assertIn("placed=120,457 pos|Jennifer|121.5,458.25", non_card55_records_raw)
+        self.assertIn(
+            "placed=120,457 pos|Jennifer|121.5,458.25",
+            non_card55_records_decoded[0]["failures"][-1],
+        )
+
     def test_rejoined_names_the_client_a_rejoin_restarts(self) -> None:
         with mock.patch.dict(os.environ, {"SIMSONLINE_CLIENT2_BRIDGECTL": "", "SIMSONLINE_CLIENT3_BRIDGECTL": ""}), \
                 mock.patch.object(sc, "CLIENT", "127.0.0.1:34030"):
@@ -4913,6 +4998,1076 @@ class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):
         self.assertEqual(sc.reset_sim("MissingSim", state=state)["verdict"], "BLOCKED")
         self.assertEqual(sc.reset_sim("Jennifer", state=state)["verdict"], "PASS")
         self.assertEqual(state["sims"]["Jennifer"]["pose"], "standing")
+
+    def test_card55_run_scenario_scrubs_step_check_headings_and_assertion_failures(self) -> None:
+        # Regression test for Card 55 P1: coordinate-bearing step/check headings and assertion failure strings
+        # (camera:all:120.5,457.2, act: --place/--move/at=, assert:act:...:at=...) must not leak raw coordinates
+        # into record logs, failures, report.md, or records.json in Card 55 mode, while remaining meaningful.
+        spec = {
+            "name": "card55_coord_headings_and_assert_failure",
+            "summary": "Verify step/check headings and assert failures redact coordinates in Card 55 mode",
+            "expect": "pass",
+            "steps": [
+                "camera:all:120.5," + chr(10) + "457.2:18",
+                "act:Jennifer --place 124.5,218.75 --move 126.25,220.50",
+            ],
+            "after": [
+                "assert:act:Jennifer --at 124.5,218.75:at=126.25,220.50",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        self.assertTrue(sc.is_card55_scenario(spec))
+
+        def fake_python(script: str, *args, **_kwargs):
+            if script == "scripts/sim_act.py":
+                return 0, "Jennifer at=124.5,218.75 room=1"
+            return 0, ""
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused 120.5,457.2", "client1 focused 120.5,457.2"]), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            record_dump = json.dumps(record)
+
+        self.assertEqual(record["verdict"], "FAIL")
+        for artifact in (record_dump, report_md, records_json):
+            for forbidden in ("120.5", "457.2", "124.5", "218.75", "126.25", "220.50"):
+                self.assertNotIn(forbidden, artifact)
+
+        log_text = "\n".join(record["log"])
+        self.assertIn("## step camera:all:<coords-redacted>:18", log_text)
+        self.assertIn("## step act:Jennifer --place <coords-redacted> --move <coords-redacted>", log_text)
+        self.assertIn("## after assert:act:Jennifer --at <coords-redacted>:at=<redacted>", log_text)
+        self.assertEqual(len(record["failures"]), 1)
+        self.assertIn("assert act Jennifer --at <coords-redacted>: no /at=<redacted>/", record["failures"][0])
+
+    def test_card55_run_scenario_scrubs_blocked_camera_and_act_step_failures(self) -> None:
+        # When camera: or act: fails/blocks in Card 55 mode, both the step heading and the BLOCKED failure string
+        # must redact coordinates while preserving the step kind and target identifiers.
+        camera_spec = {
+            "name": "card55_camera_blocked_coord_free",
+            "summary": "Verify blocked camera step redacts coordinates in Card 55 mode",
+            "expect": "pass",
+            "steps": ["camera:all:120,457:15"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        act_spec = {
+            "name": "card55_act_blocked_coord_free",
+            "summary": "Verify blocked act step redacts coordinates in Card 55 mode",
+            "expect": "pass",
+            "steps": ["act:Jennifer --place 120,457"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["client1 err focusing at=120,457"]), \
+                mock.patch.object(sc, "python", return_value=(1, "err: cannot place Jennifer at=120,457")):
+            cam_rec = sc.run_scenario(camera_spec, Path(tmp))
+            act_rec = sc.run_scenario(act_spec, Path(tmp))
+
+        self.assertEqual(cam_rec["verdict"], "BLOCKED")
+        self.assertEqual(act_rec["verdict"], "BLOCKED")
+        for rec in (cam_rec, act_rec):
+            dump = json.dumps(rec)
+            self.assertNotIn("120", dump)
+            self.assertNotIn("457", dump)
+        self.assertIn("step camera:all:<coords-redacted>:15", cam_rec["failures"][0])
+        self.assertIn("step act:Jennifer --place <coords-redacted>", act_rec["failures"][0])
+
+    def test_non_card55_run_scenario_preserves_step_check_headings_and_assert_failure(self) -> None:
+        # Non-Card-55 scenarios must keep exact existing headings and assertion failure output unchanged.
+        spec = {
+            "name": "non_card55_coord_headings_preserved",
+            "summary": "Verify non-Card-55 output is unchanged",
+            "expect": "pass",
+            "steps": [
+                "camera:all:120.5,457.2:18",
+                "act:Jennifer --place 124.5,218.75",
+            ],
+            "after": [
+                "assert:act:Jennifer:at=126.25,220.50",
+            ],
+        }
+        self.assertFalse(sc.is_card55_scenario(spec))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused 120.5,457.2"]), \
+                mock.patch.object(sc, "python", return_value=(0, "Jennifer at=124.5,218.75")):
+            record = sc.run_scenario(spec, Path(tmp))
+
+        self.assertEqual(record["verdict"], "FAIL")
+        log_text = "\n".join(record["log"])
+        self.assertIn("## step camera:all:120.5,457.2:18", log_text)
+        self.assertIn("## step act:Jennifer --place 124.5,218.75", log_text)
+        self.assertIn("## after assert:act:Jennifer:at=126.25,220.50", log_text)
+        self.assertEqual(record["failures"], ["assert act Jennifer: no /at=126.25,220.50/"])
+
+    def test_card55_run_scenario_and_report_scrub_quoted_act_flags_and_float_spellings(self) -> None:
+        # Card 55 mode must redact shell-quoted act: coordinate flags (--place "120,457", --move='120,457',
+        # 3-tuples, --place-all) and all valid float() coordinate spellings (+120, 1e2, 1.2e+2, -3.5e-1, .5, 120.)
+        # across step headings, failures, returned record/logs, and persisted report.md + records.json,
+        # without over-redacting unrelated integer pairs elsewhere in step/check text.
+        spec = {
+            "name": "card55_quoted_and_float_coords",
+            "summary": "Verify quoted act flags and float spellings do not leak in Card 55 artifacts",
+            "expect": "pass",
+            "steps": [
+                'act:Jennifer --place "120,457" --move=\'121,458\'',
+                'act:Jennifer --place="122,459,0" --move=\'+120.5,1e2\'',
+                'act:--place-all "Jennifer=123,460,0,1;Pablo=124,461,1,0"',
+                "camera:all:+120,457:18",
+                "camera:all:1e2,457:18",
+                "camera:all:1.2e+2,-3.5e-1:18",
+                "camera:all:.5,120.:18",
+                "act:Jennifer --hold",
+            ],
+            "after": [
+                'assert:act:Jennifer --place "120,457":placed="120,457"',
+                "assert:server:STATUS rooms 12,34:rooms=12,34",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        self.assertTrue(sc.is_card55_scenario(spec))
+
+        def fake_python(script: str, *args, **kwargs):
+            if script == "scripts/sim_act.py":
+                return 0, "actor=Jennifer placed=120.00,457.00 moved=121.00,458.00 at=120,457"
+            return 0, "rooms=99,88"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server: ok=true;focused=120.00,457.00"]), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            record_dump = json.dumps(record)
+
+        self.assertEqual(record["verdict"], "FAIL")
+        forbidden_tokens = (
+            "120,457", "121,458", "122,459", "123,460", "124,461",
+            "+120.5", "1e2", "1.2e+2", "-3.5e-1", ".5,120.", "+120,457",
+            "120.00", "457.00", "121.00", "458.00",
+        )
+        for artifact in (record_dump, report_md, records_json):
+            for token in forbidden_tokens:
+                self.assertNotIn(token, artifact)
+            # Unrelated integer pair in non-coordinate text must not be over-redacted
+            self.assertIn("rooms 12,34", artifact)
+
+        log_text = "\n".join(record["log"])
+        self.assertIn("## step act:Jennifer --place <coords-redacted> --move=<coords-redacted>", log_text)
+        self.assertIn("## step act:Jennifer --place=<coords-redacted> --move=<coords-redacted>", log_text)
+        self.assertIn("## step act:--place-all <coords-redacted>", log_text)
+        self.assertIn("## step camera:all:<coords-redacted>:18", log_text)
+        self.assertIn("assert act Jennifer --place <coords-redacted>: no /placed=<redacted>/", record["failures"][0])
+        self.assertIn("rooms=12,34", log_text)
+        self.assertIn("rooms=99,88", log_text)
+
+    def test_card55_run_scenario_and_report_scrub_blocked_quoted_act_and_float_camera_failures(self) -> None:
+        # Step failure/BLOCKED paths for quoted act: flags and float() camera: spellings must not leak coordinates
+        # into returned records or persisted report.md / records.json.
+        quoted_act_spec = {
+            "name": "card55_quoted_act_blocked",
+            "summary": "Verify blocked quoted act step redacts coordinates in artifacts",
+            "expect": "pass",
+            "steps": ['act:Jennifer --move=\'120,457\''],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        float_cam_spec = {
+            "name": "card55_float_camera_blocked",
+            "summary": "Verify blocked scientific-notation camera step redacts coordinates in artifacts",
+            "expect": "pass",
+            "steps": ["camera:all:1.2e+2,-3.5e-1:18"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["client1 err camera:all:1.2e+2,-3.5e-1:18"]), \
+                mock.patch.object(sc, "python", return_value=(1, 'err: --move="120,457" failed at="120,457"')):
+            act_rec = sc.run_scenario(quoted_act_spec, Path(tmp))
+            cam_rec = sc.run_scenario(float_cam_spec, Path(tmp))
+            sc.report(Path(tmp), [act_rec, cam_rec])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+
+        self.assertEqual(act_rec["verdict"], "BLOCKED")
+        self.assertEqual(cam_rec["verdict"], "BLOCKED")
+        for artifact in (json.dumps(act_rec), json.dumps(cam_rec), report_md, records_json):
+            for forbidden in ("120,457", "1.2e+2", "-3.5e-1"):
+                self.assertNotIn(forbidden, artifact)
+        self.assertIn("step act:Jennifer --move=<coords-redacted>", act_rec["failures"][0])
+        self.assertIn("step camera:all:<coords-redacted>:18", cam_rec["failures"][0])
+
+    def test_non_card55_run_scenario_and_report_preserve_quoted_and_float_coords(self) -> None:
+        # Non-Card-55 scenarios must preserve quoted act flags and float() camera spellings verbatim.
+        spec = {
+            "name": "non_card55_quoted_and_float_preserved",
+            "summary": "Verify non-Card-55 keeps quoted flags and float spellings untouched",
+            "expect": "pass",
+            "steps": [
+                'act:Jennifer --place "120,457" --move=\'1e2,-3.5e-1\'',
+                "camera:all:+120,457:18",
+                "camera:all:.5,120.:18",
+            ],
+            "after": [],
+        }
+        self.assertFalse(sc.is_card55_scenario(spec))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused +120,457"]), \
+                mock.patch.object(sc, "python", return_value=(0, "actor=Jennifer at=120,457")):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+
+        self.assertEqual(record["verdict"], "PASS")
+        for expected in (
+            '## step act:Jennifer --place "120,457" --move=\'1e2,-3.5e-1\'',
+            "## step camera:all:+120,457:18",
+            "## step camera:all:.5,120.:18",
+        ):
+            self.assertIn(expected, report_md)
+
+    def test_card55_sanitize_diagnostic_strings_and_bounded_time(self) -> None:
+        cases = {
+            'err: --move="120,457" placed=NaN,457': "err: --move=<coords-redacted> placed=<redacted>",
+            'err "--place" "120",457 tail': "err --place <coords-redacted> tail",
+            'err --pl"ace" 120,457': "err --place <coords-redacted>",
+            r"err --place 120,\ 457 tail": "err --place <coords-redacted> tail",
+            "err --mo 121,458 --mo=121,458": "err --mo <coords-redacted> --mo=<coords-redacted>",
+            'err --place "120,457': "<args-redacted>",
+            "err --name Bob --fire start:2": "err --name Bob --fire start:2",
+            "pos|Jennifer|NaN,457": "pos|<redacted>",
+            "(NaN, 457) [inf, 457] (-Infinity, 457)": "<coords-redacted> <coords-redacted> <coords-redacted>",
+            "rooms 12,34 rooms=12,34 rooms=99,88 banana,457": "rooms 12,34 rooms=12,34 rooms=99,88 banana,457",
+            "act:Jennifer --place 120,457\\": "act:<args-redacted>",
+            "act:Jennifer --pl 120,457": "act:Jennifer --pl <coords-redacted>",
+            "act:Jennifer --hold --mo 121,458": "act:Jennifer --hold --mo <coords-redacted>",
+            "act:Jennifer --place 120, 457": "act:Jennifer --place <coords-redacted>",
+            "act:Jennifer --place=120, 457 self": "act:Jennifer --place=<coords-redacted> self",
+            "err --place 120 , 457 --endpoint server": "err --place <coords-redacted> --endpoint server",
+            "err --place=120, 457 tail": "err --place=<coords-redacted> tail",
+            "act:Jennifer --place 120 457 self": "act:Jennifer --place <coords-redacted> self",
+            "act:Jennifer --place-all Alice=10,20; Bob=30, 40": "act:Jennifer --place-all <coords-redacted>",
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(sc.sanitize_card55_text(raw), want)
+        for garbage in ('--place "1' * 5000, "--a " * 5000, "NaN," * 5000, "1" * 20000 + "x", "camera:x:" * 5000):
+            started = time.perf_counter()
+            sc.sanitize_card55_text(garbage)
+            self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_card55_multiline_and_diagnostic_persisted_artifacts(self) -> None:
+        diagnostics = [
+            r'err command --pl\ace 120\,457',
+            r'err command --pl\ace=120\,457',
+            r'err command --\m\o 120,457',
+            r'err command "--pl\ace" "120,457"',
+            r"can't run --pl\ace 120\,457",
+            r'err command --pl\ace' + chr(10) + r'120\,457',
+        ]
+        commands = [
+            'act:Jennifer --place\n120,457',
+            'act:Jennifer --place "\n120,457"',
+            'act:Jennifer --place "120,\n457"',
+        ]
+        cases = [(cmd, code, 'ok', False) for cmd in commands for code in (0, 1, 2)]
+        cases += [(cmd.replace('act:', 'assert:act:', 1).replace('--place', '--move') + ':ok',
+                   code, 'ok' if code == 0 else 'no match', True) for cmd in commands for code in (0, 1, 2)]
+        cases += [('act:Jennifer --stand', 2, diag, False) for diag in diagnostics]
+        for command, code, output, check in cases:
+            with self.subTest(command=command, code=code, output=output):
+                spec = {'name': 'card55_multiline', 'steps': [] if check else [command],
+                        'after': [command] if check else [], 'watch': ['Jennifer'], 'start': {}, 'timeout': 1, '_card55_scope': sc.Card55Scope()}
+                seen = []
+
+                def fake_python(*args, **kwargs):
+                    seen.append(args)
+                    return code, output
+
+                with tempfile.TemporaryDirectory() as td, \
+                     mock.patch.object(sc, 'resume_paused', return_value=''), \
+                     mock.patch.object(sc, 'reset', return_value='reset ok'), \
+                     mock.patch.object(sc, 'reset_check', return_value=([], ['reset ok'])), \
+                     mock.patch.object(sc, 'python', side_effect=fake_python), \
+                     mock.patch.object(sc, 'ensure_player', return_value=(True, 'ok')), \
+                     mock.patch.object(sc, 'replay_snapshot', return_value={}), \
+                     mock.patch.object(sc, 'note_replay'):
+                    out = Path(td)
+                    record = sc.run_scenario(spec, out)
+                    sc.report(out, [record])
+                    artifacts = [json.dumps(record), (out / 'report.md').read_text(encoding='utf-8'),
+                                 (out / 'records.json').read_text(encoding='utf-8'),
+                                 json.dumps(json.loads((out / 'records.json').read_text(encoding='utf-8')))]
+                for artifact in artifacts:
+                    for leaked in ('120,457', r'120\,457', '120,\n457', '120,\n457'):
+                        self.assertNotIn(leaked, artifact)
+                if '--stand' not in command:
+                    raw = command.removeprefix('assert:')
+                    args = raw[4:].rsplit(':', 1)[0] if check else raw[4:]
+                    self.assertEqual(seen[0][1:], tuple(sc._split(args)))
+                self.assertEqual(record['verdict'],
+                                 'PASS' if code == 0 else ('FAIL' if check else 'BLOCKED'))
+
+    def test_card55_freeform_token_boundary_preservation_and_runtime(self) -> None:
+        for text in ('rooms 12,34', 'rooms=12,34', 'rooms=99,88', 'camera:all:Jennifer:18',
+                     'normal Jennifer message', 'err -- --place 120,457'):
+            self.assertEqual(sc.sanitize_card55_text(text), text)
+        for text in ('x' * 40000, '"' * 40000, chr(92) * 40000,
+                     '--place ' + '1' * 40000 + ',457'):
+            started = time.perf_counter()
+            self.assertEqual(sc.sanitize_card55_text(text), '<args-redacted>')
+            self.assertLess(time.perf_counter() - started, 2)
+
+    def test_sim_act_option_table_matches_sim_act_argparse(self) -> None:
+        sim_act_path = Path(__file__).resolve().parent / "sim_act.py"
+        tree = ast.parse(sim_act_path.read_text(encoding="utf-8"))
+        expected = {"--help": "0"}  # ArgumentParser adds help implicitly.
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_argument"):
+                continue
+            kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords
+                  if k.arg in {"action", "nargs"}}
+            action = kw.get("action", "store")
+            arity = "0" if action in {"store_true", "store_false", "count", "help"} else str(kw.get("nargs", 1))
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    expected[arg.value] = arity
+        self.assertEqual(sc._SIM_ACT_OPTION_ARITY, expected)
+        self.assertTrue(sc._EXTRA_COORD_OPTIONS.isdisjoint(expected))
+
+    def test_card55_token_redacts_escaped_fragmented_quoted_and_abbreviated_act_flags_and_assert_act(self) -> None:
+        spec = {
+            "name": "card55_token_act_redaction",
+            "summary": "Verify token-based redaction for escaped, fragmented, quoted, and abbreviated act flags",
+            "expect": "pass",
+            "steps": [
+                r"act:Jennifer --place 120\,457",
+                r"act:Jennifer --place 120,\ 457",
+                'act:Jennifer --place "120",457',
+                'act:Jennifer "--place" "120,457"',
+                'act:Jennifer --pl"ace" "120",457',
+                "act:Jennifer --mo 121,458",
+                "act:Jennifer --mo=121,458",
+                'act:--place-a "Jennifer=123,460,0,1;Pablo=124,461,1,0"',
+                "act:Jennifer --place 120,457 -- --stand",
+                "camera:all:Jennifer:18",
+            ],
+            "after": [
+                r"assert:act:Jennifer --place 120\,457:placed=120,457",
+                'assert:act:Jennifer "--place" "120,457":placed="120,457"',
+                "assert:act:Jennifer --mo 121,458:moved=121,458",
+                "assert:act:Jennifer --mo=121,458:rooms=12,34",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        seen_act_args: list[tuple[str, ...]] = []
+
+        def fake_python(script: str, *args: str) -> tuple[int, str]:
+            if script == "scripts/sim_act.py":
+                seen_act_args.append(args)
+                return 0, "ok rooms 12,34 rooms=12,34 rooms=99,88"
+            return 0, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused Jennifer"]), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json_raw = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            records_decoded = json.loads(records_json_raw)
+
+        # Execution semantics stay 100% unchanged: sim_act.py received original unredacted tokens.
+        self.assertEqual(seen_act_args[0], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[1], ("Jennifer", "--place", "120, 457"))
+        self.assertEqual(seen_act_args[2], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[3], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[4], ("Jennifer", "--place", "120,457"))
+        self.assertEqual(seen_act_args[5], ("Jennifer", "--mo", "121,458"))
+        self.assertEqual(seen_act_args[6], ("Jennifer", "--mo=121,458"))
+        self.assertEqual(seen_act_args[7], ("--place-a", "Jennifer=123,460,0,1;Pablo=124,461,1,0"))
+        self.assertEqual(seen_act_args[8], ("Jennifer", "--place", "120,457", "--", "--stand"))
+
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertEqual(len(record["failures"]), 3)
+        decoded_dump = json.dumps(records_decoded)
+        for artifact in (json.dumps(record), report_md, records_json_raw, decoded_dump):
+            for forbidden in ("120", "457", "121", "458", "123", "460", "124", "461"):
+                self.assertNotIn(forbidden, artifact)
+
+        # Unrelated integer pairs and plain Sim camera target stay intact.
+        for expected in (
+            "## step camera:all:Jennifer:18",
+            "rooms 12,34",
+            "rooms=12,34",
+            "rooms=99,88",
+            "## step act:Jennifer --place <coords-redacted>",
+            "## step act:Jennifer --mo <coords-redacted>",
+            "## step act:Jennifer --mo=<coords-redacted>",
+            "## step act:--place-a <coords-redacted>",
+            "## step act:Jennifer --place <coords-redacted> -- --stand",
+            "assert act Jennifer --place <coords-redacted>: no /placed=<redacted>/",
+            "assert act Jennifer --mo <coords-redacted>: no /moved=<redacted>/",
+        ):
+            self.assertIn(expected, report_md)
+
+    def test_card55_blocked_act_steps_and_unclosed_quotes_fail_closed_in_artifacts(self) -> None:
+        abbreviated_blocked = {
+            "name": "card55_blocked_abbreviated_act",
+            "summary": "Blocked abbreviated act step must not leak coords",
+            "expect": "pass",
+            "steps": ["act:Jennifer --mo 121,458"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        place_a_blocked = {
+            "name": "card55_blocked_place_a_act",
+            "summary": "Blocked --place-a step must not leak coords",
+            "expect": "pass",
+            "steps": ['act:--place-a "Jennifer=123,460,0,1;Pablo=124,461,1,0"'],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        unclosed_step_spec = {
+            "name": "card55_unclosed_quote_act_step",
+            "summary": "Malformed unclosed quote in act step fails closed",
+            "expect": "pass",
+            "steps": ['act:Jennifer --place "120,457'],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        unclosed_assert_spec = {
+            "name": "card55_unclosed_quote_assert_act",
+            "summary": "Malformed unclosed quote in assert:act fails closed",
+            "expect": "pass",
+            "steps": [],
+            "after": ['assert:act:Jennifer --place "120,457:placed=120,457'],
+            "_card55_scope": sc.Card55Scope(),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(
+                    sc,
+                    "python",
+                    return_value=(1, r'err: --mo 121,458 --place 120\,457 "--place" "120,457" --place-a "Jennifer=123,460"'),
+                ):
+            rec_mo = sc.run_scenario(abbreviated_blocked, Path(tmp))
+            rec_pa = sc.run_scenario(place_a_blocked, Path(tmp))
+            rec_unclosed_step = sc.run_scenario(unclosed_step_spec, Path(tmp))
+            rec_unclosed_assert = sc.run_scenario(unclosed_assert_spec, Path(tmp))
+            records = [rec_mo, rec_pa, rec_unclosed_step, rec_unclosed_assert]
+            sc.report(Path(tmp), records)
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json_raw = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            records_decoded = json.loads(records_json_raw)
+
+        self.assertEqual(rec_mo["verdict"], "BLOCKED")
+        self.assertEqual(rec_pa["verdict"], "BLOCKED")
+        self.assertEqual(rec_unclosed_step["verdict"], "BLOCKED")
+        self.assertEqual(rec_unclosed_assert["verdict"], "FAIL")
+
+        self.assertIn("step act:Jennifer --mo <coords-redacted>", rec_mo["failures"][0])
+        self.assertIn("step act:--place-a <coords-redacted>", rec_pa["failures"][0])
+        self.assertIn("step act:<args-redacted>", rec_unclosed_step["failures"][0])
+        self.assertIn("assert act <args-redacted>: no /placed=<redacted>/", rec_unclosed_assert["failures"][0])
+
+        artifacts = [json.dumps(r) for r in records] + [report_md, records_json_raw, json.dumps(records_decoded)]
+        for artifact in artifacts:
+            for forbidden in ("120", "457", "121", "458", "123", "460", "124", "461"):
+                self.assertNotIn(forbidden, artifact)
+
+    def test_card55_nonfinite_camera_and_diagnostic_coords_redact_entire_slot(self) -> None:
+        nonfinite_spec = {
+            "name": "card55_nonfinite_coords",
+            "summary": "Verify non-finite coordinate redaction across camera and diagnostics",
+            "expect": "pass",
+            "steps": [
+                "camera:all:NaN,457:18",
+                "camera:all:inf,457:18",
+                "camera:all:-Infinity,457:18",
+                "camera:all:Jennifer:18",
+            ],
+            "after": [
+                "assert:server:STATUS:placed=NaN,457",
+                "assert:server:STATUS:moved=inf,458",
+                "assert:server:STATUS:at=-inf,457",
+                "assert:server:STATUS:focused=NaN,457",
+                "assert:server:STATUS:pos\\|Jennifer\\|NaN,457",
+                "assert:server:STATUS:\\(NaN, 457\\)",
+                "assert:server:MISS:placed=NaN,457 moved=inf,458 at=-inf,457 pos|Jennifer|NaN,457 (NaN, 457)",
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        blocked_cam_a = {
+            "name": "card55_blocked_cam_a",
+            "summary": "Blocked camera case A must redact entire coordinate slot",
+            "expect": "pass",
+            "steps": ["camera:all:NaN,457:18"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        blocked_cam_b = {
+            "name": "card55_blocked_cam_b",
+            "summary": "Blocked camera case B must redact entire coordinate slot",
+            "expect": "pass",
+            "steps": ["camera:all:-Infinity,457:18"],
+            "after": [],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        seen_camera_targets: list[str] = []
+
+        def fake_camera(_on: dict[str, str], target: str, _distance: float = 1.0) -> list[str]:
+            seen_camera_targets.append(target)
+            if target == "Jennifer":
+                return ["server focused Jennifer"]
+            return [f"server focused={target} rooms 12,34 rooms=12,34 rooms=99,88"]
+
+        def fake_python(_script: str, *args: str) -> tuple[int, str]:
+            if "MISS" in args:
+                return 0, "unrelated output rooms 12,34 rooms=12,34 rooms=99,88"
+            return (
+                0,
+                "placed=NaN,457 moved=inf,458 at=-inf,457 focused=NaN,457 "
+                "pos|Jennifer|NaN,457 (NaN, 457) [inf, 457] "
+                "rooms 12,34 rooms=12,34 rooms=99,88",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", side_effect=fake_camera), \
+                mock.patch.object(sc, "python", side_effect=fake_python):
+            main_rec = sc.run_scenario(nonfinite_spec, Path(tmp))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(
+                    sc,
+                    "camera",
+                    side_effect=[
+                        ["client1 err camera:all:NaN,457:18 at=NaN,457"],
+                        ["client1 err camera:all:-Infinity,457:18 at=-inf,457"],
+                    ],
+                ):
+            nan_blocked_rec = sc.run_scenario(blocked_cam_a, Path(tmp))
+            inf_blocked_rec = sc.run_scenario(blocked_cam_b, Path(tmp))
+            records = [main_rec, nan_blocked_rec, inf_blocked_rec]
+            sc.report(Path(tmp), records)
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_json_raw = (Path(tmp) / "records.json").read_text(encoding="utf-8")
+            records_decoded = json.loads(records_json_raw)
+
+        self.assertEqual(seen_camera_targets, ["NaN,457", "inf,457", "-Infinity,457", "Jennifer"])
+        self.assertEqual(main_rec["verdict"], "FAIL")
+        self.assertEqual(len(main_rec["failures"]), 1)
+        self.assertEqual(nan_blocked_rec["verdict"], "BLOCKED")
+        self.assertEqual(inf_blocked_rec["verdict"], "BLOCKED")
+
+        artifacts = [json.dumps(r) for r in records] + [report_md, records_json_raw, json.dumps(records_decoded)]
+        for artifact in artifacts:
+            for forbidden in ("457", "458", "NaN", "Infinity", "-inf", "inf,", "[inf"):
+                self.assertNotIn(forbidden, artifact)
+
+        self.assertIn(
+            "assert server MISS: no /placed=<redacted> moved=<redacted> at=<redacted> pos|<redacted> <coords-redacted>/",
+            main_rec["failures"][0],
+        )
+        self.assertEqual(main_rec["failures"][0], records_decoded[0]["failures"][0])
+        for expected in (
+            "## step camera:all:<coords-redacted>:18",
+            "## step camera:all:Jennifer:18",
+            "placed=<redacted>",
+            "moved=<redacted>",
+            "at=<redacted>",
+            "focused=<redacted>",
+            "pos|<redacted>",
+            "step camera:all:<coords-redacted>:18: client1 err camera:all:<coords-redacted>:18 at=<redacted>",
+            "assert server MISS: no /placed=<redacted> moved=<redacted> at=<redacted> pos/<redacted> <coords-redacted>/",
+            "rooms 12,34",
+            "rooms=12,34",
+            "rooms=99,88",
+        ):
+            self.assertIn(expected, report_md)
+
+    def test_non_card55_preserves_escaped_abbreviated_and_nonfinite_coords_verbatim(self) -> None:
+        spec = {
+            "name": "non_card55_escaped_and_nonfinite_preserved",
+            "summary": "Non-Card-55 keeps escaped/abbreviated act flags and non-finite camera coords verbatim",
+            "expect": "pass",
+            "steps": [
+                r"act:Jennifer --place 120\,457",
+                "act:Jennifer --mo 121,458",
+                "camera:all:NaN,457:18",
+                "camera:all:-Infinity,457:18",
+            ],
+            "after": [
+                "assert:act:Jennifer --mo 121,458:placed=inf,458",
+            ],
+        }
+        self.assertFalse(sc.is_card55_scenario(spec))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sc, "resume_paused", return_value=""), \
+                mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                mock.patch.object(sc, "reset", return_value="ok"), \
+                mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                mock.patch.object(sc, "note_replay"), \
+                mock.patch.object(sc, "camera", return_value=["server focused=NaN,457"]), \
+                mock.patch.object(sc, "python", return_value=(0, "placed=NaN,457 moved=inf,458")):
+            record = sc.run_scenario(spec, Path(tmp))
+            sc.report(Path(tmp), [record])
+            report_md = (Path(tmp) / "report.md").read_text(encoding="utf-8")
+            records_decoded = json.loads((Path(tmp) / "records.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(record["verdict"], "FAIL")
+        record_dump = json.dumps(record)
+        for expected in (
+            r"## step act:Jennifer --place 120\,457",
+            "## step act:Jennifer --mo 121,458",
+            "## step camera:all:NaN,457:18",
+            "## step camera:all:-Infinity,457:18",
+            "placed=NaN,457 moved=inf,458",
+            "server focused=NaN,457",
+        ):
+            self.assertIn(expected, report_md)
+        self.assertIn("assert act Jennifer --mo 121,458: no /placed=inf,458/", records_decoded[0]["failures"][0])
+        self.assertIn("placed=NaN,457 moved=inf,458", record_dump)
+
+    def test_malformed_assert_act_always_fails_without_calling_sim_act_and_redacts_coords_in_card55(self) -> None:
+        card55_spec = {
+            "name": "card55_malformed_assert_act_matching_patterns",
+            "summary": "Malformed assert:act must fail even with matching or empty patterns and redact coords",
+            "expect": "pass",
+            "steps": [],
+            "after": [
+                'assert:act:Jennifer --place "120,457:No closing quotation',
+                'assert:act:Jennifer --move "121,458:.*',
+                'assert:act:Jennifer --at "123,460:',
+            ],
+            "_card55_scope": sc.Card55Scope(),
+        }
+        non_card55_spec = {
+            "name": "non_card55_malformed_assert_act_matching_patterns",
+            "summary": "Malformed assert:act in non-Card-55 also fails without calling sim_act",
+            "expect": "pass",
+            "steps": [],
+            "after": [
+                'assert:act:Jennifer "unclosed:No closing quotation',
+                'assert:act:Jennifer "unclosed:.*',
+                'assert:act:Jennifer "unclosed:',
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            card55_dir = Path(tmp) / "card55"
+            non_card55_dir = Path(tmp) / "non_card55"
+            card55_dir.mkdir()
+            non_card55_dir.mkdir()
+            with mock.patch.object(sc, "resume_paused", return_value=""), \
+                    mock.patch.object(sc, "ensure_player", return_value=(True, "player 1 on Jennifer")), \
+                    mock.patch.object(sc, "reset", return_value="ok"), \
+                    mock.patch.object(sc, "reset_check", return_value=([], ["ok"])), \
+                    mock.patch.object(sc, "replay_snapshot", return_value={}), \
+                    mock.patch.object(sc, "note_replay"), \
+                    mock.patch.object(sc, "python") as py_mock:
+                rec_card55 = sc.run_scenario(card55_spec, card55_dir)
+                sc.report(card55_dir, [rec_card55])
+                rec_non_card55 = sc.run_scenario(non_card55_spec, non_card55_dir)
+                sc.report(non_card55_dir, [rec_non_card55])
+
+            card55_report_md = (card55_dir / "report.md").read_text(encoding="utf-8")
+            card55_records_raw = (card55_dir / "records.json").read_text(encoding="utf-8")
+            card55_records_decoded = json.loads(card55_records_raw)
+
+        py_mock.assert_not_called()
+        self.assertEqual(rec_card55["verdict"], "FAIL")
+        self.assertEqual(
+            rec_card55["failures"],
+            [
+                "assert act <args-redacted>: no /No closing quotation/",
+                "assert act <args-redacted>: no /.*/",
+                "assert act <args-redacted>: no //",
+            ],
+        )
+        for artifact in (
+            json.dumps(rec_card55),
+            card55_report_md,
+            card55_records_raw,
+            json.dumps(card55_records_decoded),
+        ):
+            for forbidden in ("120", "457", "121", "458", "123", "460"):
+                self.assertNotIn(forbidden, artifact)
+
+        self.assertEqual(rec_non_card55["verdict"], "FAIL")
+        self.assertEqual(
+            rec_non_card55["failures"],
+            [
+                'assert act Jennifer "unclosed: no /No closing quotation/',
+                'assert act Jennifer "unclosed: no /.*/',
+                'assert act Jennifer "unclosed: no //',
+            ],
+        )
+
+    def _run_main_health_suite(
+        self,
+        specs: list[dict],
+        healths: list[str | None],
+        *,
+        tag_on_sample: bool = False,
+        watchdog_fire_on: dict[str, str] | None = None,
+    ) -> tuple[int, list[dict], str, str, str]:
+        """Run `sc.main(['run', ...])` offline with mocked health(), fake Watchdog, and optionally sampled()-injected Card55Scope."""
+        import run_watchdog
+
+        answers = iter(healths)
+        fire_map = dict(watchdog_fire_on or {})
+
+        class SuiteDog:
+            def __init__(self, games, on_fire=None, **kw) -> None:
+                self.games, self.on_fire, self.found, self.held, self.errors = games, on_fire, None, [], []
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+            @contextlib.contextmanager
+            def hold(self, *endpoints):
+                self.held.append(endpoints)
+                yield
+
+        def scenario(spec: dict, _out: Path) -> dict:
+            fire_msg = fire_map.get(spec["name"])
+            if fire_msg and sc.WATCH is not None:
+                sc.WATCH.found = fire_msg
+                if sc.WATCH.on_fire:
+                    sc.WATCH.on_fire(fire_msg)
+                return {
+                    "name": spec["name"],
+                    "summary": spec.get("summary", ""),
+                    "expect": spec.get("expect", "pass"),
+                    "failures": [f"step a not run: watchdog: {sc.sanitize_card55_text(fire_msg) if sc.is_card55_scenario(spec) else fire_msg}"],
+                    "verdict": "BLOCKED",
+                    "met": False,
+                    "log": [],
+                    "images": [],
+                    "timings": {"total": 30.0},
+                }
+            return {
+                "name": spec["name"],
+                "summary": spec.get("summary", ""),
+                "expect": spec.get("expect", "pass"),
+                "failures": [],
+                "verdict": "PASS",
+                "met": True,
+                "log": [],
+                "images": [],
+                "timings": {"total": 30.0},
+            }
+
+        def wrapped_sampled(run, *args):
+            if tag_on_sample and len(args) > 1 and isinstance(args[1], dict):
+                args[1]["_card55_scope"] = sc.Card55Scope()
+            return run(*args)
+
+        stdout = io.StringIO()
+        real_strftime = time.strftime
+        fixed_time = time.strptime("2026-11-25 00:00:00", "%Y-%m-%d %H:%M:%S")
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            for cm in (
+                mock.patch.object(sc, "RUNS", Path(folder)),
+                mock.patch.object(sc.time, "strftime", side_effect=lambda fmt, *_: real_strftime(fmt, fixed_time)),
+                mock.patch.object(sc, "load", return_value=specs),
+                mock.patch.object(sc, "health", side_effect=lambda: next(answers)),
+                mock.patch.object(sc, "sampled", side_effect=wrapped_sampled),
+                mock.patch.object(sc, "run_scenario", side_effect=scenario),
+                mock.patch.object(sc, "WATCHDOG", True),
+                mock.patch.object(run_watchdog, "Watchdog", SuiteDog),
+                mock.patch.object(sc, "stop_children"),
+                mock.patch.object(sc, "newest_crash", return_value="crash_1"),
+                mock.patch.object(sc, "crash_name", return_value="moved=123,460"),
+                mock.patch.object(sc, "ledger_line", return_value="at=124.5,461.5"),
+                mock.patch.object(sc, "ledger_record"),
+                mock.patch.object(sc, "python", return_value=(0, "")),
+                mock.patch.object(sc, "crashes_since", return_value=[]),
+                mock.patch.object(sc, "debugged_now", return_value={}),
+                mock.patch.object(sc, "client_module", return_value="m"),
+                mock.patch.object(sc, "apply_tunes", return_value=([], [])),
+                mock.patch.object(sc, "restore_tunes"),
+                mock.patch.object(sc, "read_status", return_value=""),
+                mock.patch.object(sc, "watched_clients", return_value=[]),
+                mock.patch("stack_claim.warning", return_value=None),
+                contextlib.redirect_stdout(stdout),
+            ):
+                stack.enter_context(cm)
+            code = sc.main(["run", *[s["name"] for s in specs]])
+            runs = list(Path(folder).iterdir())
+            if runs:
+                out = runs[0]
+                records_raw = (out / "records.json").read_text(encoding="utf-8")
+                records = json.loads(records_raw)
+                report_md = (out / "report.md").read_text(encoding="utf-8")
+            else:
+                records_raw = ""
+                records = []
+                report_md = ""
+        self.assertRaises(StopIteration, next, answers)
+        return code, records, records_raw, report_md, stdout.getvalue()
+
+    def test_main_between_scenario_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
+        problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+        self.assertNotIn("120", expected_scrubbed)
+        self.assertNotIn("457", expected_scrubbed)
+
+        # Reviewer offline repro: specs tagged with Card55Scope during execution via sampled() + static Card 55 specs
+        card55_specs = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass"},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code, records, records_raw, report_md, stdout = self._run_main_health_suite(
+            card55_specs,
+            [None, None, problem],
+            tag_on_sample=True,
+        )
+        self.assertEqual(code, 6)
+        self.assertEqual([r["verdict"] for r in records], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records[1]["failures"], [expected_scrubbed])
+        self.assertEqual(records[2]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: 1 scenario(s) not run", stdout)
+        for rec in records:
+            self.assertNotIn("_card55_scope", rec)
+            self.assertNotIn("card55", rec)
+        for artifact in (stdout, json.dumps(records), records_raw, report_md):
+            self.assertNotIn("120", artifact)
+            self.assertNotIn("457", artifact)
+
+        # Non-Card-55 suite preserves exact raw problem text in stdout, failures, report.md, and records.json
+        non_card55_specs = [{"name": n, "summary": "", "expect": "pass"} for n in ("a", "b", "c")]
+        code_nc, records_nc, records_raw_nc, report_md_nc, stdout_nc = self._run_main_health_suite(
+            non_card55_specs,
+            [None, None, problem],
+            tag_on_sample=False,
+        )
+        self.assertEqual(code_nc, 6)
+        self.assertEqual([r["verdict"] for r in records_nc], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records_nc[1]["failures"], [problem])
+        self.assertEqual(records_nc[2]["failures"], [problem])
+        self.assertIn(f"   {problem}: 1 scenario(s) not run", stdout_nc)
+        self.assertIn(problem, records_raw_nc)
+        self.assertIn(problem, report_md_nc)
+
+    def test_main_between_scenario_health_check_mixed_suite_per_record_redaction_parity(self) -> None:
+        problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+
+        # Case 1: completed scenario b is Card 55; remaining scenario c is non-Card-55, scenario d is Card 55
+        mixed_specs_1 = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "c", "summary": "", "expect": "pass"},
+            {"name": "d", "summary": "", "expect": "pass", "steps": ["claim-sim:Jennifer"]},
+        ]
+        code1, records1, _, _, stdout1 = self._run_main_health_suite(
+            mixed_specs_1,
+            [None, None, problem],
+        )
+        self.assertEqual(code1, 6)
+        self.assertEqual([r["verdict"] for r in records1], ["PASS", "CRASHED", "BLOCKED", "BLOCKED"])
+        self.assertEqual(records1[1]["failures"], [expected_scrubbed])
+        self.assertEqual(records1[2]["failures"], [problem])
+        self.assertEqual(records1[3]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: 2 scenario(s) not run", stdout1)
+        self.assertNotIn(f"   {problem}: 2 scenario(s) not run", stdout1)
+        self.assertIn(f"auto: cut short ({expected_scrubbed})", stdout1)
+
+        # Case 2: completed scenario b is non-Card-55; remaining scenario c is Card 55
+        mixed_specs_2 = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass"},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code2, records2, _, _, stdout2 = self._run_main_health_suite(
+            mixed_specs_2,
+            [None, None, problem],
+        )
+        self.assertEqual(code2, 6)
+        self.assertEqual([r["verdict"] for r in records2], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records2[1]["failures"], [problem])
+        self.assertEqual(records2[2]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: 1 scenario(s) not run", stdout2)
+        self.assertNotIn(f"   {problem}: 1 scenario(s) not run", stdout2)
+        self.assertIn(f"auto: cut short ({expected_scrubbed})", stdout2)
+
+    def test_main_after_last_scenario_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
+        problem = "stack down: client no answer (crash report xcpt 2.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+
+        # Reviewer offline repro: [None, None, None, problem] where specs acquire _card55_scope during execution
+        card55_specs = [{"name": n, "summary": "", "expect": "pass"} for n in ("a", "b", "c")]
+        code, records, records_raw, report_md, stdout = self._run_main_health_suite(
+            card55_specs,
+            [None, None, None, problem],
+            tag_on_sample=True,
+        )
+        self.assertEqual(code, 6)
+        self.assertEqual([r["verdict"] for r in records], ["PASS", "PASS", "CRASHED"])
+        self.assertEqual(records[2]["failures"], [expected_scrubbed])
+        self.assertIn(f"   {expected_scrubbed}: after the last scenario, which reads CRASHED", stdout)
+        for artifact in (stdout, json.dumps(records), records_raw, report_md):
+            self.assertNotIn("120", artifact)
+            self.assertNotIn("457", artifact)
+
+        # Non-Card-55 suite preserves exact raw problem text
+        non_card55_specs = [{"name": n, "summary": "", "expect": "pass"} for n in ("a", "b", "c")]
+        code_nc, records_nc, records_raw_nc, report_md_nc, stdout_nc = self._run_main_health_suite(
+            non_card55_specs,
+            [None, None, None, problem],
+            tag_on_sample=False,
+        )
+        self.assertEqual(code_nc, 6)
+        self.assertEqual([r["verdict"] for r in records_nc], ["PASS", "PASS", "CRASHED"])
+        self.assertEqual(records_nc[2]["failures"], [problem])
+        self.assertIn(f"   {problem}: after the last scenario, which reads CRASHED", stdout_nc)
+        self.assertIn(problem, records_raw_nc)
+        self.assertIn(problem, report_md_nc)
+
+    def test_main_watchdog_crash_followed_by_health_check_scrubs_all_card55_diagnostics(self) -> None:
+        watchdog_msg = "server bridge stuck at placed=120,457 pos|Jennifer|121.5,458.25"
+        health_problem = "stack down: server no answer (crash report xcpt 1.txt: at=126,462; ledger --place 126,462)"
+
+        # 1) Watchdog fires on scenario b, then between-scenario health check fires before scenario c
+        specs_between = [
+            {"name": "a", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code1, records1, records_raw1, report_md1, stdout1 = self._run_main_health_suite(
+            specs_between,
+            [None, None, health_problem],
+            watchdog_fire_on={"b": watchdog_msg},
+        )
+        self.assertEqual(code1, 6)
+        self.assertEqual([r["verdict"] for r in records1], ["PASS", "CRASHED", "BLOCKED"])
+        self.assertEqual(records1[1]["crashed_over"], "cut short")
+        # records1[1] has step-not-run, watchdog failure, and subsequent health-check failure — all scrubbed
+        self.assertEqual(len(records1[1]["failures"]), 3)
+        self.assertEqual(records1[2]["failures"], [sc.sanitize_card55_text(health_problem)])
+        for artifact in (stdout1, json.dumps(records1), records_raw1, report_md1):
+            for forbidden in ("120", "457", "121.5", "458.25", "123", "460", "124.5", "461.5", "126", "462"):
+                self.assertNotIn(forbidden, artifact)
+
+        # 2) Watchdog fires on last scenario c, then after-last-scenario health check also fires
+        specs_final = [
+            {"name": "a", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+            {"name": "c", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code2, records2, records_raw2, report_md2, stdout2 = self._run_main_health_suite(
+            specs_final,
+            [None, None, None, health_problem],
+            watchdog_fire_on={"c": watchdog_msg},
+        )
+        self.assertEqual(code2, 6)
+        self.assertEqual([r["verdict"] for r in records2], ["PASS", "PASS", "CRASHED"])
+        self.assertEqual(records2[2]["crashed_over"], "cut short")
+        self.assertEqual(len(records2[2]["failures"]), 3)
+        for artifact in (stdout2, json.dumps(records2), records_raw2, report_md2):
+            for forbidden in ("120", "457", "121.5", "458.25", "123", "460", "124.5", "461.5", "126", "462"):
+                self.assertNotIn(forbidden, artifact)
+
+    def test_main_pre_loop_initial_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
+        problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"
+        expected_scrubbed = sc.sanitize_card55_text(problem)
+
+        card55_specs = [
+            {"name": "a", "summary": "", "expect": "pass"},
+            {"name": "b", "summary": "", "expect": "pass", "after": ["sims:Jennifer --e5"]},
+        ]
+        code, records, _, _, stdout = self._run_main_health_suite(card55_specs, [problem])
+        self.assertEqual(code, 6)
+        self.assertEqual(records, [])
+        self.assertEqual(stdout.strip(), expected_scrubbed)
+        self.assertNotIn("120", stdout)
+        self.assertNotIn("457", stdout)
+
+        non_card55_specs = [{"name": "a", "summary": "", "expect": "pass"}]
+        code_nc, records_nc, _, _, stdout_nc = self._run_main_health_suite(non_card55_specs, [problem])
+        self.assertEqual(code_nc, 6)
+        self.assertEqual(records_nc, [])
+        self.assertEqual(stdout_nc.strip(), problem)
 
 
 if __name__ == "__main__":
