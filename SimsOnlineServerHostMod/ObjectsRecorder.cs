@@ -247,6 +247,7 @@ namespace SimsOnlineServerHost
             return ObjectsGuard.ShouldRecord(id.IsValid, SafeInnerValid(id), IsDestroyedManagedObject(id));
         }
 
+        // canSkip: a setter, which a call repeating the object's previous line leaves unchanged (BoundaryState.Repeat).
         private static void Record(string line, bool canSkip)
         {
             try

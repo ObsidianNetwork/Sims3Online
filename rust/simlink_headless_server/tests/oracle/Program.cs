@@ -323,7 +323,9 @@ internal static class Program
                     host.Pages = new(row.GetProperty("pages").EnumerateArray().Select(p => Text(p, "report")));
                     host.Calls.Clear(); host.LastNext.Clear();
                     var method = typeof(AuthoritativeSession).GetMethod("PresentationHistoryAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                    var history = await (Task<List<string>>)method.Invoke(session, new object?[] { new ulong[] { 55 }, Ct, null })!;
+                    var historyTask = (Task)method.Invoke(session, new object?[] { new ulong[] { 55 }, Ct, null })!;
+                    await historyTask;
+                    var history = (List<string>)historyTask.GetType().GetProperty("Result")!.GetValue(historyTask)!;
                     int trimmed = host.Calls.Count(p => p.Value == PresentationStream.MaxDumpPages && host.LastNext[p.Key] >= 0);
                     Emit(new { history_trimmed = trimmed });
                     int player = Peers[Int(row, "connection")].Player;
