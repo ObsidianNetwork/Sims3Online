@@ -423,8 +423,8 @@ fn run_actor<D: GameDriver>(
             // Card 10 measures stalled pump windows, not time between sparse
             // recorder events. Empty pumps still advance the observation.
             let pump_end_ms = clock();
-            let gap = presentation_gap.observe(pump_end_ms, joining
-                && routed_events.iter().any(|event| event.event.kind == "SimAnimation"),
+            let gap = presentation_gap.observe_pump(pump_end_ms, joining,
+                routed_events.iter().any(|event| event.event.kind == "SimAnimation"),
                 stream.options.presentation_poll_ms);
             if cfg!(feature = "join-gap-trace") && gap > 1 {
                 eprintln!("serve_report|presentation_join_gap|windows={gap}|pump_ms={}|joined={}|start_ms={pump_start_ms}|end_ms={pump_end_ms}",

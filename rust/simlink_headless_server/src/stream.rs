@@ -405,17 +405,35 @@ impl StreamOptions {
 #[derive(Default)]
 pub struct JoinGap {
     last_pump_ms: Option<u64>,
+    /// Longest stall seen on empty pumps of the current join, not yet charged
+    /// to an animation-bearing pump.
+    pending_windows: u64,
     pub max_during_join: u64,
 }
 impl JoinGap {
+    /// Legacy form: every joining pump is treated as carrying a `SimAnimation`.
     pub fn observe(&mut self, now: u64, joining: bool, interval_ms: u64) -> u64 {
-        let gap = if joining {
-            let gap = self.last_pump_ms.map_or(1, |previous|
-                (now.saturating_sub(previous) / interval_ms.max(1)).max(1));
-            self.max_during_join = self.max_during_join.max(gap);
-            gap
-        } else { 0 };
+        self.observe_pump(now, joining, joining, interval_ms)
+    }
+
+    /// One pump's end. An empty pump during a join is not itself a gap, but a
+    /// slow one is remembered and charged to the next animation-bearing pump,
+    /// so a stall the recorder was silent through is not read as one window.
+    /// Pumps outside a join never carry anything into a later join.
+    pub fn observe_pump(&mut self, now: u64, joining: bool, animation: bool, interval_ms: u64) -> u64 {
+        let windows = self.last_pump_ms.map(|previous| now.saturating_sub(previous) / interval_ms.max(1));
         self.last_pump_ms = Some(now);
+        if !joining {
+            self.pending_windows = 0;
+            return 0;
+        }
+        if !animation {
+            self.pending_windows = self.pending_windows.max(windows.unwrap_or(0));
+            return 0;
+        }
+        let gap = windows.map_or(1, |w| w.max(1)).max(self.pending_windows);
+        self.pending_windows = 0;
+        self.max_during_join = self.max_during_join.max(gap);
         gap
     }
 }
