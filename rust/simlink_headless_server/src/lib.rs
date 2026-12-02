@@ -41,6 +41,7 @@ pub mod trace;
 pub mod card58_scorecard;
 pub mod bridge_driver;
 pub mod nav_sync;
+pub mod nhd_nav_bridge;
 pub mod error;
 pub mod guest_mem32;
 pub mod idmap;

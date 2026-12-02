@@ -322,6 +322,8 @@ fn cli_world_dbpf_validates_fails_closed_and_serves_walk() {
     assert!(stdout.contains("nhd_lots=2"), "stdout={stdout}");
     assert!(stdout.contains("nhd_rooms=3"), "stdout={stdout}");
     assert!(stdout.contains("nhd_sims=2"), "stdout={stdout}");
+    assert!(stdout.contains("nav_cross_lot="), "stdout={stdout}");
+    assert!(stdout.contains("simnav_hash="), "stdout={stdout}");
     assert!(
         !stderr.contains("ignoring unrecognized argument"),
         "stderr={stderr}"
@@ -383,6 +385,8 @@ fn cli_world_dbpf_validates_fails_closed_and_serves_walk() {
     let meta = String::from_utf8(simlink_headless_server::b64_decode(&chunk.b64).unwrap()).unwrap();
     assert!(meta.contains("dbpf_entries="), "{meta}");
     assert!(meta.contains("nhd_lots=2;"), "{meta}");
+    assert!(meta.contains("nhd_nav_lots=2;"), "{meta}");
+    assert!(meta.contains("nav_targets="), "{meta}");
 
     let join_ack = peer.exchange(&format!(
         "CMD|2|JoinSession|2|7|{}|~",
@@ -400,12 +404,30 @@ fn cli_world_dbpf_validates_fails_closed_and_serves_walk() {
         peer.exchange(&format!("CMD|4|ClaimSim|4|7|{DEFAULT_ACTOR_ALICE}")),
         format!("ACK|4|ClaimSim|{DEFAULT_ACTOR_ALICE}")
     );
+    // Walk from Lot 501 Room 1 (cell 0) across Lot 501->World->Lot 502 Room 3 (cell 3).
     let nav_reply = peer.exchange(&format!(
-        "CMD|5|NavigateAStar|5|7|{DEFAULT_ACTOR_ALICE}|5|0"
+        "CMD|5|NavigateAStar|5|7|{DEFAULT_ACTOR_ALICE}|3|0"
     ));
     assert!(
-        nav_reply.starts_with("ACK|5|NavigateAStar|legs=10|"),
+        nav_reply.starts_with("ACK|5|NavigateAStar|legs="),
         "unexpected nav reply: {nav_reply}"
+    );
+    let pose_502 = peer.exchange(&format!("CMD|6|QuerySimPose|6|7|{DEFAULT_ACTOR_ALICE}"));
+    assert_eq!(
+        pose_502,
+        format!("ACK|6|QuerySimPose|{DEFAULT_ACTOR_ALICE}|310000|36000|410000|502|3|0|active=0")
+    );
+    let return_reply = peer.exchange(&format!(
+        "CMD|7|NavigateAStar|7|7|{DEFAULT_ACTOR_ALICE}|107500|40000|210000|0"
+    ));
+    assert!(
+        return_reply.starts_with("ACK|7|NavigateAStar|legs="),
+        "unexpected return reply: {return_reply}"
+    );
+    let pose_501 = peer.exchange(&format!("CMD|8|QuerySimPose|8|7|{DEFAULT_ACTOR_ALICE}"));
+    assert_eq!(
+        pose_501,
+        format!("ACK|8|QuerySimPose|{DEFAULT_ACTOR_ALICE}|107500|40000|210000|501|1|0|active=0")
     );
 
     let _ = writeln!(stdin, "QUIT");

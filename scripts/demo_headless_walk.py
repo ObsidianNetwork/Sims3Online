@@ -66,6 +66,39 @@ def parse_vp_rt(line: str) -> dict[str, object]:
     }
 
 
+def parse_world_meta(world_meta: str) -> dict[str, str]:
+    """Parse semicolon-delimited key=value pairs from RequestWorld bootstrap.meta."""
+    meta: dict[str, str] = {}
+    for token in world_meta.strip().split(";"):
+        if "=" in token:
+            k, v = token.split("=", 1)
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def parse_nav_targets(raw: str) -> list[dict[str, int]]:
+    """Parse `<lot>@<cell>:<x>,<y>,<z>,<room>,<level>|...` targets from bootstrap.meta."""
+    targets: list[dict[str, int]] = []
+    for item in raw.split("|"):
+        if not item:
+            continue
+        lot_part, rest = item.split("@", 1)
+        cell_part, coords_part = rest.split(":", 1)
+        x_s, y_s, z_s, room_s, level_s = coords_part.split(",")
+        targets.append(
+            {
+                "lot_id": int(lot_part),
+                "cell_id": int(cell_part),
+                "x_mm": int(x_s),
+                "y_mm": int(y_s),
+                "z_mm": int(z_s),
+                "room_id": int(room_s),
+                "level": int(level_s),
+            }
+        )
+    return targets
+
+
 def parse_admin_metrics(report: str) -> dict[str, str]:
     """Extract key=value tokens from a FRONT_DOOR_STATE admin report."""
     metrics: dict[str, str] = {}
@@ -349,6 +382,7 @@ def _verify_client_sessions(
         world_meta = base64.b64decode(bulk_parts[4]).decode("utf-8")
         if "mode=static-bootstrap" not in world_meta:
             raise AssertionError(f"unexpected world meta: {world_meta!r}")
+        meta = parse_world_meta(world_meta)
 
         for idx, peer in enumerate(peers):
             player_id = idx + 1
@@ -363,6 +397,79 @@ def _verify_client_sessions(
         assert c1.exchange(f"CMD|4|ClaimSim|4|1|{DEFAULT_ACTOR_ALICE}") == f"ACK|4|ClaimSim|{DEFAULT_ACTOR_ALICE}"
         if client_count >= 2:
             assert peers[1].exchange(f"CMD|3|ClaimSim|3|2|{DEFAULT_ACTOR_BOB}") == f"ACK|3|ClaimSim|{DEFAULT_ACTOR_BOB}"
+
+        if "nhd_lots" in meta and "nav_targets" in meta:
+            targets = parse_nav_targets(meta["nav_targets"])
+            if not targets:
+                raise AssertionError(f"DBPF bootstrap.meta had empty nav_targets: {world_meta!r}")
+            start_target = targets[0]
+            if len(targets) >= 2:
+                goal_target = targets[-1]
+                goal_cell = goal_target["cell_id"]
+            else:
+                goal_target = start_target
+                goal_cell = 1 if int(meta.get("cells", "1")) >= 2 else start_target["cell_id"]
+
+            walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|{goal_cell}|0")
+            if not walk1_ack.startswith("ACK|5|NavigateAStar|legs="):
+                raise AssertionError(f"unexpected DBPF walk1 ACK: {walk1_ack!r}")
+            anim1_list = [parse_sim_animation(p.next_event("SimAnimation", time.monotonic() + timeout)[0]) for p in peers]
+            lines1_c1 = anim1_list[0]
+            for other_lines in anim1_list[1:]:
+                if other_lines != lines1_c1:
+                    raise AssertionError("broadcast mismatch between clients on DBPF walk 1")
+            waypoints1 = [parse_vp_rt(line) for line in lines1_c1[1:]]
+            door_legs = sum(1 for wp in waypoints1 if wp["path_type"] == DOOR_PATH_TYPE)
+            if not waypoints1:
+                raise AssertionError("expected at least 1 waypoint on DBPF walk 1")
+
+            sx, sy, sz = start_target["x_mm"], start_target["y_mm"], start_target["z_mm"]
+            walk2_ack = c1.exchange(f"CMD|6|NavigateAStar|6|1|{DEFAULT_ACTOR_ALICE}|{sx}|{sy}|{sz}|0")
+            if not walk2_ack.startswith("ACK|6|NavigateAStar|legs="):
+                raise AssertionError(f"unexpected DBPF walk2 ACK: {walk2_ack!r}")
+            anim2_list = [parse_sim_animation(p.next_event("SimAnimation", time.monotonic() + timeout)[0]) for p in peers]
+            lines2_c1 = anim2_list[0]
+            for other_lines in anim2_list[1:]:
+                if other_lines != lines2_c1:
+                    raise AssertionError("broadcast mismatch between clients on DBPF walk 2")
+            waypoints2 = [parse_vp_rt(line) for line in lines2_c1[1:]]
+            expected_last_cm = (sx // 10, sy // 10, sz // 10)
+            if (waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]) != expected_last_cm:
+                raise AssertionError(f"DBPF walk 2 did not reach start {expected_last_cm}: {waypoints2[-1]}")
+
+            pose_ack = c1.exchange(f"CMD|7|QuerySimPose|7|1|{DEFAULT_ACTOR_ALICE}")
+            expected_pose = (
+                f"ACK|7|QuerySimPose|{DEFAULT_ACTOR_ALICE}|{sx}|{sy}|{sz}|"
+                f"{start_target['lot_id']}|{start_target['room_id']}|{start_target['level']}|active=0"
+            )
+            if pose_ack != expected_pose:
+                raise AssertionError(f"unexpected QuerySimPose after DBPF walk 2: {pose_ack!r} != {expected_pose!r}")
+
+            refused = c1.exchange("CMD|8|QueueInteraction|8|1|(1001;476f48657265;~;~;[])")
+            if refused != "ERR|8|StaticBootstrapUnsupported|QueueInteraction|":
+                raise AssertionError(f"unexpected refusal for unsupported verb: {refused!r}")
+
+            return {
+                "world_folder": _hex_decode(world_fields[0]),
+                "dbpf_world": True,
+                "nhd_lots": int(meta["nhd_lots"]),
+                "nhd_rooms": int(meta.get("nhd_rooms", "0")),
+                "nhd_nav_cells": int(meta.get("nhd_nav_cells", "0")),
+                "nhd_nav_portals": int(meta.get("nhd_nav_portals", "0")),
+                "nhd_nav_cross_lot": int(meta.get("nhd_nav_cross_lot", "0")),
+                "nhd_nav_doors": int(meta.get("nhd_nav_doors", "0")),
+                "simnav_hash": meta.get("simnav_hash", ""),
+                "start_lot_id": start_target["lot_id"],
+                "goal_lot_id": goal_target["lot_id"],
+                "walk1_rt": lines1_c1[0].removeprefix("0|"),
+                "walk1_legs": len(waypoints1),
+                "walk1_door_legs": door_legs,
+                "walk2_rt": lines2_c1[0].removeprefix("0|"),
+                "walk2_first_cm": [waypoints2[0]["x_cm"], waypoints2[0]["y_cm"], waypoints2[0]["z_cm"]],
+                "walk2_last_cm": [waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]],
+                "walk2_pose_ack": pose_ack,
+                "unsupported_refusal": refused,
+            }
 
         walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|5|0")
         if not walk1_ack.startswith("ACK|5|NavigateAStar|legs=10|"):
@@ -425,6 +532,7 @@ def run_demo(
     clients: int = 2,
     include_status: bool = False,
     wait_seconds: float | None = None,
+    world_dbpf: Path | None = None,
 ) -> dict[str, object]:
     """Launch simlink_headless_server --static-bootstrap (or connect to a LAN host) and run walk/status checks."""
     if clients < 0:
@@ -440,6 +548,8 @@ def run_demo(
 
     # Remote attach mode: --connect-host host[:port] with no local --public server requested.
     if public is None and connect_host is not None:
+        if world_dbpf is not None:
+            raise CliInputError("--world-dbpf applies when hosting a server (pass --public); remote --connect-host auto-detects DBPF worlds")
         try:
             remote_host, remote_port = parse_connect_target(connect_host)
         except ValueError as err:
@@ -448,9 +558,10 @@ def run_demo(
             raise CliInputError("--clients 0 requires hosting a local server (pass --public)")
         connect_ep = (remote_host, remote_port if remote_port is not None else DEFAULT_PUBLIC_PORT)
         walk = _verify_client_sessions(connect_ep, clients, timeout)
+        mode = "world-dbpf-remote" if walk.get("dbpf_world") else "static-bootstrap-remote"
         summary: dict[str, object] = {
             "passed": True,
-            "mode": "static-bootstrap-remote",
+            "mode": mode,
             "ts3w_processes": 0,
             "simnav_files_written": 0,
             "clients": clients,
@@ -480,24 +591,30 @@ def run_demo(
             )
         return summary
 
+    if world_dbpf is not None and not world_dbpf.is_file():
+        raise CliInputError(f"--world-dbpf file not found: {world_dbpf}")
+
     public_bind = public or "127.0.0.1:0"
     try:
         parse_host_port(public_bind, allow_zero_port=True)
     except ValueError as err:
         raise CliInputError(str(err)) from err
     exe = find_or_build_binary(binary)
+    cmd_args = [
+        str(exe),
+        "--public",
+        public_bind,
+        "--admin",
+        admin_bind,
+        "--serve",
+        "--static-bootstrap",
+    ]
+    if world_dbpf is not None:
+        cmd_args.extend(["--world-dbpf", str(world_dbpf.resolve())])
     with tempfile.TemporaryDirectory(prefix="demo-sb01-") as tmp:
         tmp_dir = Path(tmp)
         proc = subprocess.Popen(
-            [
-                str(exe),
-                "--public",
-                public_bind,
-                "--admin",
-                admin_bind,
-                "--serve",
-                "--static-bootstrap",
-            ],
+            cmd_args,
             cwd=tmp_dir,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -533,7 +650,7 @@ def run_demo(
             if clients == 0:
                 banner = {
                     "passed": True,
-                    "mode": "static-bootstrap-lan-host",
+                    "mode": "world-dbpf-lan-host" if world_dbpf is not None else "static-bootstrap-lan-host",
                     "ts3w_processes": 0,
                     "simnav_files_written": 0,
                     "clients": 0,
@@ -580,7 +697,7 @@ def run_demo(
 
             summary = {
                 "passed": True,
-                "mode": "static-bootstrap",
+                "mode": "world-dbpf" if world_dbpf is not None else "static-bootstrap",
                 "ts3w_processes": 0,
                 "simnav_files_written": 0,
                 "clients": clients,
@@ -648,6 +765,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional bounded wait duration in seconds when hosting with --clients 0",
     )
+    parser.add_argument(
+        "--world-dbpf",
+        type=Path,
+        default=None,
+        help="optional path to DBPF v2.0 .nhd world archive passed to simlink_headless_server",
+    )
     return parser
 
 
@@ -660,6 +783,7 @@ def main(argv: list[str] | None = None) -> int:
         and args.public is None
         and args.connect_host is None
         and args.binary is None
+        and args.world_dbpf is None
         and args.clients == 2
         and args.wait_seconds is None
     )
@@ -684,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
             clients=args.clients,
             include_status=args.status,
             wait_seconds=args.wait_seconds,
+            world_dbpf=args.world_dbpf,
         )
     except CliInputError as err:
         parser.error(str(err))

@@ -20,7 +20,7 @@ use sim96_kernel_cleanroom::live_navigation::{
     Bindings, CellBinding, InputError, PortalBinding, Provenance, Request as NavRequest, Snapshot,
 };
 use sim96_kernel_cleanroom::routing_astar::{
-    NavCell, NavGraph, NavHeader, NavPortal, NavRoom, NavVertex, SimNav,
+    NavCell, NavGraph, NavHeader, NavPortal, NavRoom, NavVertex, RoutePlan, SimNav,
     FLAG_ALLOW_WATER, NAV_FLAG_PORTALS_BIDIRECTIONAL, NAV_FORMAT_VERSION, NAV_MAGIC,
     PATHTYPE_DOOR_PORTAL, PATHTYPE_SIM_PATH,
 };
@@ -28,10 +28,13 @@ use sim96_kernel_cleanroom::runtime_bridge::AuthorityWorld;
 use sim96_kernel_cleanroom::walk_coordination::WalkStepEvent;
 use sim96_kernel_cleanroom::wan_transport::RoleTag;
 use sim96_kernel_cleanroom::wire::PlayerId;
-use sim96_kernel_cleanroom::{ObjectGuid, SimId};
+use sim96_kernel_cleanroom::{KernelError, ObjectGuid, SimId};
 
 use crate::idmap::IdMap;
 use crate::messages::{self as m, Ack, Command, ErrFrame, RefusalCode};
+use crate::nhd_nav_bridge::{
+    project_nhd_to_simnav, LotNavTarget, NhdNavBridgeError, NhdNavStats,
+};
 use crate::routing::RoutedEvent;
 use crate::snapshot::{Object as SnapshotObject, Sim as SnapshotSim, Snapshot as WorldSnapshot};
 use crate::transport::{DriverError, GameDriver};
@@ -56,10 +59,10 @@ struct SimPose {
 }
 
 impl SimPose {
-    fn default_for(wire_sim: u64) -> Self {
+    fn from_spawn(wire_sim: u64, xyz_mm: [i32; 3], identity: (u64, u64, i16)) -> Self {
         Self {
-            xyz_mm: [1_000, 0, 1_000],
-            identity: (STATIC_LOT_ID, 0, 0),
+            xyz_mm,
+            identity,
             name: format!("Sim{wire_sim}"),
             household_id: 1,
         }
@@ -207,6 +210,7 @@ pub enum DbpfBootstrapError {
     Dbpf(DbpfError),
     NhdDecode(NhdDecodeError),
     Spatial(SpatialError),
+    NavProjection(NhdNavBridgeError),
 }
 
 impl fmt::Display for DbpfBootstrapError {
@@ -216,6 +220,7 @@ impl fmt::Display for DbpfBootstrapError {
             Self::Dbpf(err) => write!(f, "invalid DBPF world archive: {err}"),
             Self::NhdDecode(err) => write!(f, "failed to decode NHD world records: {err}"),
             Self::Spatial(err) => write!(f, "failed to project NHD spatial state: {err}"),
+            Self::NavProjection(err) => write!(f, "failed to project NHD SIMNAV state: {err}"),
         }
     }
 }
@@ -246,6 +251,12 @@ impl From<SpatialError> for DbpfBootstrapError {
     }
 }
 
+impl From<NhdNavBridgeError> for DbpfBootstrapError {
+    fn from(err: NhdNavBridgeError) -> Self {
+        Self::NavProjection(err)
+    }
+}
+
 /// Deterministic offline [`GameDriver`] backed by an in-memory multi-room `SIMNAV01`
 /// installed into [`AuthorityWorld`]. Never touches disk or spawns `TS3W.exe`.
 pub struct StaticBootstrapDriver {
@@ -266,6 +277,11 @@ pub struct StaticBootstrapDriver {
     spatial: WorldSpatialStore,
     dbpf_summary: Option<DbpfSummary>,
     nhd_snapshot: Option<NhdWorldSnapshot>,
+    nhd_nav_stats: Option<NhdNavStats>,
+    default_lot_id: u64,
+    default_spawn: ([i32; 3], (u64, u64, i16)),
+    lot_targets: Vec<LotNavTarget>,
+    door_objects: Vec<(u64, [f32; 3], u64)>,
 }
 
 impl Default for StaticBootstrapDriver {
@@ -277,7 +293,7 @@ impl Default for StaticBootstrapDriver {
 impl StaticBootstrapDriver {
     #[must_use]
     pub fn new() -> Self {
-        Self::build_with_dbpf(None, None, None)
+        Self::build_with_dbpf(None, None, None).expect("static bootstrap navmesh must build cleanly")
     }
 
     /// Construct a [`StaticBootstrapDriver`] after validating, verifying, and
@@ -292,11 +308,7 @@ impl StaticBootstrapDriver {
         } else {
             Some(snapshot.to_spatial_store()?)
         };
-        Ok(Self::build_with_dbpf(
-            Some(summary),
-            Some(snapshot),
-            decoded_spatial,
-        ))
+        Self::build_with_dbpf(Some(summary), Some(snapshot), decoded_spatial)
     }
 
     /// Construct a [`StaticBootstrapDriver`] after reading and validating a
@@ -310,9 +322,114 @@ impl StaticBootstrapDriver {
         dbpf_summary: Option<DbpfSummary>,
         nhd_snapshot: Option<NhdWorldSnapshot>,
         decoded_spatial: Option<WorldSpatialStore>,
-    ) -> Self {
-        let (nav, simnav_bytes, bindings) = build_static_nav();
-        let spatial = decoded_spatial.unwrap_or_else(|| WorldSpatialStore::from_simnav(&nav));
+    ) -> Result<Self, DbpfBootstrapError> {
+        let mut ids = IdMap::starting_at(2);
+        let alice_kernel = ids.map_wire(DEFAULT_ACTOR_ALICE).expect("alice id");
+        let bob_kernel = ids.map_wire(DEFAULT_ACTOR_BOB).expect("bob id");
+        debug_assert_eq!(alice_kernel, SimId(2));
+        debug_assert_eq!(bob_kernel, SimId(3));
+
+        let actors = [(DEFAULT_ACTOR_ALICE, alice_kernel), (DEFAULT_ACTOR_BOB, bob_kernel)];
+        let (
+            nav,
+            simnav_bytes,
+            bindings,
+            spatial,
+            nhd_nav_stats,
+            default_lot_id,
+            default_spawn,
+            lot_targets,
+            door_objects,
+            sim_poses,
+        ) = match (&nhd_snapshot, decoded_spatial) {
+            (Some(nhd), Some(spatial)) if !spatial.lots.is_empty() => {
+                let projection = project_nhd_to_simnav(
+                    nhd,
+                    &spatial,
+                    STATIC_NAV_EPOCH,
+                    1,
+                    &actors,
+                    &[],
+                )?;
+                let mut sim_poses = BTreeMap::new();
+                for (idx, spawn) in projection.default_actor_poses.iter().enumerate() {
+                    let name = if spawn.wire_sim == DEFAULT_ACTOR_ALICE {
+                        "Alice".to_owned()
+                    } else if spawn.wire_sim == DEFAULT_ACTOR_BOB {
+                        "Bob".to_owned()
+                    } else {
+                        format!("Sim{}", spawn.wire_sim)
+                    };
+                    sim_poses.insert(
+                        spawn.wire_sim,
+                        SimPose {
+                            xyz_mm: spawn.xyz_mm,
+                            identity: spawn.identity,
+                            name,
+                            household_id: (idx as u64) + 1,
+                        },
+                    );
+                }
+                let default_spawn = projection
+                    .default_actor_poses
+                    .first()
+                    .map_or(([0, 0, 0], (projection.default_lot_id, 0, 0)), |s| {
+                        (s.xyz_mm, s.identity)
+                    });
+                (
+                    projection.nav,
+                    projection.simnav_bytes,
+                    projection.bindings,
+                    spatial,
+                    Some(projection.stats),
+                    projection.default_lot_id,
+                    default_spawn,
+                    projection.lot_targets,
+                    projection.door_objects,
+                    sim_poses,
+                )
+            }
+            (_, maybe_spatial) => {
+                let (nav, simnav_bytes, bindings) = build_static_nav();
+                let spatial = maybe_spatial.unwrap_or_else(|| WorldSpatialStore::from_simnav(&nav));
+                let mut sim_poses = BTreeMap::new();
+                sim_poses.insert(
+                    DEFAULT_ACTOR_ALICE,
+                    SimPose {
+                        xyz_mm: [1_000, 0, 1_000],
+                        identity: (STATIC_LOT_ID, 0, 0),
+                        name: "Alice".into(),
+                        household_id: 1,
+                    },
+                );
+                sim_poses.insert(
+                    DEFAULT_ACTOR_BOB,
+                    SimPose {
+                        xyz_mm: [3_000, 0, 1_000],
+                        identity: (STATIC_LOT_ID, 0, 0),
+                        name: "Bob".into(),
+                        household_id: 2,
+                    },
+                );
+                let door_objects = vec![
+                    (DOOR_LIVING_TO_HALLWAY, [4.0, 0.0, 1.0], STATIC_LOT_ID),
+                    (DOOR_HALLWAY_TO_STUDY, [8.0, 0.0, 1.0], STATIC_LOT_ID),
+                ];
+                (
+                    nav,
+                    simnav_bytes,
+                    bindings,
+                    spatial,
+                    None,
+                    STATIC_LOT_ID,
+                    ([1_000, 0, 1_000], (STATIC_LOT_ID, 0, 0)),
+                    Vec::new(),
+                    door_objects,
+                    sim_poses,
+                )
+            }
+        };
+
         let mut world = AuthorityWorld::new();
         world.attach_routing_census();
         world.invalidate_navigation(STATIC_NAV_EPOCH, false);
@@ -320,33 +437,7 @@ impl StaticBootstrapDriver {
             .install_navigation(&simnav_bytes, bindings.clone())
             .expect("static bootstrap navmesh must install cleanly");
 
-        let mut ids = IdMap::starting_at(2);
-        let alice_kernel = ids.map_wire(DEFAULT_ACTOR_ALICE).expect("alice id");
-        let bob_kernel = ids.map_wire(DEFAULT_ACTOR_BOB).expect("bob id");
-        debug_assert_eq!(alice_kernel, SimId(2));
-        debug_assert_eq!(bob_kernel, SimId(3));
-
-        let mut sim_poses = BTreeMap::new();
-        sim_poses.insert(
-            DEFAULT_ACTOR_ALICE,
-            SimPose {
-                xyz_mm: [1_000, 0, 1_000],
-                identity: (STATIC_LOT_ID, 0, 0),
-                name: "Alice".into(),
-                household_id: 1,
-            },
-        );
-        sim_poses.insert(
-            DEFAULT_ACTOR_BOB,
-            SimPose {
-                xyz_mm: [3_000, 0, 1_000],
-                identity: (STATIC_LOT_ID, 0, 0),
-                name: "Bob".into(),
-                household_id: 2,
-            },
-        );
-
-        Self {
+        Ok(Self {
             world,
             nav,
             simnav_bytes,
@@ -364,7 +455,12 @@ impl StaticBootstrapDriver {
             spatial,
             dbpf_summary,
             nhd_snapshot,
-        }
+            nhd_nav_stats,
+            default_lot_id,
+            default_spawn,
+            lot_targets,
+            door_objects,
+        })
     }
 
     /// Validated DBPF archive summary when booted with `--world-dbpf`.
@@ -385,12 +481,83 @@ impl StaticBootstrapDriver {
         &self.spatial
     }
 
+    /// Installed `SIMNAV01` navigation mesh backing this driver.
+    #[must_use]
+    pub fn nav(&self) -> &SimNav {
+        &self.nav
+    }
+
+    /// Installed `live_navigation::Bindings` backing this driver.
+    #[must_use]
+    pub fn nav_bindings(&self) -> &Bindings {
+        &self.bindings
+    }
+
+    /// Multi-lot NHD->SIMNAV projection metrics when booted with an `.nhd` world containing lots.
+    #[must_use]
+    pub fn nhd_nav_stats(&self) -> Option<NhdNavStats> {
+        self.nhd_nav_stats
+    }
+
+    /// Representative entry targets per projected DBPF lot.
+    #[must_use]
+    pub fn lot_targets(&self) -> &[LotNavTarget] {
+        &self.lot_targets
+    }
+
+    /// Content hash of the installed `SIMNAV01` navmesh.
+    #[must_use]
+    pub fn simnav_content_hash(&self) -> u64 {
+        self.nav.header.content_hash
+    }
+
+    /// Plan a deterministic A*/SIMNAV route between two cell IDs on the active snapshot.
+    pub fn plan_route_cells(
+        &self,
+        sim_id: SimId,
+        start_cell: u32,
+        goal_cell: u32,
+        flags: u32,
+    ) -> Result<RoutePlan, KernelError> {
+        let snapshot = self
+            .world
+            .current_navigation()
+            .map_err(|_| KernelError::NavFormatUnsupported)?;
+        snapshot.plan(sim_id, start_cell, goal_cell, flags)
+    }
+
     /// Deterministic operator summary of DBPF validation + `IWorld` spatial state.
     #[must_use]
     pub fn dbpf_world_summary_line(&self) -> String {
         let spatial_hash = self.spatial.fingerprint();
-        match (&self.dbpf_summary, &self.nhd_snapshot) {
-            (Some(summary), Some(nhd)) => format!(
+        match (&self.dbpf_summary, &self.nhd_snapshot, self.nhd_nav_stats) {
+            (Some(summary), Some(nhd), Some(nav_stats)) => format!(
+                "world-dbpf validated version={}.{} entries={} compressed={} raw={} types={} compressed_bytes={} uncompressed_bytes={} index_fingerprint={:016x} nhd_lots={} nhd_rooms={} nhd_sims={} nhd_layers={} nhd_script_objects={} nhd_fingerprint={:016x} lots={} doors={} spatial_hash={:016x} nav_cells={} nav_portals={} nav_cross_lot={} nav_doors={} simnav_hash={:016x}",
+                summary.major_version,
+                summary.minor_version,
+                summary.entry_count,
+                summary.compressed_count,
+                summary.raw_count,
+                summary.type_counts.len(),
+                summary.total_compressed_bytes,
+                summary.total_uncompressed_bytes,
+                summary.index_fingerprint,
+                nhd.lots.len(),
+                nhd.total_room_count(),
+                nhd.sim_description_ids.len(),
+                nhd.layers.len(),
+                nhd.script_object_count,
+                nhd.fingerprint,
+                self.spatial.lots.len(),
+                self.spatial.doors.len(),
+                spatial_hash,
+                nav_stats.cell_count,
+                nav_stats.portal_count,
+                nav_stats.cross_lot_portal_count,
+                nav_stats.door_portal_count,
+                self.nav.header.content_hash,
+            ),
+            (Some(summary), Some(nhd), None) => format!(
                 "world-dbpf validated version={}.{} entries={} compressed={} raw={} types={} compressed_bytes={} uncompressed_bytes={} index_fingerprint={:016x} nhd_lots={} nhd_rooms={} nhd_sims={} nhd_layers={} nhd_script_objects={} nhd_fingerprint={:016x} lots={} doors={} spatial_hash={:016x}",
                 summary.major_version,
                 summary.minor_version,
@@ -411,7 +578,7 @@ impl StaticBootstrapDriver {
                 self.spatial.doors.len(),
                 spatial_hash,
             ),
-            (Some(summary), None) => format!(
+            (Some(summary), None, _) => format!(
                 "world-dbpf validated version={}.{} entries={} compressed={} raw={} types={} compressed_bytes={} uncompressed_bytes={} index_fingerprint={:016x} lots={} doors={} spatial_hash={:016x}",
                 summary.major_version,
                 summary.minor_version,
@@ -426,7 +593,7 @@ impl StaticBootstrapDriver {
                 self.spatial.doors.len(),
                 spatial_hash,
             ),
-            (None, _) => format!(
+            (None, _, _) => format!(
                 "world-dbpf none lots={} doors={} spatial_hash={:016x}",
                 self.spatial.lots.len(),
                 self.spatial.doors.len(),
@@ -492,9 +659,10 @@ impl StaticBootstrapDriver {
                 .install_navigation(&self.simnav_bytes, self.bindings.clone())
                 .map_err(|_| RefusalCode::BadLine)?;
         }
+        let (spawn_xyz, spawn_identity) = self.default_spawn;
         self.sim_poses
             .entry(wire_sim)
-            .or_insert_with(|| SimPose::default_for(wire_sim));
+            .or_insert_with(|| SimPose::from_spawn(wire_sim, spawn_xyz, spawn_identity));
         Ok(kernel_sim)
     }
 
@@ -531,20 +699,16 @@ impl StaticBootstrapDriver {
                 description_id: Some(wire_sim),
             })
             .collect();
-        let objects = vec![
-            SnapshotObject {
-                object_id: DOOR_LIVING_TO_HALLWAY,
+        let objects = self
+            .door_objects
+            .iter()
+            .map(|&(object_id, position, lot_id)| SnapshotObject {
+                object_id,
                 script_class: "Sims3.Gameplay.Objects.Door.DoorSingle".into(),
-                position: [4.0, 0.0, 1.0],
-                lot_id: Some(STATIC_LOT_ID),
-            },
-            SnapshotObject {
-                object_id: DOOR_HALLWAY_TO_STUDY,
-                script_class: "Sims3.Gameplay.Objects.Door.DoorSingle".into(),
-                position: [8.0, 0.0, 1.0],
-                lot_id: Some(STATIC_LOT_ID),
-            },
-        ];
+                position,
+                lot_id: Some(lot_id),
+            })
+            .collect();
         WorldSnapshot {
             tick: self.observed_tick as i64,
             world_name: STATIC_WORLD_NAME.into(),
@@ -593,7 +757,7 @@ impl StaticBootstrapDriver {
         self.bindings
             .cells
             .get(cell_id as usize)
-            .map_or((STATIC_LOT_ID, 0, 0), |b| (b.lot_id, b.room_id, b.level))
+            .map_or(self.default_spawn.1, |b| (b.lot_id, b.room_id, b.level))
     }
 
     fn apply_walk_events(&mut self, corr: u64, events: &[WalkStepEvent], emit_progress: bool) {
@@ -822,7 +986,8 @@ impl StaticBootstrapDriver {
             return Err(RefusalCode::BadLine);
         }
         let mut meta = format!(
-            "mode=static-bootstrap;lot={STATIC_LOT_ID};rooms={};cells={};portals={}",
+            "mode=static-bootstrap;lot={};rooms={};cells={};portals={}",
+            self.default_lot_id,
             self.nav.rooms.len(),
             self.nav.cells.len(),
             self.nav.portals.len()
@@ -845,6 +1010,38 @@ impl StaticBootstrapDriver {
                 nhd.script_object_count,
                 nhd.fingerprint,
             ));
+        }
+        if let Some(nav_stats) = self.nhd_nav_stats {
+            meta.push_str(&format!(
+                ";nhd_nav_lots={};nhd_nav_rooms={};nhd_nav_cells={};nhd_nav_portals={};nhd_nav_cross_lot={};nhd_nav_doors={};simnav_hash={:016x}",
+                nav_stats.lot_count,
+                nav_stats.room_count,
+                nav_stats.cell_count,
+                nav_stats.portal_count,
+                nav_stats.cross_lot_portal_count,
+                nav_stats.door_portal_count,
+                self.nav.header.content_hash,
+            ));
+            if !self.lot_targets.is_empty() {
+                let targets: Vec<String> = self
+                    .lot_targets
+                    .iter()
+                    .take(16)
+                    .map(|t| {
+                        format!(
+                            "{}@{}:{},{},{},{},{}",
+                            t.lot_id,
+                            t.entry_cell_id,
+                            t.centroid_mm[0],
+                            t.centroid_mm[1],
+                            t.centroid_mm[2],
+                            t.room_id,
+                            t.level
+                        )
+                    })
+                    .collect();
+                meta.push_str(&format!(";nav_targets={}", targets.join("|")));
+            }
         }
         meta.push('\n');
         let world = WorldSave {
@@ -912,7 +1109,7 @@ impl StaticBootstrapDriver {
                 vec![
                     cmd.player_id.to_string(),
                     wire_sim.to_string(),
-                    STATIC_LOT_ID.to_string(),
+                    self.default_lot_id.to_string(),
                 ],
                 None,
             );

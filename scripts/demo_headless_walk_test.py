@@ -7,8 +7,10 @@ import io
 import json
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -23,8 +25,10 @@ try:
         parse_connect_target,
         parse_front_door_report,
         parse_host_port,
+        parse_nav_targets,
         parse_sim_animation,
         parse_vp_rt,
+        parse_world_meta,
         resolve_connect_endpoint,
     )
 except ImportError:
@@ -37,10 +41,79 @@ except ImportError:
         parse_connect_target,
         parse_front_door_report,
         parse_host_port,
+        parse_nav_targets,
         parse_sim_animation,
         parse_vp_rt,
+        parse_world_meta,
         resolve_connect_endpoint,
     )
+
+
+def _utf16_prefixed(text: str) -> bytes:
+    raw = text.encode("utf-16-le")
+    return struct.pack("<I", len(raw) // 2) + raw
+
+
+def build_synthetic_multilot_nhd_bytes() -> bytes:
+    """Construct a cleanroom 2-lot DBPF v2.0 archive for offline/LAN walk tests."""
+    records: list[tuple[int, int, int, bytes]] = []
+    lots = [
+        (501, "AlphaLot", 100.0, 40.0, 200.0, 30, 20, 2, [(1, 1), (2, 2)]),
+        (502, "BetaLot", 300.0, 36.0, 400.0, 20, 20, 1, [(3, 1)]),
+    ]
+    for lot_id, name, xm, ym, zm, w, d, levels, rooms in lots:
+        hdr = (
+            struct.pack("<H", 69)
+            + b"\x00" * 24
+            + _utf16_prefixed(name)
+            + _utf16_prefixed("10 Cleanroom Way")
+            + _utf16_prefixed("Synthetic multi-lot fixture")
+            + struct.pack("<ffffII", xm, ym, zm, 0.0, w, d)
+        )
+        records.append((0xD063_545B, 0, lot_id, hdr))
+
+        room_bytes = bytearray(struct.pack("<II", 14, len(rooms)))
+        for room_id, flags in rooms:
+            room_bytes.extend(struct.pack("<HI", room_id, flags))
+        room_bytes.extend(b"\x00" * 12)
+        records.append((0x04EE_6ABB, 0, lot_id, bytes(room_bytes)))
+
+        grid = struct.pack("<IIII", 1, w, d, levels)
+        records.append((0x060E_1826, 0, lot_id, grid))
+
+    # Door/window portal state count header (2 portals).
+    records.append((0xCF84_EC98, 0, 1, struct.pack("<II", 1, 2)))
+
+    payload_blob = bytearray()
+    index_blob = bytearray(struct.pack("<I", 0))
+    cursor = 96
+    for type_id, group_id, iid, payload in records:
+        payload_blob.extend(payload)
+        sz = len(payload)
+        index_blob.extend(
+            struct.pack(
+                "<IIIIIIIHH",
+                type_id,
+                group_id,
+                (iid >> 32) & 0xFFFF_FFFF,
+                iid & 0xFFFF_FFFF,
+                cursor,
+                sz | 0x8000_0000,
+                sz,
+                0,
+                1,
+            )
+        )
+        cursor += sz
+
+    header = bytearray(96)
+    header[0:4] = b"DBPF"
+    struct.pack_into("<II", header, 0x04, 2, 0)
+    struct.pack_into("<I", header, 0x24, len(records))
+    struct.pack_into("<I", header, 0x2C, len(index_blob))
+    struct.pack_into("<I", header, 0x3C, 3)
+    struct.pack_into("<I", header, 0x40, 96 + len(payload_blob))
+    return bytes(header) + bytes(payload_blob) + bytes(index_blob)
 
 
 class DemoHeadlessWalkTests(unittest.TestCase):
@@ -53,8 +126,41 @@ class DemoHeadlessWalkTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        for flag in ("--offline-self-test", "--public", "--connect-host", "--clients", "--status"):
+        for flag in ("--offline-self-test", "--public", "--connect-host", "--clients", "--status", "--world-dbpf"):
             self.assertIn(flag, result.stdout)
+
+    def test_parse_world_meta_and_nav_targets(self) -> None:
+        raw = (
+            "mode=static-bootstrap;lot=501;rooms=5;cells=7;portals=7;"
+            "nhd_lots=2;nav_targets=501@0:107500,40000,210000,1,0|502@3:310000,36000,410000,3,0\n"
+        )
+        meta = parse_world_meta(raw)
+        self.assertEqual(meta["lot"], "501")
+        self.assertEqual(meta["nhd_lots"], "2")
+        targets = parse_nav_targets(meta["nav_targets"])
+        self.assertEqual(
+            targets,
+            [
+                {
+                    "lot_id": 501,
+                    "cell_id": 0,
+                    "x_mm": 107500,
+                    "y_mm": 40000,
+                    "z_mm": 210000,
+                    "room_id": 1,
+                    "level": 0,
+                },
+                {
+                    "lot_id": 502,
+                    "cell_id": 3,
+                    "x_mm": 310000,
+                    "y_mm": 36000,
+                    "z_mm": 410000,
+                    "room_id": 3,
+                    "level": 0,
+                },
+            ],
+        )
 
     def test_parse_sim_animation_and_nine_field_vp_rt(self) -> None:
         rt = "0|Rt|5|1001|2|0123456789abcdef|2000"
@@ -209,6 +315,27 @@ class DemoHeadlessWalkTests(unittest.TestCase):
 
     def test_offline_self_test_end_to_end(self) -> None:
         self.assertEqual(main(["--offline-self-test"]), 0)
+
+    def test_world_dbpf_multilot_walk_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dbpf-walk-test-") as tmp:
+            nhd_path = Path(tmp) / "synthetic_multilot.nhd"
+            nhd_path.write_bytes(build_synthetic_multilot_nhd_bytes())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--world-dbpf", str(nhd_path), "--status"])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["passed"])
+            self.assertEqual(payload["mode"], "world-dbpf")
+            self.assertTrue(payload["dbpf_world"])
+            self.assertEqual(payload["nhd_lots"], 2)
+            self.assertEqual(payload["nhd_rooms"], 3)
+            self.assertGreaterEqual(payload["nhd_nav_cross_lot"], 2)
+            self.assertGreaterEqual(payload["walk1_door_legs"], 1)
+            self.assertEqual(payload["start_lot_id"], 501)
+            self.assertEqual(payload["goal_lot_id"], 502)
+            self.assertEqual(payload["simnav_files_written"], 0)
+            self.assertEqual(payload["plans_served"], 2)
 
 
 if __name__ == "__main__":
