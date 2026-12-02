@@ -30,7 +30,6 @@ namespace SimsOnlineServerHost
     {
         private readonly IAudio mInner;
         private static readonly Dictionary<uint, ulong> sObjectOfHandle = new Dictionary<uint, ulong>();
-        private static readonly ServerAudioHistory sHistory = new ServerAudioHistory(sObjectOfHandle);
         private static readonly Dictionary<uint, bool> sPointHandles = new Dictionary<uint, bool>();
         private static Dictionary<string, bool> sOwnPointSounds;
         internal static long Lines;
@@ -114,33 +113,27 @@ namespace SimsOnlineServerHost
 
                     Lines++;
                     SacsRecorder.RingLine(line);
-                    // For a late joiner (BoundaryState): looping/flagged sounds, sound arrays with updated children (A -> a)
-                    // and gains (q), until stopped (x / y / z).
-                    string rememberLine;
-                    int rememberKeyFields;
-                    bool updateInPlace;
-                    string[] forgetKeys;
-                    string[] forgetPrefixes;
-                    sHistory.PlanBoundaryUpdate(obj, op, out rememberLine, out rememberKeyFields, out updateInPlace, out forgetKeys, out forgetPrefixes);
-                    if (forgetKeys != null)
+                    // For a late joiner (BoundaryState): sounds still playing (looping or flagged), until stopped.
+                    char kind = op[0];
+                    string prefix = "Au|" + U(obj) + "|";
+                    if ((kind == 'o' && op.EndsWith("|1")) || kind == 'w' || kind == 'a')
                     {
-                        for (int i = 0; i < forgetKeys.Length; i++)
-                        {
-                            BoundaryState.ForgetKey(forgetKeys[i]);
-                        }
+                        BoundaryState.Remember(line, 4);
                     }
-
-                    if (forgetPrefixes != null)
+                    else if (kind == 'y')
                     {
-                        for (int i = 0; i < forgetPrefixes.Length; i++)
-                        {
-                            BoundaryState.Forget(forgetPrefixes[i]);
-                        }
+                        BoundaryState.ForgetKey(prefix + "a|" + op.Substring(2));
                     }
-
-                    if (rememberLine != null)
+                    else if (kind == 'x')
                     {
-                        BoundaryState.Remember(rememberLine, rememberKeyFields, updateInPlace);
+                        string handle = op.Substring(2);
+                        BoundaryState.ForgetKey(prefix + "o|" + handle);
+                        BoundaryState.ForgetKey(prefix + "w|" + handle);
+                    }
+                    else if (kind == 'z')
+                    {
+                        BoundaryState.Forget(prefix + "o|");
+                        BoundaryState.Forget(prefix + "w|");
                     }
                 }
             }
@@ -152,24 +145,18 @@ namespace SimsOnlineServerHost
 
         private static uint Started(ObjectGuid obj, uint handle, string op)
         {
-            char kind = string.IsNullOrEmpty(op) ? '\0' : op[0];
-            return Started(obj, handle, kind, null, op);
-        }
-
-        private static uint Started(ObjectGuid obj, uint handle, char kind, string encodedName, string op)
-        {
             if (handle != 0u)
             {
-                sHistory.NoteStart(obj.Value, handle, kind, encodedName);
+                if (sObjectOfHandle.Count > 4096)
+                {
+                    sObjectOfHandle.Clear();
+                }
+
+                sObjectOfHandle[handle] = obj.Value;
                 Record(obj.Value, op);
             }
 
             return handle;
-        }
-
-        internal static void ForgetObjectHandles(ulong id)
-        {
-            sHistory.RemoveObjectHandles(id, true);
         }
 
         private static bool IsSting(string name)
@@ -375,10 +362,10 @@ namespace SimsOnlineServerHost
         public bool StopSound(uint handle)
         {
             ulong obj;
-            if (sHistory.TryGetObject(handle, out obj))
+            if (sObjectOfHandle.TryGetValue(handle, out obj))
             {
+                sObjectOfHandle.Remove(handle);
                 Record(obj, "x|" + handle.ToString(CultureInfo.InvariantCulture));
-                sHistory.RemoveHandle(handle);
             }
             else if (sPointHandles.Remove(handle))
             {
@@ -391,7 +378,7 @@ namespace SimsOnlineServerHost
         public bool SetSoundProperty(uint handle, uint key, float val)
         {
             ulong obj;
-            if (sHistory.TryGetObject(handle, out obj))
+            if (sObjectOfHandle.TryGetValue(handle, out obj))
             {
                 Record(obj, "s|" + handle.ToString(CultureInfo.InvariantCulture) + "|" + key.ToString(CultureInfo.InvariantCulture) + "|"
                     + val.ToString("R", CultureInfo.InvariantCulture));
@@ -448,15 +435,14 @@ namespace SimsOnlineServerHost
         public void StopObjectSound(ObjectGuid objectHandle, uint soundHandle)
         {
             mInner.StopObjectSound(objectHandle, soundHandle);
+            sObjectOfHandle.Remove(soundHandle);
             Record(objectHandle.Value, "x|" + soundHandle.ToString(CultureInfo.InvariantCulture));
-            sHistory.RemoveHandle(soundHandle);
         }
 
         public void StopAllObjectSound(ObjectGuid objectHandle)
         {
             mInner.StopAllObjectSound(objectHandle);
             Record(objectHandle.Value, "z");
-            sHistory.RemoveObjectHandles(objectHandle.Value, false);
         }
 
         public void SetEventModifiers(Delegate simModifier, Delegate skillModifier, Delegate qualityModifier, Delegate materialModifier)
@@ -549,9 +535,8 @@ namespace SimsOnlineServerHost
             ulong obj = FirstObject(children);
             if (handle != 0u && obj != 0uL)
             {
-                string encodedName = BridgeCodec.EncodeText(soundName ?? string.Empty);
-                Started(new ObjectGuid(obj), handle, 'a', encodedName, "a|" + handle.ToString(CultureInfo.InvariantCulture) + "|"
-                    + encodedName + "|" + Children(children));
+                Started(new ObjectGuid(obj), handle, "a|" + handle.ToString(CultureInfo.InvariantCulture) + "|"
+                    + BridgeCodec.EncodeText(soundName ?? string.Empty) + "|" + Children(children));
             }
 
             return handle;
@@ -560,7 +545,7 @@ namespace SimsOnlineServerHost
         public bool UpdateSoundArray(uint instanceId, SoundSpec[] children)
         {
             ulong obj;
-            if (sHistory.TryGetObject(instanceId, out obj))
+            if (sObjectOfHandle.TryGetValue(instanceId, out obj))
             {
                 Record(obj, "A|" + instanceId.ToString(CultureInfo.InvariantCulture) + "|" + Children(children));
             }
@@ -571,10 +556,10 @@ namespace SimsOnlineServerHost
         public bool StopSoundArray(uint instanceId)
         {
             ulong obj;
-            if (sHistory.TryGetObject(instanceId, out obj))
+            if (sObjectOfHandle.TryGetValue(instanceId, out obj))
             {
+                sObjectOfHandle.Remove(instanceId);
                 Record(obj, "y|" + instanceId.ToString(CultureInfo.InvariantCulture));
-                sHistory.RemoveHandle(instanceId);
             }
 
             return mInner.StopSoundArray(instanceId);
@@ -583,7 +568,7 @@ namespace SimsOnlineServerHost
         public bool SetSoundArrayGain(uint instanceId, float val)
         {
             ulong obj;
-            if (sHistory.TryGetObject(instanceId, out obj))
+            if (sObjectOfHandle.TryGetValue(instanceId, out obj))
             {
                 Record(obj, "q|" + instanceId.ToString(CultureInfo.InvariantCulture) + "|" + val.ToString("R", CultureInfo.InvariantCulture));
             }

@@ -10,7 +10,14 @@
     "Pablo",
     "Iliana"
   ],
-  "start": "langeraks",
+  "start": {
+    "Iliana": [
+      1257.3,
+      1206.0,
+      0.0,
+      1.0
+    ]
+  },
   "player2": "Iliana",
   "steps": [
     "act:Jennifer lot:9038443088839058560 GoToLot --clear --wait 30",

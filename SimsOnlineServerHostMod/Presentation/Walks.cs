@@ -1732,33 +1732,28 @@ namespace SimsOnline.Presentation
                 float fz;
                 bool turn = WalkTrack.Turn(baseX, baseZ, step.X - fromX, step.Z - fromZ, dtMs, TrackTurnDps, out fx, out fz);
                 string context = PresentationApi.LocalContext;
-                try
+                PresentationApi.LocalContext = "walk track";
+                sim.SetPosition(new Vector3(step.X, here.y, step.Z));
+                if (!turn)
                 {
-                    PresentationApi.LocalContext = "walk track";
-                    sim.SetPosition(new Vector3(step.X, here.y, step.Z));
-                    if (!turn)
-                    {
-                        fx = baseX;
-                        fz = baseZ;
-                    }
-
-                    if (entry.TrackHasFacing || turn)
-                    {
-                        // Also with no turn: the route's own turn since the last update is put back to the tracker's facing.
-                        sim.SetForward(new Vector3(fx, 0f, fz));
-                    }
-
-                    if (turn)
-                    {
-                        float turned = WalkTrack.TurnDegrees(baseX, baseZ, fx, fz);
-                        sTrackTurns++;
-                        if (turned > sTrackTurnMax) sTrackTurnMax = turned;
-                    }
+                    fx = baseX;
+                    fz = baseZ;
                 }
-                finally
+
+                if (entry.TrackHasFacing || turn)
                 {
-                    PresentationApi.LocalContext = context;
+                    // Also with no turn: the route's own turn since the last update is put back to the tracker's facing.
+                    sim.SetForward(new Vector3(fx, 0f, fz));
                 }
+
+                if (turn)
+                {
+                    float turned = WalkTrack.TurnDegrees(baseX, baseZ, fx, fz);
+                    sTrackTurns++;
+                    if (turned > sTrackTurnMax) sTrackTurnMax = turned;
+                }
+
+                PresentationApi.LocalContext = context;
                 entry.TrackHasPrev = true;
                 entry.TrackPrevX = step.X;
                 entry.TrackPrevZ = step.Z;
