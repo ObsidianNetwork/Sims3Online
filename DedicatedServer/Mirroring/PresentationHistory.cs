@@ -19,15 +19,46 @@ internal sealed class PresentationHistory : List<string>
 
     public void Cover(uint driver, long cursor, IReadOnlyList<string> history)
     {
-        string[]? acquire = history.Select(line => line.Split('|')).FirstOrDefault(f =>
-            f.Length >= 8 && f[0] == "0" && f[1] == "A"
-            && uint.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out uint handle) && handle == driver
-            && ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out _)
-            && uint.TryParse(f[4], NumberStyles.None, CultureInfo.InvariantCulture, out _)
-            && uint.TryParse(f[5], NumberStyles.None, CultureInfo.InvariantCulture, out _)
-            && ulong.TryParse(f[6], NumberStyles.None, CultureInfo.InvariantCulture, out _)
-            && int.TryParse(f[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out _));
-        if (acquire != null) _covered[driver] = new(cursor, acquire);
+        string[]? acquire = null;
+        bool released = false;
+        foreach (string line in history)
+        {
+            string[] f = line.Split('|');
+            if (f.Length < 3 || f[0] != "0"
+                || !uint.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out uint handle)
+                || handle != driver)
+            {
+                continue;
+            }
+
+            if (f[1] == "A"
+                && f.Length >= 8
+                && ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+                && uint.TryParse(f[4], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+                && uint.TryParse(f[5], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+                && ulong.TryParse(f[6], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+                && int.TryParse(f[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            {
+                acquire = f;
+                released = false;
+            }
+            else if (f[1] == "X" && acquire != null)
+            {
+                released = true;
+            }
+        }
+
+        if (acquire != null && !released)
+        {
+            _covered[driver] = new(cursor, acquire);
+        }
+    }
+
+    /// <summary>Excludes a finished or released driver's history and coverage without affecting other layers.</summary>
+    internal void ExcludeDriver(uint driver)
+    {
+        _covered.Remove(driver);
+        RemoveAll(line => TryParseDriverLine(line, out uint handle, out _, out _) && handle == driver);
     }
 
     public List<string> FollowedBy(IReadOnlyList<string> held)
@@ -36,18 +67,15 @@ internal sealed class PresentationHistory : List<string>
         Dictionary<uint, Coverage> active = new(_covered);
         foreach (string line in held)
         {
-            string[] f = line.Split('|');
-            if (f.Length < 3 || !IsDriverKind(f[1])
-                || !uint.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out uint driver)
-                || !long.TryParse(f[0], NumberStyles.None, CultureInfo.InvariantCulture, out long seq)
+            if (!TryParseDriverLine(line, out uint driver, out string kind, out long seq)
                 || !active.TryGetValue(driver, out Coverage? coverage))
             {
                 result.Add(line);
                 continue;
             }
 
-            if ((seq > coverage.Cursor && f[1] == "A")
-                || (seq == 0 && f[1] == "A" && !SameAcquire(coverage.Acquire, f)))
+            if ((seq > coverage.Cursor && kind == "A")
+                || (seq == 0 && kind == "A" && !SameAcquire(coverage.Acquire, line.Split('|'))))
             {
                 active.Remove(driver); // A new lifetime is never covered by the earlier snapshot.
                 result.Add(line);
@@ -61,9 +89,25 @@ internal sealed class PresentationHistory : List<string>
         return result;
     }
 
+    private static bool TryParseDriverLine(string line, out uint driver, out string kind, out long seq)
+    {
+        driver = 0;
+        kind = string.Empty;
+        seq = 0;
+        string[] f = line.Split('|');
+        if (f.Length < 3 || !IsDriverKind(f[1]))
+        {
+            return false;
+        }
+
+        kind = f[1];
+        return uint.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out driver)
+            && long.TryParse(f[0], NumberStyles.None, CultureInfo.InvariantCulture, out seq);
+    }
+
     private static bool SameAcquire(string[] left, string[] right) =>
         right.Length >= 8 && Enumerable.Range(2, 6).All(i => left[i] == right[i]);
 
     private static bool IsDriverKind(string kind) => kind is
-        "A" or "AS" or "S" or "P" or "Ps" or "Pn" or "Ph" or "E" or "R" or "X" or "AW";
+        "A" or "AS" or "S" or "P" or "Ps" or "Pn" or "Ph" or "E" or "R" or "I" or "Pa" or "Co" or "Se" or "X" or "AW";
 }

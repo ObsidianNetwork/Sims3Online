@@ -6,12 +6,39 @@ namespace SimsOnline.DedicatedServer.Mirroring;
 internal sealed class PresentationHistoryDeadline(long started)
 {
     private long? _catchupStarted;
+    private bool _expired;
 
     internal bool Wait(bool completed, bool catchingUp, long now, TimeSpan limit)
     {
-        if (!completed) return Stopwatch.GetElapsedTime(started, now) < limit;
-        if (!catchingUp) return false;
+        if (_expired || limit <= TimeSpan.Zero)
+        {
+            _expired = true;
+            return false;
+        }
+
+        if (!completed)
+        {
+            if (Stopwatch.GetElapsedTime(started, now) < limit)
+            {
+                return true;
+            }
+
+            _expired = true;
+            return false;
+        }
+
+        if (!catchingUp)
+        {
+            return false;
+        }
+
         _catchupStarted ??= now;
-        return Stopwatch.GetElapsedTime(_catchupStarted.Value, now) < limit;
+        if (Stopwatch.GetElapsedTime(_catchupStarted.Value, now) < limit)
+        {
+            return true;
+        }
+
+        _expired = true;
+        return false;
     }
 }

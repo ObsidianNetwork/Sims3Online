@@ -27,6 +27,10 @@ public sealed class AuthoritativeSession
     // that gate). Claim is released on explicit ReleaseSim, on LeaveSession for the owner, or
     // when the owning client disconnects (the listener synthesizes a LeaveSession on cleanup).
     private readonly Dictionary<ulong, int> _claims = new();
+    private readonly object _claimsLock = new();
+    private readonly HashSet<int> _joinedPlayerIds = new();
+    private readonly PendingRemoteDialogTracker _pendingDialogs = new();
+    private SimsOnline.DedicatedServer.HostBridge.HostBridgeServer? _subscribedBridge;
 
     // the player behind each user pick the host accepted, by command id, so a pick the server's queue
     // drops later (EVENT|PickFailed) reaches that player only. Bounded: the oldest entries go first. Written
@@ -2206,6 +2210,83 @@ public sealed class AuthoritativeSession
     public AuthoritativeSession(IAuthoritativeSimulationHost host)
     {
         _host = host;
+        if (host is HeadlessSims3Host headless)
+        {
+            _subscribedBridge = headless.Bridge;
+            _subscribedBridge.AuthoritativeEvent += OnHostBridgeAuthoritativeEvent;
+        }
+    }
+
+    /// <summary>number of in-flight remote dialogs awaiting a player AnswerDialog.</summary>
+    public int PendingRemoteDialogCount => _pendingDialogs.PendingCount;
+
+    /// <summary>
+    /// records a newly emitted remote dialog against the Sim's current joined owner.
+    /// Returns true when tracked as an active answerable dialog; returns false for one-way kinds
+    /// (Sting, Notification, Message) or when the Sim is unclaimed / its owner is not joined.
+    /// </summary>
+    public bool TryRegisterPendingDialog(ServerEvent.DialogRequested dialog)
+    {
+        if (!PendingRemoteDialogTracker.RequiresAnswer(dialog.Kind))
+        {
+            return false;
+        }
+
+        int owner;
+        lock (_claimsLock)
+        {
+            if (!_claims.TryGetValue(dialog.SimObjectId, out owner) || !_joinedPlayerIds.Contains(owner))
+            {
+                return false;
+            }
+        }
+
+        return _pendingDialogs.TryTrack(dialog.RequestId, dialog.SimObjectId, owner, dialog.Kind);
+    }
+
+    private void OnHostBridgeAuthoritativeEvent(ServerEvent serverEvent)
+    {
+        if (serverEvent is not ServerEvent.DialogRequested dialog)
+        {
+            return;
+        }
+
+        if (PendingRemoteDialogTracker.RequiresAnswer(dialog.Kind) && !TryRegisterPendingDialog(dialog))
+        {
+            // Never block the bridge reader thread on a re-entrant SendAsync; resolve unclaimed
+            // server dialogs with their default fallback asynchronously so the Sim task never stalls.
+            PendingRemoteDialog unclaimed = new(dialog.RequestId, dialog.SimObjectId, 0, dialog.Kind);
+            _ = CancelDialogsWithDefaultAsync(new[] { unclaimed }, CancellationToken.None);
+        }
+    }
+
+    private async Task CancelDialogsWithDefaultAsync(
+        IReadOnlyList<PendingRemoteDialog> dialogs,
+        CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < dialogs.Count; i++)
+        {
+            PendingRemoteDialog dialog = dialogs[i];
+            try
+            {
+                await _host.ApplyCommandAsync(
+                    new ClientCommand.AnswerDialog(
+                        Guid.NewGuid(),
+                        dialog.OwnerPlayerId,
+                        dialog.RequestId,
+                        dialog.SimObjectId,
+                        null),
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // Best-effort default fallback, matching TryClearAutonomyGateAsync.
+            }
+        }
     }
 
     /// <summary>Read-only view of the current per-Sim claim map (for tests + P3.2 ownership gates).</summary>
@@ -2319,6 +2400,13 @@ public sealed class AuthoritativeSession
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        if (_subscribedBridge != null)
+        {
+            _subscribedBridge.AuthoritativeEvent -= OnHostBridgeAuthoritativeEvent;
+            _subscribedBridge = null;
+        }
+
+        _pendingDialogs.DrainAll();
         await _host.StopAsync(cancellationToken);
     }
 
@@ -2354,6 +2442,18 @@ public sealed class AuthoritativeSession
             {
                 bool replacingExistingConnection = _players.ContainsKey(join.PlayerId);
                 _players[join.PlayerId] = new PlayerSession(join.PlayerId, join.DisplayName, connectionLease);
+                lock (_claimsLock)
+                {
+                    _joinedPlayerIds.Add(join.PlayerId);
+                }
+                if (replacingExistingConnection)
+                {
+                    IReadOnlyList<PendingRemoteDialog> supersededDialogs = _pendingDialogs.DrainByPlayer(join.PlayerId);
+                    if (supersededDialogs.Count > 0)
+                    {
+                        await CancelDialogsWithDefaultAsync(supersededDialogs, cancellationToken);
+                    }
+                }
                 SetActiveConnectionLease(join.PlayerId, connectionLease);
                 if (connectionLease is Guid joinedLease)
                 {
@@ -2498,12 +2598,21 @@ public sealed class AuthoritativeSession
                 // P4.1.2: also clear any declared role state. Future SetClientRole
                 // after a rejoin starts fresh from the default Server role.
                 List<ServerEvent> events = new();
-                await ReleaseAllClaimsForAsync(leave.PlayerId, events, cancellationToken);
+                List<ulong> releasedSimIds = await ReleaseAllClaimsForAsync(leave.PlayerId, events, cancellationToken);
                 _playerRoles.Remove(leave.PlayerId);
                 _playerAckTicks.Remove(leave.PlayerId);
                 _lotLocalAuthorityHysteresis.Remove(leave.PlayerId);
                 _lotLocalAuthorityStable.Remove(leave.PlayerId);
                 _players.Remove(leave.PlayerId);
+                lock (_claimsLock)
+                {
+                    _joinedPlayerIds.Remove(leave.PlayerId);
+                }
+                IReadOnlyList<PendingRemoteDialog> cancelledDialogs = _pendingDialogs.DrainByPlayerOrSims(leave.PlayerId, releasedSimIds);
+                if (cancelledDialogs.Count > 0)
+                {
+                    await CancelDialogsWithDefaultAsync(cancelledDialogs, cancellationToken);
+                }
                 RemoveActiveConnectionLease(leave.PlayerId, connectionLease);
                 InvalidateMotiveAuthorityState();
                 return CommandResult.Accepted(command.CommandId, events.ToArray());
@@ -2725,11 +2834,38 @@ public sealed class AuthoritativeSession
 
             case ClientCommand.AnswerDialog answer:
             {
-                // only the Sim's owner answers its dialogs.
-                CommandResult? gate = GateOwnedActorCommand(answer.PlayerId, answer.SimObjectId, command.CommandId);
-                if (gate != null)
+                // fail closed unless the sender is joined, currently claims the Sim,
+                // and the request is still pending for this (RequestId, SimObjectId, PlayerId).
+                if (!_players.ContainsKey(answer.PlayerId))
                 {
-                    return gate;
+                    return CommandResult.Rejected(command.CommandId, "Player is not joined to this session.");
+                }
+
+                if (!_claims.TryGetValue(answer.SimObjectId, out int actorOwner))
+                {
+                    return CommandResult.Rejected(
+                        command.CommandId,
+                        $"Sim 0x{answer.SimObjectId:X16} is not claimed; only the owner can answer its dialogs.");
+                }
+
+                if (actorOwner != answer.PlayerId)
+                {
+                    return CommandResult.Rejected(
+                        command.CommandId,
+                        $"Sim 0x{answer.SimObjectId:X16} is claimed by player {actorOwner}; only the owner can answer its dialogs.");
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_pendingDialogs.TryValidateAndTake(
+                        answer.RequestId,
+                        answer.SimObjectId,
+                        answer.PlayerId,
+                        out _,
+                        out string? rejectionReason))
+                {
+                    return CommandResult.Rejected(
+                        command.CommandId,
+                        rejectionReason ?? $"Dialog request {answer.RequestId} is not pending.");
                 }
 
                 return await _host.ApplyCommandAsync(command, cancellationToken);
@@ -3128,6 +3264,7 @@ public sealed class AuthoritativeSession
     {
         List<ServerEvent> events = new();
         List<ulong> releasedSimIds;
+        IReadOnlyList<PendingRemoteDialog> cancelledDialogs;
         await _commandGate.WaitAsync(cancellationToken);
         try
         {
@@ -3156,12 +3293,22 @@ public sealed class AuthoritativeSession
             _lotLocalAuthorityHysteresis.Remove(playerId);
             _lotLocalAuthorityStable.Remove(playerId);
             _players.Remove(playerId);
+            lock (_claimsLock)
+            {
+                _joinedPlayerIds.Remove(playerId);
+            }
+            cancelledDialogs = _pendingDialogs.DrainByPlayerOrSims(playerId, releasedSimIds);
             RemoveActiveConnectionLease(playerId, expectedConnectionLease);
             InvalidateMotiveAuthorityState();
         }
         finally
         {
             _commandGate.Release();
+        }
+
+        if (cancelledDialogs.Count > 0)
+        {
+            await CancelDialogsWithDefaultAsync(cancelledDialogs, cancellationToken);
         }
 
         foreach (ulong simObjectId in releasedSimIds)
@@ -3224,7 +3371,10 @@ public sealed class AuthoritativeSession
                 $"Sim 0x{claim.SimObjectId:X16} is already claimed by player {existingOwner}.");
         }
 
-        _claims[claim.SimObjectId] = claim.PlayerId;
+        lock (_claimsLock)
+        {
+            _claims[claim.SimObjectId] = claim.PlayerId;
+        }
         InvalidateMotiveAuthorityState();
 
         // claiming a Sim no longer disables its autonomy. The Sim keeps free will until
@@ -3371,8 +3521,17 @@ public sealed class AuthoritativeSession
                 $"Sim 0x{release.SimObjectId:X16} is not claimed by player {release.PlayerId}.");
         }
 
-        _claims.Remove(release.SimObjectId);
+        lock (_claimsLock)
+        {
+            _claims.Remove(release.SimObjectId);
+        }
         InvalidateMotiveAuthorityState();
+
+        IReadOnlyList<PendingRemoteDialog> cancelledDialogs = _pendingDialogs.DrainBySim(release.SimObjectId);
+        if (cancelledDialogs.Count > 0)
+        {
+            await CancelDialogsWithDefaultAsync(cancelledDialogs, cancellationToken);
+        }
 
         // clear the command-lifecycle gate (best-effort, see claim path). The mod untracks
         // the Sim and unwinds any outstanding mid-command suppression so autonomy is never left
@@ -3388,7 +3547,7 @@ public sealed class AuthoritativeSession
             new ServerEvent.SimAutonomyChanged(release.SimObjectId, Disabled: false));
     }
 
-    private async Task ReleaseAllClaimsForAsync(int playerId, List<ServerEvent> events, CancellationToken cancellationToken)
+    private async Task<List<ulong>> ReleaseAllClaimsForAsync(int playerId, List<ServerEvent> events, CancellationToken cancellationToken)
     {
         List<ulong> toRelease = RemoveAllClaimsFor(playerId, events);
         foreach (ulong simObjectId in toRelease)
@@ -3397,22 +3556,31 @@ public sealed class AuthoritativeSession
             // LeaveSession and the dropped-connection path (ReleasePlayerClaimsAndLeaveAsync).
             await TryClearAutonomyGateAsync(simObjectId, cancellationToken);
         }
+
+        return toRelease;
     }
 
     private List<ulong> RemoveAllClaimsFor(int playerId, List<ServerEvent> events)
     {
         List<ulong> toRelease = new();
-        foreach (KeyValuePair<ulong, int> kvp in _claims)
+        lock (_claimsLock)
         {
-            if (kvp.Value == playerId)
+            foreach (KeyValuePair<ulong, int> kvp in _claims)
             {
-                toRelease.Add(kvp.Key);
+                if (kvp.Value == playerId)
+                {
+                    toRelease.Add(kvp.Key);
+                }
+            }
+
+            foreach (ulong simObjectId in toRelease)
+            {
+                _claims.Remove(simObjectId);
             }
         }
 
         foreach (ulong simObjectId in toRelease)
         {
-            _claims.Remove(simObjectId);
             events.Add(new ServerEvent.SimReleased(playerId, simObjectId));
             // M4 P4.2.6: pair each SimReleased with SimAutonomyChanged(disabled=false) so
             // the un-suppress is broadcast alongside the release for LeaveSession + dropped-connection

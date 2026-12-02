@@ -84,9 +84,80 @@ namespace SimsOnlineServerHost
             // which SnapshotDriver carries right after those lines. Null until then.
             public int AdoptHead;
             public List<string> AdoptParams;
+            // driver reference lifetime (AcquireDriver..ReleaseDriver) vs completed machine state.
+            public bool Exited;
+            public bool PendingExit;
+            public bool HasActiveState;
         }
 
         private const int EnteredCapacity = 8;
+
+        // single idle/posture owner gate at the Presentation/SacsRecorder seam (client-only).
+        internal static readonly ulong IdleMachine = ResourceUtils.HashString64("idle");
+        internal const int IdleNoteAcquire = 1;
+        internal const int IdleNoteRelease = 2;
+        internal const int IdleNoteStopAll = 3;
+        internal delegate bool IdleGateCheck(uint driverHandle, ulong machine, ulong simId, uint stateHash, bool isEnter, bool replaying, bool isRepair);
+        internal delegate void IdleLifecycleNote(ulong simId, uint driverHandle, ulong machine, int kind, bool replaying, bool isRepair);
+        internal delegate string IdleReportReader();
+        internal static IdleGateCheck IdleGate;
+        internal static IdleLifecycleNote IdleNote;
+        internal static IdleReportReader IdleReport;
+
+        internal static void BindIdleOwner(IdleGateCheck gate, IdleLifecycleNote note, IdleReportReader report)
+        {
+            IdleGate = gate;
+            IdleNote = note;
+            IdleReport = report;
+        }
+
+        private static readonly Dictionary<uint, bool> sExitStates = BuildExitStates();
+        private static FieldInfo sSmcDriver;
+        private static FieldInfo sSmcDriverHandle;
+        private static bool sSmcDriverFieldsResolved;
+
+        private static Dictionary<uint, bool> BuildExitStates()
+        {
+            Dictionary<uint, bool> map = new Dictionary<uint, bool>();
+            AddExitState(map, "exit");
+            AddExitState(map, "exit_standing");
+            AddExitState(map, "exitstanding");
+            AddExitState(map, "exit_sitting");
+            AddExitState(map, "exitsitting");
+            AddExitState(map, "exit_carry");
+            AddExitState(map, "exitcarry");
+            AddExitState(map, "exit_lying");
+            AddExitState(map, "exitlying");
+            AddExitState(map, "exit_seated");
+            AddExitState(map, "exitseated");
+            AddExitState(map, "exit_to_standing");
+            AddExitState(map, "exittostanding");
+            AddExitState(map, "exit_phone");
+            AddExitState(map, "exitphone");
+            AddExitState(map, "exit_shower");
+            AddExitState(map, "exitshower");
+            AddExitState(map, "exit_bed");
+            AddExitState(map, "exitbed");
+            AddExitState(map, "exit_toilet");
+            AddExitState(map, "exittoilet");
+            AddExitState(map, "exit_tub");
+            AddExitState(map, "exittub");
+            AddExitState(map, "exit_chair");
+            AddExitState(map, "exitchair");
+            AddExitState(map, "exit_sofa");
+            AddExitState(map, "exitsofa");
+            return map;
+        }
+
+        private static void AddExitState(Dictionary<uint, bool> map, string name)
+        {
+            map[ResourceUtils.HashString32(name)] = true;
+        }
+
+        internal static bool IsExitState(uint stateHash)
+        {
+            return stateHash != 0u && sExitStates.ContainsKey(stateHash);
+        }
 
         // Facial idles are a cosmetic layer the game's IdleManager plays for the Sims near its own camera, so each
         // process plays them for different Sims at different times (push-097..099: a Sim's latest state was a facial
@@ -611,7 +682,8 @@ namespace SimsOnlineServerHost
                 + "/resent:" + ParamsResent.ToString(CultureInfo.InvariantCulture) + ";" + Authority.Describe()
                 + ";localCalls=" + LocalCalls.ToString(CultureInfo.InvariantCulture)
                 + ";boundaryState=" + BoundaryState.Count.ToString(CultureInfo.InvariantCulture) + "/remembered:" + BoundaryState.Remembered.ToString(CultureInfo.InvariantCulture)
-                + "/swept:" + BoundaryState.Swept.ToString(CultureInfo.InvariantCulture) + "/repeats:" + BoundaryState.Repeats.ToString(CultureInfo.InvariantCulture);
+                + "/swept:" + BoundaryState.Swept.ToString(CultureInfo.InvariantCulture) + "/repeats:" + BoundaryState.Repeats.ToString(CultureInfo.InvariantCulture)
+                + (IdleReport != null ? ";idleOwner=" + IdleReport() : string.Empty);
         }
 
         // Drivers whose lines were already sent to a replaying client (dump with targets).
@@ -880,6 +952,11 @@ namespace SimsOnlineServerHost
 
         internal static void AnnounceInventoryObjects(string line, List<string> lines)
         {
+            AnnounceInventoryObjects(line, lines, null);
+        }
+
+        internal static void AnnounceInventoryObjects(string line, List<string> lines, Dictionary<ulong, bool> seenObjects)
+        {
             string[] fields = line == null ? new string[0] : line.Split('|');
             ulong owner;
             if (fields.Length < 3 || fields[0] != InventorySet.Kind
@@ -889,7 +966,7 @@ namespace SimsOnlineServerHost
             }
 
             int chars = 0;
-            AnnounceObject(owner, lines, ref chars, true);
+            AnnounceObject(owner, lines, ref chars, true, false, seenObjects);
             if (fields[2] == "-")
             {
                 return;
@@ -901,7 +978,7 @@ namespace SimsOnlineServerHost
                 ulong item;
                 if (ulong.TryParse(items[i], NumberStyles.None, CultureInfo.InvariantCulture, out item))
                 {
-                    AnnounceObject(item, lines, ref chars, true);
+                    AnnounceObject(item, lines, ref chars, true, false, seenObjects);
                 }
             }
         }
@@ -925,13 +1002,18 @@ namespace SimsOnlineServerHost
 
         private static void AnnounceObject(ulong id, List<string> lines, ref int chars, bool always)
         {
-            AnnounceObject(id, lines, ref chars, always, false);
+            AnnounceObject(id, lines, ref chars, always, false, null);
+        }
+
+        private static void AnnounceObject(ulong id, List<string> lines, ref int chars, bool always, bool markProp)
+        {
+            AnnounceObject(id, lines, ref chars, always, markProp, null);
         }
 
         // markProp: the object is an actor in a streamed Sim's animation; a describable one (not a Sim, a lot) becomes a
         // prop, so its visibility (H) and placement (Pl) follow. A cutting board or the food on a plate is not carryable,
         // so its copy was made like furniture: hidden, and never shown.
-        private static void AnnounceObject(ulong id, List<string> lines, ref int chars, bool always, bool markProp)
+        private static void AnnounceObject(ulong id, List<string> lines, ref int chars, bool always, bool markProp, Dictionary<ulong, bool> seenObjects)
         {
             if (markProp && id != 0uL && !IsProp(id) && Props.Count < PropCapacity && DescribedObjects.ContainsKey(id))
             {
@@ -941,6 +1023,16 @@ namespace SimsOnlineServerHost
             if (id == 0uL || DescribeObject == null || (!always && AnnouncedObjects.ContainsKey(id)))
             {
                 return;
+            }
+
+            if (seenObjects != null)
+            {
+                if (seenObjects.ContainsKey(id))
+                {
+                    return;
+                }
+
+                seenObjects[id] = true;
             }
 
             string description;
@@ -1133,8 +1225,13 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, bool> sNearObjects = new Dictionary<ulong, bool>();
         private const int NearObjectsCapacity = 4096;
 
-        // The objects a ring line names: A host, S actor, T/Tx/B object and parent, U/H object, or Iv owner and items.
         private static void AnnounceObjectsOf(string line, List<string> lines, ref int chars, bool always)
+        {
+            AnnounceObjectsOf(line, lines, ref chars, always, null);
+        }
+
+        // The objects a ring line names: A host, S actor, T/Tx/B object and parent, U/H object, or Iv owner and items.
+        private static void AnnounceObjectsOf(string line, List<string> lines, ref int chars, bool always, Dictionary<ulong, bool> seenObjects)
         {
             if (DescribeObject == null)
             {
@@ -1151,38 +1248,38 @@ namespace SimsOnlineServerHost
             ulong id;
             if (kind == "Vh" && f.Length > 3 && ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out id))
             {
-                AnnounceObject(id, lines, ref chars, always, true);
+                AnnounceObject(id, lines, ref chars, always, true, seenObjects);
             }
             else if ((kind == "Vp" || kind == "Vs" || kind == "Ve") && ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
             {
-                AnnounceObject(id, lines, ref chars, always, true);
+                AnnounceObject(id, lines, ref chars, always, true, seenObjects);
             }
             else if (kind == "A" && f.Length > 3 && ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out id))
             {
-                AnnounceObject(id, lines, ref chars, always);
+                AnnounceObject(id, lines, ref chars, always, false, seenObjects);
             }
             else if (kind == "S" && f.Length > 4 && ulong.TryParse(f[4], NumberStyles.None, CultureInfo.InvariantCulture, out id))
             {
-                AnnounceObject(id, lines, ref chars, always, true);
+                AnnounceObject(id, lines, ref chars, always, true, seenObjects);
             }
             else if (kind == "Lk" && f.Length > 7)
             {
                 // Lk|sim|e|task|priority|filter|target|...: the Sim and what it looks at
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
 
                 if (f[3] == "e" && ulong.TryParse(f[7], NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0uL)
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
             }
             else if ((kind == "An" || kind == "Wd" || kind == "Ob" || kind == "Au") && f.Length > 3)
             {
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
             }
             else if (kind == "Vx" && f.Length > 4)
@@ -1190,12 +1287,12 @@ namespace SimsOnlineServerHost
                 // Vx|parent|effect|op|...: the parent, and a target object (g)
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
 
                 if (f[4] == "g" && f.Length > 5 && ulong.TryParse(f[5], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
             }
             else if (kind == "Pl" && f.Length > 3)
@@ -1203,12 +1300,12 @@ namespace SimsOnlineServerHost
                 // Pl|obj|parent|slot|bone: both
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
 
                 if (ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
             }
             else if (kind == "Qu" && f.Length > 3 && f[3] != "-")
@@ -1220,7 +1317,7 @@ namespace SimsOnlineServerHost
                     string[] e = entries[i].Split(':');
                     if (e.Length > 2 && ulong.TryParse(e[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                     {
-                        AnnounceObject(id, lines, ref chars, always);
+                        AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                     }
                 }
             }
@@ -1230,7 +1327,7 @@ namespace SimsOnlineServerHost
                 {
                     if (ulong.TryParse(f[i], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                     {
-                        AnnounceObject(id, lines, ref chars, always);
+                        AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                     }
                 }
             }
@@ -1238,7 +1335,7 @@ namespace SimsOnlineServerHost
             {
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
 
                 if (f[3] != "-")
@@ -1248,7 +1345,7 @@ namespace SimsOnlineServerHost
                     {
                         if (ulong.TryParse(items[i], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                         {
-                            AnnounceObject(id, lines, ref chars, always);
+                            AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                         }
                     }
                 }
@@ -1257,25 +1354,35 @@ namespace SimsOnlineServerHost
             {
                 if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
 
                 if (kind != "H" && f.Length > 3 && ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                 {
-                    AnnounceObject(id, lines, ref chars, always);
+                    AnnounceObject(id, lines, ref chars, always, false, seenObjects);
                 }
             }
         }
 
         internal static void DescribeSnapshotObject(ulong id, List<string> lines)
         {
+            DescribeSnapshotObject(id, lines, null);
+        }
+
+        internal static void DescribeSnapshotObject(ulong id, List<string> lines, Dictionary<ulong, bool> seenObjects)
+        {
             int chars = 0;
-            AnnounceObject(id, lines, ref chars, true);
+            AnnounceObject(id, lines, ref chars, true, false, seenObjects);
         }
 
         private static void Emit(List<string> lines, string line, ref int chars, bool always)
         {
-            AnnounceObjectsOf(line, lines, ref chars, always);
+            Emit(lines, line, ref chars, always, null);
+        }
+
+        private static void Emit(List<string> lines, string line, ref int chars, bool always, Dictionary<ulong, bool> seenObjects)
+        {
+            AnnounceObjectsOf(line, lines, ref chars, always, seenObjects);
             lines.Add(line);
             chars += line.Length + 1;
         }
@@ -1645,6 +1752,7 @@ namespace SimsOnlineServerHost
         internal static List<uint> SnapshotDrivers(Dictionary<ulong, bool> targets)
         {
             EnvironmentRecorder.Capture();
+            PruneDeadProps();
             List<KeyValuePair<long, uint>> found = new List<KeyValuePair<long, uint>>();
             foreach (KeyValuePair<uint, Driver> entry in sDrivers)
             {
@@ -1671,27 +1779,250 @@ namespace SimsOnlineServerHost
             return handles;
         }
 
-        private static bool FinishedForHistory(uint handle)
+        private static void PruneDeadProps()
         {
-            // Native cleanup also requires the absence of external owners. A graph can have no
-            // pending work while its posture still owns a visible idle or carrying layer.
-            if (SimLinkShadow.NativeVersion < 16 || SimLinkShadow.HasNoPendingWork(handle) != 1)
+            if (Props.Count == 0)
             {
-                return false;
+                return;
             }
-            Driver driver;
-            if (!sDrivers.TryGetValue(handle, out driver) || ServerHostMain.PresentationDriverOwned(handle, driver.Host))
+
+            try
             {
-                return false;
-            }
-            foreach (ulong actor in driver.Actors.Values)
-            {
-                if (ServerHostMain.PresentationDriverOwned(handle, actor))
+                List<ulong> dead = null;
+                foreach (ulong prop in Props.Keys)
                 {
-                    return false;
+                    if (!Sims3.SimIFace.Objects.IsValid(new ObjectGuid(prop)))
+                    {
+                        if (dead == null)
+                        {
+                            dead = new List<ulong>();
+                        }
+                        dead.Add(prop);
+                    }
+                }
+
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                    {
+                        Props.Remove(dead[i]);
+                    }
                 }
             }
-            return true;
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static uint DriverHandleOf(StateMachineClient client)
+        {
+            if (client == null)
+            {
+                return 0u;
+            }
+
+            try
+            {
+                if (!sSmcDriverFieldsResolved)
+                {
+                    sSmcDriverFieldsResolved = true;
+                    BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                    sSmcDriver = typeof(StateMachineClient).GetField("mDriver", flags);
+                    if (sSmcDriver != null)
+                    {
+                        sSmcDriverHandle = sSmcDriver.FieldType.GetField("DriverHandle", flags);
+                        if (sSmcDriverHandle == null)
+                        {
+                            PropertyInfo prop = sSmcDriver.FieldType.GetProperty("DriverHandle", flags);
+                            if (prop == null)
+                            {
+                                sSmcDriverHandle = sSmcDriver.FieldType.GetField("mHandle", flags);
+                            }
+                        }
+                    }
+                }
+
+                if (sSmcDriver == null || sSmcDriverHandle == null)
+                {
+                    return 0u;
+                }
+
+                object wrapper = sSmcDriver.GetValue(client);
+                if (wrapper == null)
+                {
+                    return 0u;
+                }
+
+                return (uint)sSmcDriverHandle.GetValue(wrapper);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return 0u;
+            }
+        }
+
+        private static void CheckSimOwnership(uint handle, ulong objectId, ref bool owned, ref bool ownedLayer)
+        {
+            if (objectId == 0uL)
+            {
+                return;
+            }
+
+            try
+            {
+                Sims3.Gameplay.Actors.Sim sim = new ObjectGuid(objectId).ObjectFromId<Sims3.Gameplay.Actors.Sim>();
+                if (sim != null)
+                {
+                    Sims3.Gameplay.ActorSystems.Posture posture = sim.Posture;
+                    for (int depth = 0; posture != null && depth < 8; depth++)
+                    {
+                        if (DriverHandleOf(posture.CurrentStateMachine) == handle)
+                        {
+                            owned = true;
+                            ownedLayer = true;
+                            return;
+                        }
+
+                        posture = posture.PreviousPosture;
+                    }
+
+                    if (sim.Standing != null && DriverHandleOf(sim.Standing.CurrentStateMachine) == handle)
+                    {
+                        owned = true;
+                        ownedLayer = true;
+                        return;
+                    }
+
+                    if (sim.CarryStateMachine != null && DriverHandleOf(sim.CarryStateMachine) == handle)
+                    {
+                        owned = true;
+                        ownedLayer = true;
+                        return;
+                    }
+                }
+
+                if (ServerHostMain.PresentationDriverOwned(handle, objectId))
+                {
+                    owned = true;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void CheckDriverOwnership(uint handle, Driver driver, out bool owned, out bool ownedLayer)
+        {
+            owned = false;
+            ownedLayer = false;
+            CheckSimOwnership(handle, driver.Host, ref owned, ref ownedLayer);
+            if (ownedLayer)
+            {
+                return;
+            }
+
+            foreach (ulong actor in driver.Actors.Values)
+            {
+                CheckSimOwnership(handle, actor, ref owned, ref ownedLayer);
+                if (ownedLayer)
+                {
+                    return;
+                }
+            }
+        }
+
+        internal static bool IsDriverQueueValid(uint handle)
+        {
+            if (handle == 0u)
+            {
+                return false;
+            }
+
+            ISacsProxy proxy = Current;
+            SacsRecorder recorder = proxy as SacsRecorder;
+            ISacsProxy inner = recorder != null ? recorder.mInner : proxy;
+            if (inner == null)
+            {
+                return sDrivers.ContainsKey(handle);
+            }
+
+            try
+            {
+                return inner.IsEventQueueValid(handle);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+        }
+
+        // separate driver reference lifetime (AcquireDriver..ReleaseDriver) from completed
+        // machine state so delayed-release phone/seated/shower machines are excluded while active
+        // carrying, idle, seated, and social layers survive without arbitrary expiry timeouts.
+        private static bool FinishedForHistory(uint handle)
+        {
+            Driver driver;
+            if (!sDrivers.TryGetValue(handle, out driver))
+            {
+                return true;
+            }
+
+            ISacsProxy proxy = Current;
+            SacsRecorder recorder = proxy as SacsRecorder;
+            ISacsProxy inner = recorder != null ? recorder.mInner : proxy;
+            if (inner != null)
+            {
+                try
+                {
+                    if (!inner.IsEventQueueValid(handle))
+                    {
+                        return true;
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+
+            bool owned;
+            bool ownedLayer;
+            CheckDriverOwnership(handle, driver, out owned, out ownedLayer);
+
+            if (driver.Exited && !ownedLayer)
+            {
+                return true;
+            }
+
+            if (SimLinkShadow.NativeVersion >= 16)
+            {
+                int noPending = SimLinkShadow.HasNoPendingWork(handle);
+                if (noPending == 1)
+                {
+                    if (ownedLayer)
+                    {
+                        return false;
+                    }
+
+                    if (!owned || driver.PendingExit || driver.Exited)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (driver.PendingExit && !owned)
+            {
+                return true;
+            }
+
+            return false;
         }
 
         // How many of the driver's calls fell between Head and Tail (0 when none, or the driver is unknown).
@@ -1928,6 +2259,7 @@ namespace SimsOnlineServerHost
             // Save loading restores native walkers without calling ISacsProxy.EnterState/RequestState.
             // Supply their observed current node only where history has no state, after all recorded setup.
             all.AddRange(AdoptedCurrentStates(handle, driver));
+            Dictionary<ulong, bool> seenObjects = new Dictionary<ulong, bool>();
             int chars = 0;
             for (int i = Math.Max(0, offset); i < all.Count; i++)
             {
@@ -1943,7 +2275,7 @@ namespace SimsOnlineServerHost
                 }
 
                 string line = "0|" + all[i];
-                Emit(lines, line, ref chars, true);
+                Emit(lines, line, ref chars, true, seenObjects);
             }
 
             if (next < 0)
@@ -2090,6 +2422,26 @@ namespace SimsOnlineServerHost
                     }
 
                     Remember(driverHandle, kind + "|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(stateHash) + "|" + U(flags) + "|" + U(actor) + rest);
+                    bool isExit = IsExitState(stateHash);
+                    if (kind == "E")
+                    {
+                        driver.HasActiveState = !isExit;
+                        driver.Exited = isExit;
+                        driver.PendingExit = false;
+                    }
+                    else
+                    {
+                        if (isExit)
+                        {
+                            driver.PendingExit = true;
+                        }
+                        else
+                        {
+                            driver.HasActiveState = true;
+                            driver.Exited = false;
+                            driver.PendingExit = false;
+                        }
+                    }
                 }
                 else
                 {
@@ -2202,6 +2554,18 @@ namespace SimsOnlineServerHost
             uint id = evt.EventId;
             if (subType == 3u)
             {
+                if (IsExitState(id))
+                {
+                    driver.Exited = true;
+                    driver.PendingExit = false;
+                }
+                else if (id != 0u)
+                {
+                    driver.HasActiveState = true;
+                    driver.Exited = false;
+                    driver.PendingExit = false;
+                }
+
                 sIdleNoted.Remove(driverHandle);
                 driver.Entered.Add(new KeyValuePair<uint, long>(id, StateCatchUp.NowMs()));
                 if (driver.Entered.Count > EnteredCapacity)
@@ -2224,6 +2588,11 @@ namespace SimsOnlineServerHost
             {
                 sEventLeaders.Remove(queueHandle);
                 uint leaderType = (uint)(leader >> 32);
+                if (leaderType == 11u && (driver.PendingExit || IsExitState(id)))
+                {
+                    driver.Exited = true;
+                    driver.PendingExit = false;
+                }
                 ulong actor;
                 uint idle;
                 if (leaderType == 11u && sIdleNoted.TryGetValue(driverHandle, out idle) && idle == id)
@@ -2660,6 +3029,10 @@ namespace SimsOnlineServerHost
                 sDrivers[handle] = driver;
                 Remember(handle, "A|" + U(handle) + "|" + U(driver.Host) + "|" + U(stateMachineKey.TypeId) + "|" + U(stateMachineKey.GroupId) + "|"
                     + U(stateMachineKey.InstanceId) + "|" + priority.ToString(CultureInfo.InvariantCulture));
+                if (!RingEnabled && !driver.Cosmetic && driver.Machine == IdleMachine && IdleNote != null)
+                {
+                    IdleNote(driver.Host, handle, driver.Machine, IdleNoteAcquire, Replaying, RepairLabel.IsRepair(LocalContext));
+                }
                 SacsSeedCopy.NoteAcquired(handle, RingEnabled && !driver.Cosmetic, SacsSeedCopy.On, false);
                 if (RingEnabled && !driver.Cosmetic)
                 {
@@ -2695,6 +3068,10 @@ namespace SimsOnlineServerHost
                     cosmetic = released.Cosmetic;
                     sDrivers.Remove(driverHandle);
                     ForgetReleased(driverHandle, released);
+                    if (!RingEnabled && !cosmetic && released.Machine == IdleMachine && IdleNote != null)
+                    {
+                        IdleNote(released.Host, driverHandle, released.Machine, IdleNoteRelease, Replaying, RepairLabel.IsRepair(LocalContext));
+                    }
                 }
 
                 sParams.Forget(driverHandle);
@@ -2906,8 +3283,43 @@ namespace SimsOnlineServerHost
             return mInner.GetDebugString(scriptObjectId);
         }
 
+        private static bool ShouldSuppressIdleState(uint driverHandle, uint actorHash, uint stateHash, bool isEnter)
+        {
+            if (RingEnabled || IdleGate == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                Driver driver;
+                if (!sDrivers.TryGetValue(driverHandle, out driver) || driver.Cosmetic || driver.Machine != IdleMachine)
+                {
+                    return false;
+                }
+
+                ulong simId = 0uL;
+                if (!driver.Actors.TryGetValue(actorHash, out simId) || simId == 0uL)
+                {
+                    simId = driver.Host;
+                }
+
+                return simId != 0uL && IdleGate(driverHandle, driver.Machine, simId, stateHash, isEnter, Replaying, RepairLabel.IsRepair(LocalContext));
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
+        }
+
         public void EnterState(uint driverHandle, uint actorHash, uint stateHash)
         {
+            if (ShouldSuppressIdleState(driverHandle, actorHash, stateHash, true))
+            {
+                return;
+            }
+
             RecordState(driverHandle, actorHash, stateHash, "E", 0u);
             mInner.EnterState(driverHandle, actorHash, stateHash);
             if (RepairLabel.IsRepair(LocalContext))
@@ -2918,6 +3330,11 @@ namespace SimsOnlineServerHost
 
         public ResultCodes RequestState(bool yield, uint driverHandle, uint actorHash, uint stateHash, DriverRequestFlags flags, float wakeupTimeOffset, uint timeoutInSimMinutes, uint bridgeDriverHandle, uint bridgeActorHash)
         {
+            if (ShouldSuppressIdleState(driverHandle, actorHash, stateHash, false))
+            {
+                return ResultCodes.kSuccess;
+            }
+
             // Every argument. The bridge (bridgeDriverHandle, bridgeActorHash) is how a posture's machine hands the Sim to the
             // next one: the next machine's request waits on the bridge (kRequestWaitOnBridge) and BridgeOrigin.BridgeTo then
             // requests the posture machine's exit state naming it. Without the bridge a client's copy of the next machine
@@ -2976,6 +3393,13 @@ namespace SimsOnlineServerHost
 
         public void Continue(uint driverHandle, uint actorHash)
         {
+            Driver driver;
+            if (sDrivers.TryGetValue(driverHandle, out driver))
+            {
+                driver.Exited = false;
+                driver.PendingExit = false;
+            }
+
             Remember(driverHandle, "Co|" + U(driverHandle) + "|" + U(actorHash));
             if (RingEnabled && !IsCosmeticDriver(driverHandle)) Ring("Co|" + U(driverHandle) + "|" + U(actorHash));
             mInner.Continue(driverHandle, actorHash);
@@ -3009,6 +3433,18 @@ namespace SimsOnlineServerHost
         public int StopAllAnimation(ObjectGuid objGuid)
         {
             if (RingEnabled) Ring("Z|" + U(objGuid.Value));
+            else if (IdleNote != null)
+            {
+                try
+                {
+                    IdleNote(objGuid.Value, 0u, 0uL, IdleNoteStopAll, Replaying, RepairLabel.IsRepair(LocalContext));
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+
             return mInner.StopAllAnimation(objGuid);
         }
 

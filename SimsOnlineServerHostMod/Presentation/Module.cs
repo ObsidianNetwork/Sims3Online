@@ -14,6 +14,7 @@ namespace SimsOnline.Presentation
         public static void Start()
         {
             Attachments.Start();
+            IdleOwner.Start();
             PresentationModules.Register("T", new PresentationLineHandler(Attachments.Replay));
             PresentationModules.Register("Tx", new PresentationLineHandler(Attachments.Replay));
             PresentationModules.Register("B", new PresentationLineHandler(Attachments.Replay));
@@ -207,6 +208,7 @@ namespace SimsOnline.Presentation
         private static void Reset()
         {
             ClientBoundaryRoute.Receipts.Clear();
+            IdleOwner.Reset();
             Moodlets.Reset();
             Inventories.Reset();
             Refusals.Reset();
@@ -223,7 +225,7 @@ namespace SimsOnline.Presentation
         // Inside the shell's SACS_REPLAY 00 report: ";" starts the module's own fields (positions=, routes=).
         private static string Report()
         {
-            return "moodlets:" + Moodlets.Report() + ",inventories:" + Inventories.Report() + ",refusals:" + Refusals.Report() + ",uses:" + Uses.Report() + ";vehicles=" + Vehicles.Report() + ";" + Walks.Report() + ";attachments=" + Attachments.Report();
+            return "moodlets:" + Moodlets.Report() + ",inventories:" + Inventories.Report() + ",refusals:" + Refusals.Report() + ",uses:" + Uses.Report() + ";vehicles=" + Vehicles.Report() + ";" + Walks.Report() + ";attachments=" + Attachments.Report() + ";idleOwner=" + IdleOwner.Report();
         }
     }
 }

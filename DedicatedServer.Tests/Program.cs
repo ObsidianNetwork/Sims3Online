@@ -7084,9 +7084,12 @@ internal static partial class Program
 		session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 1, "alice"), CancellationToken.None).GetAwaiter().GetResult();
 		session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
 		session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 5uL), CancellationToken.None).GetAwaiter().GetResult();
+		Assert(session.TryRegisterPendingDialog(new ServerEvent.DialogRequested(7, 5uL, "TwoButton", new[] { "Move in?", "Yes", "No" })),
+			"A claimed Sim's dialog request is tracked as pending.");
 		CommandResult stranger = session.HandleCommandAsync(new ClientCommand.AnswerDialog(Guid.NewGuid(), 2, 7, 5uL, "1"), CancellationToken.None).GetAwaiter().GetResult();
 		CommandResult owner = session.HandleCommandAsync(new ClientCommand.AnswerDialog(Guid.NewGuid(), 1, 7, 5uL, "1"), CancellationToken.None).GetAwaiter().GetResult();
-		Assert(!stranger.IsAccepted && owner.IsAccepted, "Only the Sim's owner answers its dialog.");
+		CommandResult duplicate = session.HandleCommandAsync(new ClientCommand.AnswerDialog(Guid.NewGuid(), 1, 7, 5uL, "1"), CancellationToken.None).GetAwaiter().GetResult();
+		Assert(!stranger.IsAccepted && owner.IsAccepted && !duplicate.IsAccepted, "Only the Sim's owner answers its pending dialog once.");
 	}
 
 	[Test("SimAnimation.TranslatesDispatchesAndRoundTripsJson")]

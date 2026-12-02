@@ -262,30 +262,51 @@ namespace SimsOnlineServerHost
                 }
             }
 
-            Dictionary<ulong, bool> describedVehicles = new Dictionary<ulong, bool>();
+            Dictionary<ulong, bool> announcedObjects = new Dictionary<ulong, bool>();
             for (LinkedListNode<KeyValuePair<string, string>> node = sOrder.First; node != null; node = node.Next)
             {
                 string line = node.Value.Value;
-                string[] f = line.Split('|');
-                ulong obj;
-                // A lot-keyed world call (Wl: floor features, holiday lights) is every game's: lots are not streamed targets.
-                if (f.Length > 1 && f[0] != "Ob" && ulong.TryParse(f[1], NumberStyles.None, CultureInfo.InvariantCulture, out obj)
-                    && (targets == null || f[0] == "Wl" || f[0] == "En" || targets.ContainsKey(obj) || SacsRecorder.Props.ContainsKey(obj)
-                        || ((f[0] == "Vp" || f[0] == "Vs") && VehicleRecorder.Concerns(obj, targets))))
+                if (line.StartsWith("Ob|", StringComparison.Ordinal))
                 {
-                    ulong vehicle = obj;
-                    if (f[0] == "Vh" && f.Length > 2)
-                    {
-                        ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out vehicle);
-                    }
-                    if ((f[0] == "Vh" || f[0] == "Vp" || f[0] == "Vs") && vehicle != 0uL
-                        && !describedVehicles.ContainsKey(vehicle))
-                    {
-                        SacsRecorder.DescribeSnapshotObject(vehicle, lines);
-                        describedVehicles[vehicle] = true;
-                    }
-                    lines.Add("0|" + line);
+                    continue;
                 }
+
+                int first = line.IndexOf('|');
+                int second = first < 0 ? -1 : line.IndexOf('|', first + 1);
+                if (first <= 0 || second <= first + 1)
+                {
+                    continue;
+                }
+
+                string kind = line.Substring(0, first);
+                ulong obj;
+                if (!ulong.TryParse(line.Substring(first + 1, second - first - 1), NumberStyles.None, CultureInfo.InvariantCulture, out obj))
+                {
+                    continue;
+                }
+
+                bool relevant = targets == null || kind == "Wl" || kind == "En" || targets.ContainsKey(obj)
+                    || (SacsRecorder.Props.ContainsKey(obj) && IsValidObject(obj))
+                    || ((kind == "Vp" || kind == "Vs") && VehicleRecorder.Concerns(obj, targets));
+                if (!relevant)
+                {
+                    continue;
+                }
+
+                ulong vehicle = obj;
+                if (kind == "Vh")
+                {
+                    int third = line.IndexOf('|', second + 1);
+                    string vehField = third < 0 ? line.Substring(second + 1) : line.Substring(second + 1, third - second - 1);
+                    ulong.TryParse(vehField, NumberStyles.None, CultureInfo.InvariantCulture, out vehicle);
+                }
+
+                if ((kind == "Vh" || kind == "Vp" || kind == "Vs") && vehicle != 0uL)
+                {
+                    SacsRecorder.DescribeSnapshotObject(vehicle, lines, announcedObjects);
+                }
+
+                lines.Add("0|" + line);
             }
 
             // Last-change order can put a nested owner before its parent. Replay the current inventory tree in
@@ -293,7 +314,7 @@ namespace SimsOnlineServerHost
             List<string> inventories = ServerHostMain.InventorySnapshotLines(targets);
             for (int i = 0; i < inventories.Count; i++)
             {
-                SacsRecorder.AnnounceInventoryObjects(inventories[i], lines);
+                SacsRecorder.AnnounceInventoryObjects(inventories[i], lines, announcedObjects);
                 lines.Add("0|" + inventories[i]);
             }
 
@@ -304,6 +325,19 @@ namespace SimsOnlineServerHost
             }
 
             return lines;
+        }
+
+        private static bool IsValidObject(ulong id)
+        {
+            try
+            {
+                return Objects.IsValid(new ObjectGuid(id));
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return false;
+            }
         }
 
         private static void AddTransform(ulong id, List<string> lines)

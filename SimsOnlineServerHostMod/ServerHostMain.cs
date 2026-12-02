@@ -1282,6 +1282,11 @@ namespace SimsOnlineServerHost
         private static void HandleDisconnect(BridgeCommand command)
         {
             sConnected = false;
+            if (sCurrentRole == "server")
+            {
+                sScopeSims = new ulong[0];
+                SyncRemoteDialogScope(sScopeSims);
+            }
             if (sCurrentRole == "client")
             {
                 try
@@ -1522,6 +1527,11 @@ namespace SimsOnlineServerHost
             }
 
             string saveName = BridgeCodec.DecodeText(command.Parts[2]);
+            if (saveName == null || saveName.Trim().Length == 0)
+            {
+                SendLine(BridgeCodec.Error(command.CorrelationId, "SAVE_GAME requires a non-empty save name."));
+                return;
+            }
             OptionsModel optionsModel = Responder.Instance.OptionsModel as OptionsModel;
             if (optionsModel == null)
             {
@@ -4137,6 +4147,42 @@ namespace SimsOnlineServerHost
             return "plumbBobKept=" + (field == null ? "absent" : ((long)field.GetValue(null)).ToString(CultureInfo.InvariantCulture));
         }
 
+        private static void SyncRemoteDialogScope(ulong[] sims)
+        {
+            if (sCurrentRole != "server")
+            {
+                return;
+            }
+
+            try
+            {
+                Type hook = DialogHook();
+                if (hook == null)
+                {
+                    return;
+                }
+
+                Dictionary<ulong, bool> remote = new Dictionary<ulong, bool>();
+                if (sims != null)
+                {
+                    for (int i = 0; i < sims.Length; i++)
+                    {
+                        remote[sims[i]] = true;
+                    }
+                }
+
+                FieldInfo remoteField = hook.GetField("RemoteSims");
+                if (remoteField != null)
+                {
+                    remoteField.SetValue(null, remote);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
         private static void HandleSetSimScope(BridgeCommand command)
         {
             if (command.Parts.Length < 4)
@@ -4149,6 +4195,7 @@ namespace SimsOnlineServerHost
             if (sims != null)
             {
                 sScopeSims = sims; // claimed Sims' dialogs go to their players
+                SyncRemoteDialogScope(sims);
             }
 
             if (requestedLots == null || sims == null)
