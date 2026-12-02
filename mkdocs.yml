@@ -45,6 +45,7 @@ nav:
   - Home: index.md
   - Start here:
       - Quickstart: project/quickstart.md
+      - Easy setup: guides/easy-setup.md
       - First live session: guides/first-live-session.md
       - Runtime modes: project/runtime-modes.md
       - Project overview: overview.md
