@@ -3015,18 +3015,126 @@ namespace SimsOnlineServerHost
 
         // follow-up (off-lot y=0 GoHere): this queue path bypasses the engine's
         // definition-level routability test, so a wrong destination height dies at
-        // mRoute.Plan() ~250ms after start with the generic empty-key failure. The engine
-        // snaps positions to terrain height before routing (Sim.cs SetPosition paths,
-        // GameObject ctor) — mirror that here. Live-proven: y=0 to a 60.5-height lot failed;
-        // terrain-height y to the same x/z completed. Tolerance 0.5 keeps clicked
-        // destinations (already engine-resolved) byte-identical.
+        // mRoute.Plan() ~250ms after start with the generic empty-key failure. Snap
+        // ungrounded destinations (e.g., synthetic y=0 over elevated terrain) to
+        // terrain/bridge height, while preserving destinations already resting on a
+        // valid lot surface (clicked terrain within 0.5 m, bridge, deck foundation,
+        // platform, or upper/lower floor level).
         private static Vector3 SnapDestinationToTerrain(Vector3 destination)
         {
-            float terrainY = World.GetTerrainHeight(destination.x, destination.z);
-            if (Math.Abs(destination.y - terrainY) > 0.5f)
+            if (!GoHereElevation.IsFinite(destination.x) || !GoHereElevation.IsFinite(destination.z))
             {
-                destination.y = terrainY;
+                destination.y = GoHereElevation.IsFinite(destination.y) ? destination.y : 0f;
+                return destination;
             }
+
+            float terrainY = float.NaN;
+            try
+            {
+                terrainY = World.GetTerrainHeight(destination.x, destination.z);
+            }
+            catch
+            {
+                SwallowedErrors.Note();
+            }
+
+            float bridgeTerrainY = terrainY;
+            try
+            {
+                bridgeTerrainY = World.GetTerrainHeight(destination.x, destination.z, true);
+            }
+            catch
+            {
+                SwallowedErrors.Note();
+            }
+
+            bool hasLotLocation = false;
+            int level = 0;
+            bool hasLevelHeight = false;
+            float levelHeight = 0f;
+            bool isDeckFoundation = false;
+            bool hasSolidFloor = false;
+            bool isOnPlatform = false;
+
+            try
+            {
+                LotLocation location = LotLocation.Invalid;
+                ulong lotId = World.GetLotLocationAtFloor(destination, ref location);
+                if (lotId == 0uL || lotId == ulong.MaxValue)
+                {
+                    LotLocation groundLocation = LotLocation.Invalid;
+                    ulong groundLotId = World.GetLotLocation(destination, ref groundLocation);
+                    if (groundLotId != 0uL && groundLotId != ulong.MaxValue)
+                    {
+                        lotId = groundLotId;
+                        location = groundLocation;
+                    }
+                }
+
+                if (lotId != 0uL && lotId != ulong.MaxValue)
+                {
+                    hasLotLocation = true;
+                    level = location.mLevel;
+                    try
+                    {
+                        levelHeight = World.GetLevelHeight(destination.x, destination.z, level);
+                        hasLevelHeight = true;
+                    }
+                    catch
+                    {
+                        SwallowedErrors.Note();
+                    }
+
+                    try
+                    {
+                        isDeckFoundation = World.IsDeckFoundationAtLotLoc(lotId, (float)location.mX, (float)location.mZ, 0);
+                        if (!isDeckFoundation && level != 0)
+                        {
+                            isDeckFoundation = World.IsDeckFoundationAtLotLoc(lotId, (float)location.mX, (float)location.mZ, level);
+                        }
+                    }
+                    catch
+                    {
+                        SwallowedErrors.Note();
+                    }
+
+                    try
+                    {
+                        hasSolidFloor = World.HasSolidFloor(lotId, location);
+                    }
+                    catch
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+            }
+            catch
+            {
+                SwallowedErrors.Note();
+            }
+
+            try
+            {
+                isOnPlatform = World.IsOnPlatform(destination);
+            }
+            catch
+            {
+                SwallowedErrors.Note();
+            }
+
+            GoHereSurfaceProbe probe = new GoHereSurfaceProbe();
+            probe.DestinationY = destination.y;
+            probe.TerrainY = terrainY;
+            probe.BridgeTerrainY = bridgeTerrainY;
+            probe.HasLotLocation = hasLotLocation;
+            probe.Level = level;
+            probe.HasLevelHeight = hasLevelHeight;
+            probe.LevelHeight = levelHeight;
+            probe.IsDeckFoundation = isDeckFoundation;
+            probe.HasSolidFloor = hasSolidFloor;
+            probe.IsOnPlatform = isOnPlatform;
+
+            destination.y = GoHereElevation.ResolveDestinationY(probe);
             return destination;
         }
 
