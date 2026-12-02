@@ -93,7 +93,9 @@ namespace SimsOnline.Presentation
 
             sClientRoutes.Clear();
             sMirrorTargets.Clear();
+            sJoinSettledUtc.Clear();
             sVehiclePendingRoutes.Clear();
+            sVehicleDismounts.Clear();
             sFollowGeneration++;
         }
 
@@ -141,6 +143,88 @@ namespace SimsOnline.Presentation
         private static float PostureSnapDistance { get { return Tunables.Get("mirror.posture-snap", 1.5f); } }
         private static float FacingApplyCos { get { return Tunables.Get("mirror.facing-cos", 0.985f); } }
 
+        private static long UtcMs()
+        {
+            return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        }
+
+        private static void MarkJoinSettled(ulong localSim, MirrorTarget pending, DateTime joined)
+        {
+            pending.JoinSettledUtc = joined;
+            sJoinSettledUtc[localSim] = joined;
+        }
+
+        private static void ApplyFacing(Sim sim, Vector3 forward)
+        {
+            string context = PresentationApi.LocalContext;
+            try
+            {
+                PresentationApi.LocalContext = "facing settle";
+                sim.SetForward(forward);
+                sStreamFacings++;
+                sFacingsSettled++;
+            }
+            finally
+            {
+                PresentationApi.LocalContext = context;
+            }
+        }
+
+        private static void ApplyPlacementAndFacing(ulong localSim, Sim sim, MirrorTarget pending, bool move, bool turn)
+        {
+            Vehicles.EscapeStrandedForSim(sim.ObjectId,
+                PresentationApi.ServerSimStanding(localSim) || !PresentationApi.ServerSimOnObject(localSim));
+            string context = PresentationApi.LocalContext;
+            try
+            {
+                if (move)
+                {
+                    PresentationApi.RepairOrphanedSocializingPosture(sim);
+                    PresentationApi.LocalContext = "mirror Pz";
+                    sim.SetPosition(pending.Position);
+                    sStreamPositionApplies++;
+                }
+
+                if (turn)
+                {
+                    ApplyFacing(sim, pending.Forward);
+                }
+            }
+            finally
+            {
+                PresentationApi.LocalContext = context;
+            }
+
+            pending.CopyPosition = sim.Position;
+            pending.CopyForward = sim.ForwardVector;
+            pending.CopyMovedUtc = DateTime.UtcNow;
+        }
+
+        private static bool TryApplyVehicleDismount(ulong localSim, Sim sim, MirrorTarget pending,
+            bool onObject, bool serverStanding, long nowMs)
+        {
+            if (!sVehicleDismounts.ShouldApplyNow(localSim, false, IsWalking(localSim), sim.IsRouting,
+                onObject, serverStanding, nowMs))
+            {
+                return false;
+            }
+
+            Vector3 curPos = sim.Position;
+            Vector3 curFwd = sim.ForwardVector;
+            bool move = pending.HasPosition && VehicleTravel.NeedsPositionCorrection(
+                curPos.x, curPos.y, curPos.z, pending.Position.x, pending.Position.y, pending.Position.z,
+                StreamPositionDeadband);
+            bool turn = pending.HasForward && VehicleTravel.NeedsFacingCorrection(
+                curFwd.x, curFwd.z, pending.Forward.x, pending.Forward.z, FacingApplyCos);
+            if (move || turn)
+            {
+                ApplyPlacementAndFacing(localSim, sim, pending, move, turn);
+            }
+
+            sVehicleDismounts.MarkApplied(localSim, nowMs);
+            return true;
+        }
+
         internal static void ForgetMirror(ulong localSim)
         {
             sMirrorTargets.Remove(localSim);
@@ -160,9 +244,11 @@ namespace SimsOnline.Presentation
                 return false;
             }
 
+            Vehicles.ReleaseIfStale(simId.Value);
             if (Vehicles.HoldsPosition(simId.Value))
             {
                 sMirrorTargets.Remove(simId.Value);
+                sVehicleDismounts.OnVehicleHold(simId.Value);
                 return true;
             }
 
@@ -174,6 +260,11 @@ namespace SimsOnline.Presentation
 
             PresentationApi.MarkStreamPositioned(simId.Value);
             Vector3 target = new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c));
+            if (!VehicleTravel.IsOutOfWorldPosition(target.x, target.y, target.z))
+            {
+                Vehicles.EscapeStrandedForSim(simId,
+                    PresentationApi.ServerSimStanding(simId.Value) || !PresentationApi.ServerSimOnObject(simId.Value));
+            }
             // How far this copy is from the server's Sim at this point of the timeline, for every copy (CopyLag).
             Vector3 off = sim.Position - target;
             off.y = 0f;
@@ -190,6 +281,12 @@ namespace SimsOnline.Presentation
             if (!sMirrorTargets.TryGetValue(simId.Value, out pending))
             {
                 pending = new MirrorTarget();
+                DateTime settled;
+                if (sJoinSettledUtc.TryGetValue(simId.Value, out settled))
+                {
+                    pending.JoinSettledUtc = settled;
+                    pending.JoinSeenUtc = settled;
+                }
                 sMirrorTargets[simId.Value] = pending;
             }
 
@@ -253,6 +350,12 @@ namespace SimsOnline.Presentation
                 PresentationApi.LocalContext = postureContext;
                 sStreamPositionPostureSnaps++;
                 sLastPostureSnap = (sim.FullName ?? "?").Replace(' ', '_') + ":" + distance.ToString("F2", c) + "m";
+                return true;
+            }
+
+            if (TryApplyVehicleDismount(simId.Value, sim, pending,
+                PresentationApi.ServerSimOnObject(simId.Value), PresentationApi.ServerSimStanding(simId.Value), UtcMs()))
+            {
                 return true;
             }
 
@@ -606,6 +709,8 @@ namespace SimsOnline.Presentation
         }
 
         private static readonly Dictionary<ulong, MirrorTarget> sMirrorTargets = new Dictionary<ulong, MirrorTarget>();
+        private static readonly Dictionary<ulong, DateTime> sJoinSettledUtc = new Dictionary<ulong, DateTime>();
+        private static readonly VehicleDismountTracker sVehicleDismounts = new VehicleDismountTracker();
         private static TimeSpan MirrorSettle { get { return Tunables.Seconds("mirror.settle", 1.5); } }
         private static float MirrorCopyStill { get { return Tunables.Get("mirror.copy-still", 0.05f); } }
         private static long sFacingsSettled;
@@ -697,12 +802,14 @@ namespace SimsOnline.Presentation
             }
 
             DateTime now = DateTime.UtcNow;
+            long nowMs = now.Ticks / TimeSpan.TicksPerMillisecond;
             List<ulong> gone = null;
             foreach (KeyValuePair<ulong, MirrorTarget> pair in sMirrorTargets)
             {
                 if (Vehicles.HoldsPosition(pair.Key))
                 {
                     (gone = gone ?? new List<ulong>()).Add(pair.Key);
+                    sVehicleDismounts.OnVehicleHold(pair.Key);
                     continue;
                 }
 
@@ -713,6 +820,15 @@ namespace SimsOnline.Presentation
                     if (sim == null || sim.HasBeenDestroyed)
                     {
                         (gone = gone ?? new List<ulong>()).Add(pair.Key);
+                        continue;
+                    }
+
+                    bool onObject = PresentationApi.ServerSimOnObject(pair.Key);
+                    bool serverStanding = PresentationApi.ServerSimStanding(pair.Key);
+                    Vehicles.EscapeStrandedForSim(sim.ObjectId, serverStanding || !onObject);
+
+                    if (TryApplyVehicleDismount(pair.Key, sim, pending, onObject, serverStanding, nowMs))
+                    {
                         continue;
                     }
 
@@ -739,7 +855,6 @@ namespace SimsOnline.Presentation
                     bool facingOff = pending.HasForward && FacingCos(forward, pending.Forward) < FacingApplyCos;
                     bool joinDue = joined > pending.JoinSettledUtc;
                     bool joinPlayed = ticks - pending.JoinSeenTicks >= MirrorJoinTicks;
-                    bool onObject = PresentationApi.ServerSimOnObject(pair.Key);
                     bool onSeat = onObject && PresentationApi.ServerSimOnSeat(pair.Key);
                     bool joinReady = JoinSettlePlan.ShouldSettle(joinDue, joinPlayed, onObject && !onSeat,
                         placeOff || facingOff, now - pending.CopyMovedUtc, now - pending.ServerMovedUtc,
@@ -749,7 +864,7 @@ namespace SimsOnline.Presentation
                         // The join history played out with the copy in place: nothing for the join settle to do.
                         if (joinReady)
                         {
-                            pending.JoinSettledUtc = joined;
+                            MarkJoinSettled(pair.Key, pending, joined);
                             sJoinInPlace++;
                         }
 
@@ -793,7 +908,7 @@ namespace SimsOnline.Presentation
                             continue;
                         }
 
-                        pending.JoinSettledUtc = joined;
+                        MarkJoinSettled(pair.Key, pending, joined);
                         if (onObject)
                         {
                             if (!JoinSettleSeats && onSeat)
@@ -835,33 +950,7 @@ namespace SimsOnline.Presentation
                         continue;
                     }
 
-                    string context = PresentationApi.LocalContext;
-                    try
-                    {
-                        if (placeOff)
-                        {
-                            PresentationApi.RepairOrphanedSocializingPosture(sim);
-                            PresentationApi.LocalContext = "mirror Pz";
-                            sim.SetPosition(pending.Position);
-                            sStreamPositionApplies++;
-                        }
-
-                        if (facingOff)
-                        {
-                            PresentationApi.LocalContext = "facing settle";
-                            sim.SetForward(pending.Forward);
-                            sStreamFacings++;
-                            sFacingsSettled++;
-                        }
-                    }
-                    finally
-                    {
-                        PresentationApi.LocalContext = context;
-                    }
-
-                    pending.CopyPosition = sim.Position;
-                    pending.CopyForward = sim.ForwardVector;
-                    pending.CopyMovedUtc = now;
+                    ApplyPlacementAndFacing(pair.Key, sim, pending, placeOff, facingOff);
                 }
                 catch (Exception)
                 {
@@ -987,6 +1076,8 @@ namespace SimsOnline.Presentation
             public bool ServerEnded;
             public DateTime ServerEndedUtc;
             public Vector3 ServerEnd;
+            public bool HasServerEndForward;
+            public Vector3 ServerEndForward;
             public string ServerEndBy = "";  // Rx's by: stop, inactive, arrived
             public long SnapDueMs;           // the walk-end snap waits until then (walk.stop-snap-defer-ms); 0 = none waits
             public ulong DestObject;   // the server's route destination object and slot (Rs), 0 when it routed to a point
@@ -1059,6 +1150,7 @@ namespace SimsOnline.Presentation
         internal static void TakeVehicleOwnership(ulong localSim)
         {
             sMirrorTargets.Remove(localSim);
+            sVehicleDismounts.OnVehicleHold(localSim);
             ClientRoute entry;
             if (sClientRoutes.TryGetValue(localSim, out entry))
             {
@@ -1077,6 +1169,7 @@ namespace SimsOnline.Presentation
 
         internal static void ReleaseVehicleOwnership(ulong localSim)
         {
+            sVehicleDismounts.OnVehicleRelease(localSim, UtcMs());
             string[] pending;
             if (sVehiclePendingRoutes.TryGetValue(localSim, out pending))
             {
@@ -1258,6 +1351,8 @@ namespace SimsOnline.Presentation
             }
 
             entry.ServerEnded = false;
+            entry.HasServerEndForward = false;
+            entry.ServerEndForward = Vector3.Zero;
             entry.HaltPending = false;
             entry.HaltOffset = -1L;
             entry.Legs = 0;
@@ -1332,6 +1427,8 @@ namespace SimsOnline.Presentation
             entry.ServerEnded = true;
             entry.ServerEndedUtc = now;
             entry.ServerEnd = goal;
+            entry.HasServerEndForward = false;
+            entry.ServerEndForward = Vector3.Zero;
             entry.ServerEndBy = "";
             entry.SnapDueMs = 0L; // the copy's own walk to the server's place takes over
             entry.FollowForward = 0f;
@@ -1980,6 +2077,21 @@ namespace SimsOnline.Presentation
 
             CultureInfo c = CultureInfo.InvariantCulture;
             entry.ServerEnd = f.Length > 5 ? new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c)) : entry.Goal;
+            entry.HasServerEndForward = false;
+            if (f[1] == "Rx" && f.Length > 9)
+            {
+                float fx;
+                float fz;
+                if (float.TryParse(f[8], NumberStyles.Float, c, out fx)
+                    && float.TryParse(f[9], NumberStyles.Float, c, out fz)
+                    && !float.IsNaN(fx) && !float.IsInfinity(fx)
+                    && !float.IsNaN(fz) && !float.IsInfinity(fz)
+                    && fx * fx + fz * fz > 0.01f)
+                {
+                    entry.ServerEndForward = new Vector3(fx, 0f, fz);
+                    entry.HasServerEndForward = true;
+                }
+            }
             entry.ServerEnded = true;
             entry.ServerEndedUtc = DateTime.UtcNow;
             long serverEndMs;
@@ -2380,8 +2492,13 @@ namespace SimsOnline.Presentation
             try
             {
                 Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
-                float off = sim != null ? (sim.Position - target).Length() : 0f;
-                if (sim != null && off > ClientRouteSnapDistance)
+                if (sim == null)
+                {
+                    return;
+                }
+
+                float off = (sim.Position - target).Length();
+                if (off > ClientRouteSnapDistance)
                 {
                     double defer = StopSnapDeferMs;
                     if (!due && defer > 0.0 && entry.ServerEndBy == "stop" && off <= StopSnapDeferMost)
@@ -2405,6 +2522,57 @@ namespace SimsOnline.Presentation
                     sRoutesSnaps++;
                     CultureInfo ic = CultureInfo.InvariantCulture;
                     sLastSnap = DateTime.UtcNow.ToString("HH:mm:ss", ic) + "/" + id.ToString(ic) + "/" + off.ToString("0.00", ic) + "m";
+                }
+
+                MirrorTarget pending;
+                sMirrorTargets.TryGetValue(id, out pending);
+                Vector3 turnForward = (pending != null && pending.HasForward) ? pending.Forward : entry.Facing;
+                if (VehicleTravel.ShouldApplyTurnOnlyFallback(
+                    entry.TurnOnly, Vehicles.HoldsPosition(id), PresentationApi.ServerSimOnObject(id),
+                    sim.ForwardVector.x, sim.ForwardVector.z, turnForward.x, turnForward.z, FacingApplyCos))
+                {
+                    ApplyFacing(sim, turnForward);
+                    if (pending != null)
+                    {
+                        pending.CopyPosition = sim.Position;
+                        pending.CopyForward = sim.ForwardVector;
+                        pending.CopyMovedUtc = DateTime.UtcNow;
+                    }
+
+                    return;
+                }
+
+                long nowMs = UtcMs();
+                if (sVehicleDismounts.ShouldApplyNow(id, Vehicles.HoldsPosition(id), false, false,
+                    PresentationApi.ServerSimOnObject(id), PresentationApi.ServerSimStanding(id), nowMs))
+                {
+                    Vector3 desiredForward = Vector3.Zero;
+                    bool hasForward = false;
+                    if (pending != null && pending.HasForward)
+                    {
+                        desiredForward = pending.Forward;
+                        hasForward = true;
+                    }
+                    else if (entry.HasServerEndForward)
+                    {
+                        desiredForward = entry.ServerEndForward;
+                        hasForward = true;
+                    }
+
+                    if (hasForward && VehicleTravel.NeedsFacingCorrection(
+                        sim.ForwardVector.x, sim.ForwardVector.z, desiredForward.x, desiredForward.z, FacingApplyCos))
+                    {
+                        ApplyFacing(sim, desiredForward);
+                    }
+
+                    if (pending != null)
+                    {
+                        pending.CopyPosition = sim.Position;
+                        pending.CopyForward = sim.ForwardVector;
+                        pending.CopyMovedUtc = DateTime.UtcNow;
+                    }
+
+                    sVehicleDismounts.MarkApplied(id, nowMs);
                 }
             }
             catch (Exception)

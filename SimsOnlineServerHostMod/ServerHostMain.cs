@@ -5882,6 +5882,96 @@ namespace SimsOnlineServerHost
         // spawned at runtime: object identity,).
         private static long sReplayPropsUnresolved;
 
+        private static bool IsOutOfWorldVec(Vector3 p)
+        {
+            return VehicleTravel.IsOutOfWorldPosition(p.x, p.y, p.z);
+        }
+
+        private static bool IsParentVehicle(GameObject parentObj)
+        {
+            return parentObj is PresentationObject || parentObj is Sims3.Gameplay.Objects.Vehicles.Vehicle;
+        }
+
+        private static bool CanAttachSimToParent(ObjectGuid parent)
+        {
+            GameObject parentObj = parent.ObjectFromId<GameObject>();
+            bool parentValid = Sims3.SimIFace.Objects.IsValid(parent) && parentObj != null && !parentObj.HasBeenDestroyed;
+            bool parentOutOfWorld = parentValid && IsOutOfWorldVec(parentObj.Position);
+            bool parentHidden = parentValid && World.ObjectGetHiddenFlags(parent) != 0u;
+            return VehicleTravel.CanAttachSimToParent(parentValid, parentOutOfWorld, parentHidden, IsParentVehicle(parentObj));
+        }
+
+        internal static void DetachSimsFromParent(ObjectGuid parent, bool onlyIfBadOrStanding)
+        {
+            if (!parent.IsValid || !Sims3.SimIFace.Objects.IsValid(parent))
+            {
+                return;
+            }
+
+            try
+            {
+                Slot[] slots = Slots.GetContainmentSlotNames(parent);
+                if (slots == null || slots.Length == 0)
+                {
+                    return;
+                }
+
+                GameObject parentObj = parent.ObjectFromId<GameObject>();
+                bool parentIsVehicle = IsParentVehicle(parentObj);
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    ObjectGuid child = Slots.GetContainedObject(parent, (uint)slots[i]);
+                    if (!child.IsValid)
+                    {
+                        continue;
+                    }
+
+                    Sim sim = child.ObjectFromId<Sim>();
+                    if (sim == null || sim.HasBeenDestroyed)
+                    {
+                        continue;
+                    }
+
+                    if (!onlyIfBadOrStanding || VehicleTravel.ShouldDetachChildSimOnParentHide(
+                        parentIsVehicle, ServerSimIsStanding(sim.ObjectId.Value), ServerSimInContainerPosture(sim.ObjectId.Value)))
+                    {
+                        Slots.DetachFromSlot(sim.ObjectId);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void DetachStrandedSimParent(ObjectGuid simId, Sim sim, bool serverStandingOrReleased)
+        {
+            try
+            {
+                ObjectGuid parent = Slots.GetParentId(simId);
+                if (!parent.IsValid)
+                {
+                    return;
+                }
+
+                GameObject parentObj = parent.ObjectFromId<GameObject>();
+                bool parentValid = Sims3.SimIFace.Objects.IsValid(parent) && parentObj != null && !parentObj.HasBeenDestroyed;
+                bool parentOutOfWorld = parentValid && IsOutOfWorldVec(parentObj.Position);
+                bool simOutOfWorld = sim != null && IsOutOfWorldVec(sim.Position);
+                bool parentHidden = parentValid && World.ObjectGetHiddenFlags(parent) != 0u;
+                if (VehicleTravel.IsStrandedParent(true, parentValid, parentOutOfWorld, simOutOfWorld,
+                    parentHidden, IsParentVehicle(parentObj), serverStandingOrReleased, false))
+                {
+                    Slots.DetachFromSlot(simId);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
         private static bool ReplayProp(string[] f, string kind)
         {
             CultureInfo c = CultureInfo.InvariantCulture;
@@ -5899,12 +5989,22 @@ namespace SimsOnlineServerHost
 
             if (kind == "H")
             {
-                World.ObjectSetHiddenFlags(obj, uint.Parse(f[3], c));
+                uint flags = uint.Parse(f[3], c);
+                World.ObjectSetHiddenFlags(obj, flags);
+                if (flags != 0u)
+                {
+                    DetachSimsFromParent(obj, true);
+                }
                 return true;
             }
 
             ObjectGuid parent = ReplayObject(ulong.Parse(f[3], c));
             if (!parent.IsValid)
+            {
+                return false;
+            }
+
+            if (obj.ObjectFromId<Sim>() != null && !CanAttachSimToParent(parent))
             {
                 return false;
             }
@@ -6199,6 +6299,17 @@ namespace SimsOnlineServerHost
                     return true; // in a hand on this client: the hand check (Hd) takes it out first
                 }
 
+                GameObject parentObj = parent.ObjectFromId<GameObject>();
+                if (!Sims3.SimIFace.Objects.IsValid(parent) || parentObj == null || parentObj.HasBeenDestroyed)
+                {
+                    return false;
+                }
+
+                if (obj.ObjectFromId<Sim>() != null && !CanAttachSimToParent(parent))
+                {
+                    return false;
+                }
+
                 Slots.DetachFromSlot(obj);
                 bool ok = (int)Slots.AttachToSlot(obj, parent, slot, false, false) == 0;
                 if (ok)
@@ -6292,7 +6403,7 @@ namespace SimsOnlineServerHost
                         continue;
                     }
 
-                    VehicleRecorder.Observe(sim);
+                    bool vehicleReleased = VehicleRecorder.Observe(sim);
                     string posture = sim.Posture == null ? "-" : sim.Posture.GetType().Name;
                     ulong container = 0uL;
                     int sacsPosture = 0;
@@ -6420,7 +6531,7 @@ namespace SimsOnlineServerHost
                     Vector3 forward = sim.ForwardVector;
                     Vector3 last;
                     Vector3 lastForward;
-                    if (!resend && sStreamPositions.TryGetValue(id, out last) && (position - last).Length() < PositionStep
+                    if (!resend && !vehicleReleased && sStreamPositions.TryGetValue(id, out last) && (position - last).Length() < PositionStep
                         && sStreamForwards.TryGetValue(id, out lastForward) && FacingCos(forward, lastForward) >= ForwardStepCos)
                     {
                         continue;
@@ -6592,12 +6703,18 @@ namespace SimsOnlineServerHost
                 }
             }
 
+            Sim sim = simId.ObjectFromId<Sim>();
+            if (sim != null)
+            {
+                bool releasedOrStanding = (PresentationModules.WalkState(simId.Value) & PresentationModules.WalkHoldsPlace) == 0;
+                DetachStrandedSimParent(simId, sim, posture == "StandingPosture" && releasedOrStanding);
+            }
+
             if (posture != "StandingPosture")
             {
                 return true;
             }
 
-            Sim sim = simId.ObjectFromId<Sim>();
             if (sim == null)
             {
                 return false;
@@ -10556,6 +10673,7 @@ namespace SimsOnlineServerHost
 
             try
             {
+                DetachSimsFromParent(copyId, false);
                 GameObject copy = copyId.ObjectFromId<GameObject>();
                 if (copy != null)
                 {

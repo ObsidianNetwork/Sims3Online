@@ -33,11 +33,13 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, Moving> sVehicles = new Dictionary<ulong, Moving>();
         private static readonly CultureInfo C = CultureInfo.InvariantCulture;
 
-        internal static void Observe(Sim sim)
+        // Returns true when a dismount ("release") line was emitted so PublishPositions emits
+        // an authoritative standing Pz right after the vehicle release.
+        internal static bool Observe(Sim sim)
         {
             if (!SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn || sim == null)
             {
-                return;
+                return false;
             }
 
             try
@@ -52,7 +54,7 @@ namespace SimsOnlineServerHost
                 sRides.TryGetValue(sim.ObjectId.Value, out previous);
                 if (vehicle == null && !entering && previous == null)
                 {
-                    return;
+                    return false;
                 }
 
                 Ride next = new Ride();
@@ -68,7 +70,7 @@ namespace SimsOnlineServerHost
                 if (previous != null && previous.Vehicle == next.Vehicle && previous.Seat == next.Seat
                     && previous.Phase == next.Phase)
                 {
-                    return;
+                    return false;
                 }
 
                 string line = "Vh|" + sim.ObjectId.Value.ToString(C) + "|" + next.Vehicle.ToString(C)
@@ -78,6 +80,7 @@ namespace SimsOnlineServerHost
                 {
                     sRides.Remove(sim.ObjectId.Value);
                     BoundaryState.ForgetKey("Vh|" + sim.ObjectId.Value.ToString(C));
+                    return true;
                 }
                 else
                 {
@@ -95,6 +98,8 @@ namespace SimsOnlineServerHost
             {
                 SwallowedErrors.Note();
             }
+
+            return false;
         }
 
         internal static void Start(Sims3.SimIFace.Route route)

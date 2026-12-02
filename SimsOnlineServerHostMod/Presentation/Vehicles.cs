@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.Objects.Vehicles;
 using Sims3.SimIFace;
 using SimsOnlineServerHost;
 
@@ -37,6 +38,86 @@ namespace SimsOnline.Presentation
             return false;
         }
 
+        private static bool IsOutOfWorld(Vector3 p)
+        {
+            return VehicleTravel.IsOutOfWorldPosition(p.x, p.y, p.z);
+        }
+
+        private static bool IsVehicleReady(ObjectGuid localVehicle, out GameObject vehicleObj)
+        {
+            vehicleObj = null;
+            if (!localVehicle.IsValid || !Sims3.SimIFace.Objects.IsValid(localVehicle))
+            {
+                return false;
+            }
+
+            vehicleObj = localVehicle.ObjectFromId<GameObject>();
+            if (vehicleObj == null || vehicleObj.HasBeenDestroyed)
+            {
+                return false;
+            }
+
+            return !IsOutOfWorld(vehicleObj.Position) && World.ObjectGetHiddenFlags(localVehicle) == 0u;
+        }
+
+        internal static bool EscapeStrandedForSim(ObjectGuid localSim, bool serverStandingOrReleased)
+        {
+            return EscapeStrandedParent(localSim, ObjectGuid.InvalidObjectGuid, serverStandingOrReleased);
+        }
+
+        private static bool EscapeStrandedParent(ObjectGuid localSim, ObjectGuid releasedVehicle, bool serverStandingOrReleased)
+        {
+            if (!localSim.IsValid)
+            {
+                return false;
+            }
+
+            ObjectGuid parent = Slots.GetParentId(localSim);
+            if (!parent.IsValid)
+            {
+                return false;
+            }
+
+            Sim sim = localSim.ObjectFromId<Sim>();
+            GameObject parentObj = parent.ObjectFromId<GameObject>();
+            bool parentValid = Sims3.SimIFace.Objects.IsValid(parent) && parentObj != null && !parentObj.HasBeenDestroyed;
+            bool parentOutOfWorld = parentValid && IsOutOfWorld(parentObj.Position);
+            bool simOutOfWorld = sim != null && IsOutOfWorld(sim.Position);
+            bool parentHidden = parentValid && World.ObjectGetHiddenFlags(parent) != 0u;
+            bool parentIsVehicle = parentObj is PresentationObject || parentObj is Vehicle;
+            bool matchesReleased = releasedVehicle.IsValid && parent == releasedVehicle;
+
+            if (!VehicleTravel.IsStrandedParent(true, parentValid, parentOutOfWorld, simOutOfWorld,
+                parentHidden, parentIsVehicle, serverStandingOrReleased, matchesReleased))
+            {
+                return false;
+            }
+
+            Slots.DetachFromSlot(localSim);
+            ForgetAttached(localSim, parent);
+            return true;
+        }
+
+        private static void ForgetAttached(ObjectGuid localSim, ObjectGuid parent)
+        {
+            List<ulong> removeKeys = null;
+            foreach (KeyValuePair<ulong, Attachment> pair in sAttached)
+            {
+                if (pair.Value.Sim == localSim && (!parent.IsValid || pair.Value.Vehicle == parent))
+                {
+                    (removeKeys = removeKeys ?? new List<ulong>()).Add(pair.Key);
+                }
+            }
+
+            if (removeKeys != null)
+            {
+                for (int i = 0; i < removeKeys.Count; i++)
+                {
+                    sAttached.Remove(removeKeys[i]);
+                }
+            }
+        }
+
         internal static bool Replay(string[] fields)
         {
             if (!sTravel.Apply(fields))
@@ -69,6 +150,59 @@ namespace SimsOnline.Presentation
             }
         }
 
+        private static long UtcMs()
+        {
+            return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        }
+
+        internal static bool ReleaseIfStale(ulong localSim)
+        {
+            long nowMs = UtcMs();
+            bool serverStanding = PresentationApi.ServerSimStanding(localSim);
+            List<VehicleTravel.Rider> released = null;
+            foreach (VehicleTravel.Rider rider in sTravel.Riders)
+            {
+                if (rider.Phase != "ride")
+                {
+                    continue;
+                }
+
+                ObjectGuid simObj = PresentationApi.ReplayObject(rider.Sim);
+                if (!simObj.IsValid || simObj.Value != localSim)
+                {
+                    continue;
+                }
+
+                ObjectGuid vehObj = PresentationApi.ReplayObject(rider.Vehicle);
+                if (sTravel.ObserveRideState(rider.Sim, vehObj.IsValid, serverStanding, nowMs))
+                {
+                    (released = released ?? new List<VehicleTravel.Rider>()).Add(rider);
+                }
+            }
+
+            if (released == null)
+            {
+                return false;
+            }
+
+            ObjectGuid simGuid = new ObjectGuid(localSim);
+            for (int i = 0; i < released.Count; i++)
+            {
+                VehicleTravel.Rider r = released[i];
+                Attachment old;
+                if (sAttached.TryGetValue(r.Sim, out old))
+                {
+                    Detach(old);
+                    sAttached.Remove(r.Sim);
+                }
+
+                EscapeStrandedParent(simGuid, PresentationApi.ReplayObject(r.Vehicle), true);
+            }
+
+            Walks.ReleaseVehicleOwnership(localSim);
+            return true;
+        }
+
         internal static void Tick()
         {
             try
@@ -84,7 +218,10 @@ namespace SimsOnline.Presentation
                     }
 
                     VehicleTravel.Pose p = pair.Value;
-                    vehicle.SetPosition(new Vector3(p.X, p.Y, p.Z));
+                    if (!IsOutOfWorld(new Vector3(p.X, p.Y, p.Z)))
+                    {
+                        vehicle.SetPosition(new Vector3(p.X, p.Y, p.Z));
+                    }
                     if (p.ForwardX * p.ForwardX + p.ForwardZ * p.ForwardZ > 0f)
                     {
                         vehicle.SetForward(new Vector3(p.ForwardX, 0f, p.ForwardZ));
@@ -93,17 +230,25 @@ namespace SimsOnline.Presentation
                     sApplied[pair.Key] = p;
                 }
 
+                long nowMs = UtcMs();
                 foreach (VehicleTravel.Rider rider in sTravel.Riders)
                 {
                     Attachment old;
                     sAttached.TryGetValue(rider.Sim, out old);
                     ObjectGuid localSim = PresentationApi.ReplayObject(rider.Sim);
+                    ObjectGuid localVehicle = PresentationApi.ReplayObject(rider.Vehicle);
+                    bool releasedStale = false;
+                    if (rider.Phase == "ride")
+                    {
+                        bool serverStanding = localSim.IsValid && PresentationApi.ServerSimStanding(localSim.Value);
+                        releasedStale = sTravel.ObserveRideState(rider.Sim, localVehicle.IsValid, serverStanding, nowMs);
+                    }
+
                     if (rider.Phase != "release" && localSim.IsValid)
                     {
                         PresentationApi.MarkStreamPositioned(localSim.Value);
                     }
 
-                    ObjectGuid localVehicle = PresentationApi.ReplayObject(rider.Vehicle);
                     if (old != null && (rider.Phase != "ride" || old.Sim != localSim
                         || old.Vehicle != localVehicle || old.Seat != rider.Seat))
                     {
@@ -112,23 +257,54 @@ namespace SimsOnline.Presentation
                         old = null;
                     }
 
+                    if (releasedStale && localSim.IsValid)
+                    {
+                        Walks.ReleaseVehicleOwnership(localSim.Value);
+                    }
+
+                    // Escape copies attached via an earlier raw T or missed U when the ride ends or enters,
+                    // even if the vehicle object was destroyed/hidden or moved out of world (-20000).
+                    if (rider.Phase == "release" && localSim.IsValid)
+                    {
+                        EscapeStrandedParent(localSim, localVehicle, true);
+                        continue;
+                    }
+
                     if (rider.Phase != "ride" || !localSim.IsValid || !localVehicle.IsValid)
                     {
                         continue;
                     }
 
                     Sim sim = localSim.ObjectFromId<Sim>();
-                    if (sim == null || localVehicle.ObjectFromId<GameObject>() == null)
+                    GameObject vehicleObj;
+                    if (sim == null || !IsVehicleReady(localVehicle, out vehicleObj))
                     {
+                        if (old != null)
+                        {
+                            Detach(old);
+                            sAttached.Remove(rider.Sim);
+                        }
+                        EscapeStrandedParent(localSim, ObjectGuid.InvalidObjectGuid, false);
+                        if (Slots.GetParentId(localSim) == localVehicle)
+                        {
+                            Slots.DetachFromSlot(localSim);
+                        }
                         continue;
                     }
 
-                    // A pre-existing streamed slot attachment is also ours to release, but a
-                    // different parent is not: leave it for the authoritative U/T boundary lines.
+                    // A pre-existing streamed slot attachment is also ours to release, and a stranded
+                    // parent (missing, -20000, or hidden vehicle) must not block the ride or trap the copy.
                     ObjectGuid parent = Slots.GetParentId(localSim);
                     if (parent.IsValid && parent != localVehicle)
                     {
-                        continue;
+                        if (EscapeStrandedParent(localSim, ObjectGuid.InvalidObjectGuid, false))
+                        {
+                            parent = Slots.GetParentId(localSim);
+                        }
+                        if (parent.IsValid && parent != localVehicle)
+                        {
+                            continue;
+                        }
                     }
 
                     if (parent != localVehicle

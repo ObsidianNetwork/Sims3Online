@@ -260,7 +260,35 @@ namespace SimsOnlineServerHost
                     args[i + 1] = Parse(f[4 + i], codes[i], ps[i + 1].ParameterType, alias);
                 }
 
+                bool checkedOutOfWorld = false;
+                if ((name == "SetPosition" || name == "ObjectSetPosition") && args.Length >= 2 && args[1] is Vector3)
+                {
+                    checkedOutOfWorld = true;
+                    Vector3 targetPos = (Vector3)args[1];
+                    if (VehicleTravel.IsOutOfWorldPosition(targetPos.x, targetPos.y, targetPos.z))
+                    {
+                        ServerHostMain.DetachSimsFromParent(obj, false);
+                    }
+                }
+                else if (name == "SetTransform" && args.Length >= 2 && args[1] is Matrix44)
+                {
+                    checkedOutOfWorld = true;
+                    Matrix44 targetMat = (Matrix44)args[1];
+                    if (VehicleTravel.IsOutOfWorldPosition(targetMat.pos.x, targetMat.pos.y, targetMat.pos.z))
+                    {
+                        ServerHostMain.DetachSimsFromParent(obj, false);
+                    }
+                }
+
                 method.Invoke(target.Instance, args);
+                if (!checkedOutOfWorld && IsPlacement(name) && Sims3.SimIFace.Objects.IsValid(obj))
+                {
+                    Vector3 placed = Sims3.SimIFace.Objects.GetPosition(obj);
+                    if (VehicleTravel.IsOutOfWorldPosition(placed.x, placed.y, placed.z))
+                    {
+                        ServerHostMain.DetachSimsFromParent(obj, false);
+                    }
+                }
                 target.Applied++;
                 if (!IsPlacement(name))
                 {
