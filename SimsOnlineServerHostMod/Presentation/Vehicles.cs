@@ -65,6 +65,16 @@ namespace SimsOnline.Presentation
             return EscapeStrandedParent(localSim, ObjectGuid.InvalidObjectGuid, serverStandingOrReleased);
         }
 
+        private static bool DetachSimFromSlot(ObjectGuid simObj)
+        {
+            bool detached = Slots.DetachFromSlot(simObj);
+            if (detached && simObj.ObjectFromId<Sim>() != null)
+            {
+                World.AddObjectToScene(simObj);
+            }
+            return detached;
+        }
+
         private static bool EscapeStrandedParent(ObjectGuid localSim, ObjectGuid releasedVehicle, bool serverStandingOrReleased)
         {
             if (!localSim.IsValid)
@@ -85,15 +95,17 @@ namespace SimsOnline.Presentation
             bool simOutOfWorld = sim != null && IsOutOfWorld(sim.Position);
             bool parentHidden = parentValid && World.ObjectGetHiddenFlags(parent) != 0u;
             bool parentIsVehicle = parentObj is PresentationObject || parentObj is Vehicle;
+            bool parentIsSim = parentObj is Sim;
+            bool serverOnObject = PresentationApi.ServerSimOnObject(localSim.Value);
             bool matchesReleased = releasedVehicle.IsValid && parent == releasedVehicle;
 
             if (!VehicleTravel.IsStrandedParent(true, parentValid, parentOutOfWorld, simOutOfWorld,
-                parentHidden, parentIsVehicle, serverStandingOrReleased, matchesReleased))
+                parentHidden, parentIsVehicle, serverStandingOrReleased, matchesReleased, parentIsSim, serverOnObject))
             {
                 return false;
             }
 
-            Slots.DetachFromSlot(localSim);
+            DetachSimFromSlot(localSim);
             ForgetAttached(localSim, parent);
             return true;
         }
@@ -146,7 +158,7 @@ namespace SimsOnline.Presentation
         {
             if (Slots.GetParentId(attachment.Sim) == attachment.Vehicle)
             {
-                Slots.DetachFromSlot(attachment.Sim);
+                DetachSimFromSlot(attachment.Sim);
             }
         }
 
@@ -162,7 +174,7 @@ namespace SimsOnline.Presentation
             List<VehicleTravel.Rider> released = null;
             foreach (VehicleTravel.Rider rider in sTravel.Riders)
             {
-                if (rider.Phase != "ride")
+                if (rider.Phase != "ride" && rider.Phase != "enter")
                 {
                     continue;
                 }
@@ -173,7 +185,9 @@ namespace SimsOnline.Presentation
                     continue;
                 }
 
-                ObjectGuid vehObj = PresentationApi.ReplayObject(rider.Vehicle);
+                ObjectGuid vehObj = rider.Vehicle == 0uL
+                    ? ObjectGuid.InvalidObjectGuid
+                    : PresentationApi.ReplayObject(rider.Vehicle);
                 if (sTravel.ObserveRideState(rider.Sim, vehObj.IsValid, serverStanding, nowMs))
                 {
                     (released = released ?? new List<VehicleTravel.Rider>()).Add(rider);
@@ -205,14 +219,15 @@ namespace SimsOnline.Presentation
 
         internal static void Tick()
         {
-            try
+            // Move the parent before attaching its passengers; late-join Vh may precede Vp.
+            foreach (KeyValuePair<ulong, VehicleTravel.Pose> pair in sTravel.Poses)
             {
-                // Move the parent before attaching its passengers; late-join Vh may precede Vp.
-                foreach (KeyValuePair<ulong, VehicleTravel.Pose> pair in sTravel.Poses)
+                try
                 {
                     GameObject vehicle = PresentationApi.ReplayObject(pair.Key).ObjectFromId<GameObject>();
                     VehicleTravel.Pose applied;
-                    if (vehicle == null || (sApplied.TryGetValue(pair.Key, out applied) && ReferenceEquals(applied, pair.Value)))
+                    if (vehicle == null || vehicle.HasBeenDestroyed
+                        || (sApplied.TryGetValue(pair.Key, out applied) && ReferenceEquals(applied, pair.Value)))
                     {
                         continue;
                     }
@@ -229,16 +244,25 @@ namespace SimsOnline.Presentation
 
                     sApplied[pair.Key] = p;
                 }
+                catch (Exception)
+                {
+                    sErrors++;
+                }
+            }
 
-                long nowMs = UtcMs();
-                foreach (VehicleTravel.Rider rider in sTravel.Riders)
+            long nowMs = UtcMs();
+            foreach (VehicleTravel.Rider rider in sTravel.Riders)
+            {
+                try
                 {
                     Attachment old;
                     sAttached.TryGetValue(rider.Sim, out old);
                     ObjectGuid localSim = PresentationApi.ReplayObject(rider.Sim);
-                    ObjectGuid localVehicle = PresentationApi.ReplayObject(rider.Vehicle);
+                    ObjectGuid localVehicle = rider.Vehicle == 0uL
+                        ? ObjectGuid.InvalidObjectGuid
+                        : PresentationApi.ReplayObject(rider.Vehicle);
                     bool releasedStale = false;
-                    if (rider.Phase == "ride")
+                    if (rider.Phase == "ride" || rider.Phase == "enter")
                     {
                         bool serverStanding = localSim.IsValid && PresentationApi.ServerSimStanding(localSim.Value);
                         releasedStale = sTravel.ObserveRideState(rider.Sim, localVehicle.IsValid, serverStanding, nowMs);
@@ -287,7 +311,7 @@ namespace SimsOnline.Presentation
                         EscapeStrandedParent(localSim, ObjectGuid.InvalidObjectGuid, false);
                         if (Slots.GetParentId(localSim) == localVehicle)
                         {
-                            Slots.DetachFromSlot(localSim);
+                            DetachSimFromSlot(localSim);
                         }
                         continue;
                     }
@@ -307,7 +331,15 @@ namespace SimsOnline.Presentation
                         }
                     }
 
-                    if (parent != localVehicle
+                    // Do not race RouteSlotCoordinator's pending T fence or an active native route run
+                    // while boarding; attaching here before T replays causes first-slot-apply-failed fault.
+                    bool alreadyOnVehicle = parent == localVehicle;
+                    if (VehicleTravel.ShouldDeferVehicleSlotAttach(alreadyOnVehicle, Walks.HasPendingAttachment(localSim.Value)))
+                    {
+                        continue;
+                    }
+
+                    if (!alreadyOnVehicle
                         && (int)Slots.AttachToSlot(localSim, localVehicle, rider.Seat, true, false) != 0)
                     {
                         continue;
@@ -319,10 +351,10 @@ namespace SimsOnline.Presentation
                     next.Seat = rider.Seat;
                     sAttached[rider.Sim] = next;
                 }
-            }
-            catch (Exception)
-            {
-                sErrors++;
+                catch (Exception)
+                {
+                    sErrors++;
+                }
             }
         }
 

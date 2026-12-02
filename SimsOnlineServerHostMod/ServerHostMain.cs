@@ -1671,7 +1671,10 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
-                sim.SetPosition(new Vector3(x, y, z));
+                Vector3 mergeTarget = new Vector3(x, y, z);
+                PromoteSimAndLotDetail(sim, mergeTarget);
+                sim.SetPosition(mergeTarget);
+                PromoteSimAndLotDetail(sim, mergeTarget);
                 applied++;
             }
 
@@ -7063,13 +7066,84 @@ namespace SimsOnlineServerHost
             }
         }
 
+        private static void PromoteSimAndLotDetail(Sim sim, Vector3 targetPos)
+        {
+            if (sim == null || sim.HasBeenDestroyed)
+            {
+                return;
+            }
+
+            try
+            {
+                ulong currentLotId = sim.LotCurrent != null ? sim.LotCurrent.LotId : 0uL;
+                ulong targetLotId = 0uL;
+                if (!IsOutOfWorldVec(targetPos))
+                {
+                    LotLocation targetLoc = LotLocation.Invalid;
+                    targetLotId = World.GetLotLocation(targetPos, ref targetLoc);
+                }
+
+                bool lowLod = sim.Autonomy != null && !sim.Autonomy.GetCachedHighLODValue;
+                if (!VehicleTravel.ShouldPromoteLotDetail(currentLotId, targetLotId, lowLod))
+                {
+                    return;
+                }
+
+                if (VehicleTravel.IsRealLotId(currentLotId))
+                {
+                    World.LotSetDetailPriority(currentLotId, LotDetailPriority.PlayerSim);
+                }
+
+                if (VehicleTravel.IsRealLotId(targetLotId))
+                {
+                    World.LotSetDetailPriority(targetLotId, LotDetailPriority.PlayerSim);
+                }
+
+                Vector3 actualPos = sim.Position;
+                if (!IsOutOfWorldVec(actualPos))
+                {
+                    LotLocation actualLoc = LotLocation.Invalid;
+                    ulong actualLotId = World.GetLotLocation(actualPos, ref actualLoc);
+                    if (VehicleTravel.ShouldReassignSimLot(currentLotId, actualLotId))
+                    {
+                        Lot actualLot = VehicleTravel.IsRealLotId(actualLotId)
+                            ? LotManager.GetLot(actualLotId)
+                            : LotManager.GetWorldLot();
+                        if (actualLot != null && sim.LotCurrent != actualLot)
+                        {
+                            sim.InternalOnSetLotCurrent(actualLot);
+                        }
+                    }
+                }
+
+                if (lowLod)
+                {
+                    sim.Autonomy.SetIsHighAutonomyLOD(true);
+                    sim.OnAutonomyLODChanged(true);
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
         private static bool DetachFromSlotForSim(ObjectGuid obj, bool isSim)
         {
             bool detached = Slots.DetachFromSlot(obj);
-            if (detached && isSim && sUnparentScene.Value > 0f)
+            if (detached && isSim)
             {
-                World.AddObjectToScene(obj);
-                sUnparentSceneAdds++;
+                if (sUnparentScene.Value > 0f)
+                {
+                    World.AddObjectToScene(obj);
+                    sUnparentSceneAdds++;
+                }
+
+                Sim detachedSim = obj.ObjectFromId<Sim>();
+                if (detachedSim != null)
+                {
+                    PromoteSimAndLotDetail(detachedSim, detachedSim.Position);
+                }
             }
 
             return detached;
@@ -7090,8 +7164,10 @@ namespace SimsOnlineServerHost
                 bool parentOutOfWorld = parentValid && IsOutOfWorldVec(parentObj.Position);
                 bool simOutOfWorld = sim != null && IsOutOfWorldVec(sim.Position);
                 bool parentHidden = parentValid && World.ObjectGetHiddenFlags(parent) != 0u;
+                bool parentIsSim = parentObj is Sim;
                 if (VehicleTravel.IsStrandedParent(true, parentValid, parentOutOfWorld, simOutOfWorld,
-                    parentHidden, IsParentVehicle(parentObj), serverStandingOrReleased, false))
+                    parentHidden, IsParentVehicle(parentObj), serverStandingOrReleased, false,
+                    parentIsSim, ServerSimInContainerPosture(simId.Value)))
                 {
                     DetachFromSlotForSim(simId, true);
                 }
@@ -7956,6 +8032,10 @@ namespace SimsOnlineServerHost
                 // parent slot, which blocked DetachStrandedSimParent from detaching a Sim stranded on a visible vehicle.
                 bool noActiveWalk = (PresentationModules.WalkState(simId.Value) & PresentationModules.WalkRunning) == 0;
                 DetachStrandedSimParent(simId, sim, posture == "StandingPosture" && noActiveWalk);
+                if (sim.Autonomy != null && !sim.Autonomy.GetCachedHighLODValue)
+                {
+                    PromoteSimAndLotDetail(sim, sim.Position);
+                }
             }
 
             if (posture != "StandingPosture")

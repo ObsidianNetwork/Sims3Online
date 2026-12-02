@@ -489,8 +489,20 @@ def player2_for(spec: dict, watched: list[str]) -> str:
     return players_for(spec, watched).get("2", "")
 
 
+def parse_client_claims(text: str) -> set[str] | None:
+    """Parse `claims=id1,id2,...` from a CLIENT_CLAIMS/CLIENT_CLAIM reply; None when no claims= field is present."""
+    for token in text.split():
+        if token.startswith("claims="):
+            raw = token.partition("=")[2]
+            return {part.strip() for part in raw.split(",") if part.strip()}
+    return None
+
+
 def ensure_player_claim(player: str, sim: str) -> tuple[bool, str]:
-    """Read acknowledged ownership, restoring it via the client's public command path without restarting TS3."""
+    """Read acknowledged ownership, restoring it when empty without restarting TS3.
+    ClientClaimControl is additive and has no CLIENT_RELEASE, so stale or multi-Sim claims cannot be cleared via
+    CLIENT_CLAIM (re-claiming an already-owned Sim also hits a 15s no-event timeout); those return False so
+    ensure_player cleanly rejoins."""
     import household_read
 
     try:
@@ -498,12 +510,19 @@ def ensure_player_claim(player: str, sim: str) -> tuple[bool, str]:
     except SystemExit as error:
         return False, f"player {player} claim lookup failed: {error}"
     endpoint = compare_client.client_n(player)
-    expected = f"claims={actor}"
     code, text = python("scripts/bridgectl.py", "--endpoint", endpoint, "CLIENT_CLAIMS", timeout=30)
-    if code == 0 and expected in text.split():
-        return True, expected
-    code, text = python("scripts/bridgectl.py", "--endpoint", endpoint, "CLIENT_CLAIM", actor, timeout=30)
-    return code == 0 and expected in text.split(), f"player {player} claim: {text.strip()}"
+    claims = parse_client_claims(text) if code == 0 else None
+    if claims == {actor}:
+        return True, f"claims={actor}"
+    if claims == set():
+        code, claim_text = python("scripts/bridgectl.py", "--endpoint", endpoint, "CLIENT_CLAIM", actor, timeout=30)
+        after = parse_client_claims(claim_text) if code == 0 else None
+        if after == {actor}:
+            return True, f"claims={actor}"
+        return False, f"player {player} claim: {claim_text.strip()}"
+    if claims is not None:
+        return False, f"player {player} claim mismatch: claims={','.join(sorted(claims))} (expected {actor})"
+    return False, f"player {player} claim: {text.strip()}"
 
 
 def reselect_player(player: str, sim: str) -> bool:
@@ -522,24 +541,27 @@ def reselect_player(player: str, sim: str) -> bool:
 
 
 def ensure_player(player: str, sim: str) -> tuple[bool, str]:
-    """Player N's game on sim before the reset: read its selected Sim (household_read), restore selection first, and
-    if that fails join again on sim (rejoin:<N>:as=<sim>, about 95 s; the run watchdog holds that game meanwhile, so
-    the restart is not read as a bridge that stopped answering) and read it again: a rejoin that answers ok can
-    still leave the game on the Sim it was -- run 20261101-035827 came back on player 2 with actor=Sandi French, and
-    two-social's steps then ran on a Sim no player has. Tried once more on a read that does not match, and after that it
-    is the reset's own failure, not the scenario's. (ok, log text)."""
+    """Player N's game on sim before the reset: check acknowledged ownership first, restore selection if it already
+    cleanly owns sim, and otherwise join again on sim (rejoin:<N>:as=<sim>, about 95 s; the run watchdog holds that
+    game meanwhile, so the restart is not read as a bridge that stopped answering) and read it again: a rejoin
+    that answers ok can still leave the game on the Sim it was -- run 20261101-035827 came back on player 2 with
+    actor=Sandi French, and two-social's steps then ran on a Sim no player has. Tried once more on a read that does
+    not match, and after that it is the reset's own failure, not the scenario's. (ok, log text)."""
     endpoint = compare_client.client_n(player)
     claimed, claim_report = ensure_player_claim(player, sim)
-    if not claimed:
+    if not claimed and "claim lookup failed" in claim_report:
         return False, claim_report
     now, error = active_sim(endpoint)
-    if now.lower() == sim.lower():
-        return True, f"player {player} on {sim}"
-    if reselect_player(player, sim):
-        now, error = active_sim(endpoint)
+    if claimed:
         if now.lower() == sim.lower():
-            return True, f"player {player} on {sim} (selection restored)"
-    lines = [f"player {player} on {now or f'(no answer: {error[:80]})'}, joined again as {sim}"]
+            return True, f"player {player} on {sim}"
+        if reselect_player(player, sim):
+            now, error = active_sim(endpoint)
+            if now.lower() == sim.lower():
+                return True, f"player {player} on {sim} (selection restored)"
+    reason = now or f"(no answer: {error[:80]})"
+    prefix = f"player {player} on {reason}" + (f" ({claim_report})" if not claimed else "")
+    lines = [f"{prefix}, joined again as {sim}"]
     for attempt in range(2):
         with WATCH.hold(endpoint) if WATCH else contextlib.nullcontext():
             code, text = quick_step(f"rejoin:{player}:as={sim}")
@@ -550,7 +572,10 @@ def ensure_player(player: str, sim: str) -> tuple[bool, str]:
         if code != 0:
             return False, "\n".join(lines)  # the rejoin itself failed: its line says why, and a second try costs 95 s
         if now.lower() == sim.lower():
-            return True, "\n".join(lines)
+            reclaimed, reclaim_report = ensure_player_claim(player, sim)
+            if reclaimed:
+                return True, "\n".join(lines)
+            lines.append(reclaim_report)
     return False, "\n".join(lines)
 
 
@@ -766,7 +791,8 @@ def reset_check(sims: list[str], players: dict[str, str], clients: list[str]) ->
 
 
 def reset(start: dict | str | None = None, clients: list[str] | None = None, note: dict | None = None,
-          household: list[str] | None = None, player2: str | dict[str, str] = "") -> str:
+          household: list[str] | None = None, player2: str | dict[str, str] = "",
+          players: dict[str, str] | None = None) -> str:
     # household: the scenario's Sims (its "household"; Jennifer and Pablo by default), the ones held, fed and placed;
     # player2: the Sims later players' games are on when the scenario names them ({"2": ..., "3": ...}, or player 2's
     # Sim alone): each client's camera on its own player's Sim.
@@ -811,6 +837,13 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
     for name in moving:
         settle(name)
     log.append(select_server_sim())
+    def reselect_players() -> None:
+        reselect_map = (players if players is not None else
+                        (player2 if isinstance(player2, dict) else ({"2": player2} if player2 else {})))
+        for player, sim in sorted(reselect_map.items()):
+            ok = reselect_player(player, sim)
+            log.append(f"player {player} selected: {sim} ({'ok' if ok else 'failed'})")
+
     spots = start_spots(start, sims)
     if spots:
         place_all = ";".join(f"{name}=" + ",".join(f"{v:.3f}" for v in spot) for name, spot in spots.items())
@@ -839,6 +872,29 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
             log.append("start: " + "; ".join(texts))
             if note is not None:
                 note["start"] = texts
+        def clear_placed(names: list[str] | dict[str, list[float]]) -> list[str]:
+            found = []
+            for sim_name in names:
+                entry = python("scripts/sim_act.py", sim_name, "--clear", "--stand")[1].strip()
+                if busy(act_fields(entry)) or "cleared=1" in entry:
+                    log.append("post-place: " + entry)
+                    found.append(sim_name)
+            return found
+
+        if start:
+            # Teleporting a non-active-household Sim onto another lot (e.g. Iliana to start: park) can trigger native
+            # Terrain+RouteAway; cancel and settle it before selection/camera and reset_check run.
+            post_busy = clear_placed(spots)
+            if post_busy:
+                for name in post_busy:
+                    settle(name)
+                if any((off_spot(act_fields(python("scripts/sim_act.py", name)[1]), spots[name]) or 0.0) > START_OFF_M
+                       for name in post_busy):
+                    place()
+                    for name in clear_placed(post_busy):
+                        settle(name)
+
+        reselect_players()
         # Every game's camera on the household's spot. A game walks a Sim out of its camera's view at a steady full
         # speed from the first step (native: internal documentation), so a camera the last scenario
         # left elsewhere changed that game's walks: a --capture watch follows its Sim, and after sleep-bed's (Pablo, the
@@ -855,6 +911,8 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
                 label = "server" if game == "server" else compare_client.name(game)
                 replies += camera({label: SERVER if game == "server" else game}, f"{x:.2f},{z:.2f}", level=level)
             log.append("camera: " + "; ".join(replies))
+    else:
+        reselect_players()
     return "\n".join(log)
 
 
@@ -2661,7 +2719,7 @@ def run_scenario(spec: dict, out: Path) -> dict:
                           failures=[f"reset: player {player} not on {sim}: {scrub(reason)[:160]}"])
             return record
     reset_log = reset(spec.get("start"), list(endpoints.values()), note=record, household=household,
-                      player2=spec_players(spec))
+                      player2=spec_players(spec), players=players)
     if card55_mode and record.get("start"):
         record["start"] = [scrub(s) for s in record["start"]]
     record["log"].append("## reset\n" + scrub(reset_log))
@@ -2686,7 +2744,7 @@ def run_scenario(spec: dict, out: Path) -> dict:
             record["timings"]["total"] = record["timings"]["reset"]
             mark_crashed(record, problem, over="cut short")
             return record
-    # rose: excludes reset and premise effects; a successful premise refreshes this baseline after its fault injection.
+    # rose: captures pre-premise baseline before steps run; invalidate-only premise keeps it, while probe-internal repair refreshes it.
     rose_before = {c: read_counter(c, endpoints, watched)[0] for c in spec.get("after", []) if c.startswith("rose:")}
 
     def watch_args(client: str, during: bool) -> list[str]:
@@ -2823,9 +2881,21 @@ def run_scenario(spec: dict, out: Path) -> dict:
                     record["log"].append(f"## steps stopped at {step_label}: the rest were not run")
                     break
             elif kind == "premise":
-                rose_before = {check: read_counter(check, endpoints, watched)[0] for check in rose_before}
-                record["log"].append("## counter baseline after premise\n"
-                                     + "\n".join(f"{scrub(check)}: {value}" for check, value in rose_before.items()))
+                post_premise = {check: read_counter(check, endpoints, watched)[0] for check in rose_before}
+                if counter_value(text, "idleRepairStreamDelta") == -1 and counter_value(text, "postureValid") == 0:
+                    record["log"].append(
+                        "## counter baseline before/after premise\n"
+                        + "\n".join(
+                            f"{scrub(check)}: pre={rose_before[check]} post={post_premise[check]}"
+                            for check in rose_before
+                        )
+                    )
+                else:
+                    rose_before = post_premise
+                    record["log"].append(
+                        "## counter baseline after premise\n"
+                        + "\n".join(f"{scrub(check)}: {value}" for check, value in rose_before.items())
+                    )
 
     lap("steps")
     for stop_file in stop_files.values() if watchers else ():

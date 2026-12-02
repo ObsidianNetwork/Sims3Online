@@ -32,10 +32,21 @@ namespace SimsOnlineServerHost
 
         public const float OutOfWorldCoordFloor = -10000f;
         public const long StaleRideStandingReleaseMs = 3000L;
+        public const long StaleEnterStandingReleaseMs = 15000L;
 
         public static bool ShouldReleaseStaleRide(string phase, bool vehicleAliasValid,
             bool sawNonStanding, bool serverStanding, long rideObservedMs, long nowMs)
         {
+            if (phase == "enter")
+            {
+                if (!serverStanding)
+                {
+                    return false;
+                }
+
+                return sawNonStanding || (rideObservedMs > 0L && nowMs - rideObservedMs >= StaleEnterStandingReleaseMs);
+            }
+
             if (phase != "ride")
             {
                 return false;
@@ -63,22 +74,26 @@ namespace SimsOnlineServerHost
         }
 
         // Detach any Sim copy whose parent is missing/destroyed, out-of-world (<= -10000),
-        // a hidden vehicle, or a hidden/vehicle parent once the server released or stood the Sim.
+        // a hidden vehicle, or a hidden/vehicle/Sim/stale parent once the server released or stood the Sim.
         public static bool IsStrandedParent(bool hasParent, bool parentValid, bool parentOutOfWorld,
             bool simOutOfWorld, bool parentHidden, bool parentIsVehicle, bool serverStandingOrReleased,
             bool parentMatchesReleasedVehicle)
+        {
+            return IsStrandedParent(hasParent, parentValid, parentOutOfWorld, simOutOfWorld,
+                parentHidden, parentIsVehicle, serverStandingOrReleased, parentMatchesReleasedVehicle,
+                false, true);
+        }
+
+        public static bool IsStrandedParent(bool hasParent, bool parentValid, bool parentOutOfWorld,
+            bool simOutOfWorld, bool parentHidden, bool parentIsVehicle, bool serverStandingOrReleased,
+            bool parentMatchesReleasedVehicle, bool parentIsSim, bool serverOnObject)
         {
             if (!hasParent)
             {
                 return false;
             }
 
-            if (!parentValid || parentOutOfWorld || simOutOfWorld)
-            {
-                return true;
-            }
-
-            if (parentMatchesReleasedVehicle)
+            if (!parentValid || parentOutOfWorld || simOutOfWorld || parentMatchesReleasedVehicle)
             {
                 return true;
             }
@@ -88,7 +103,32 @@ namespace SimsOnlineServerHost
                 return true;
             }
 
-            return serverStandingOrReleased && (parentHidden || parentIsVehicle);
+            if (!serverStandingOrReleased)
+            {
+                return false;
+            }
+
+            return parentHidden || parentIsVehicle || parentIsSim || !serverOnObject;
+        }
+
+        public static bool ShouldDeferVehicleSlotAttach(bool alreadyAttachedToVehicle, bool hasActiveRunOrPendingFence)
+        {
+            return !alreadyAttachedToVehicle && hasActiveRunOrPendingFence;
+        }
+
+        public static bool IsRealLotId(ulong lotId)
+        {
+            return lotId != 0uL && lotId != ulong.MaxValue;
+        }
+
+        public static bool ShouldPromoteLotDetail(ulong currentLotId, ulong targetLotId, bool lowAutonomyLod)
+        {
+            return lowAutonomyLod || (IsRealLotId(targetLotId) && targetLotId != currentLotId);
+        }
+
+        public static bool ShouldReassignSimLot(ulong currentLotId, ulong actualLotId)
+        {
+            return actualLotId != 0uL && actualLotId != currentLotId;
         }
 
         public static bool CanAttachSimToParent(bool parentValid, bool parentOutOfWorld,
@@ -177,19 +217,22 @@ namespace SimsOnlineServerHost
         public bool ObserveRideState(ulong sim, bool vehicleAliasValid, bool serverStanding, long nowMs)
         {
             Rider rider;
-            if (!mRiders.TryGetValue(sim, out rider) || rider.Phase != "ride")
+            if (!mRiders.TryGetValue(sim, out rider) || (rider.Phase != "ride" && rider.Phase != "enter"))
             {
                 return false;
-            }
-
-            if (rider.RideObservedMs == 0L)
-            {
-                rider.RideObservedMs = nowMs;
             }
 
             if (!serverStanding)
             {
                 rider.SawNonStanding = true;
+                if (rider.Phase == "enter")
+                {
+                    rider.RideObservedMs = 0L;
+                }
+            }
+            else if (rider.RideObservedMs == 0L)
+            {
+                rider.RideObservedMs = nowMs;
             }
 
             if (!ShouldReleaseStaleRide(rider.Phase, vehicleAliasValid, rider.SawNonStanding,

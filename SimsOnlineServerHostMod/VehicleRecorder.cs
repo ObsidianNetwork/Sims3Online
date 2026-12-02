@@ -31,7 +31,31 @@ namespace SimsOnlineServerHost
 
         private static readonly Dictionary<ulong, Ride> sRides = new Dictionary<ulong, Ride>();
         private static readonly Dictionary<ulong, Moving> sVehicles = new Dictionary<ulong, Moving>();
+        private static readonly Dictionary<ulong, ulong> sReleasedVehicles = new Dictionary<ulong, ulong>();
+        private static readonly Queue<ulong> sReleasedOrder = new Queue<ulong>();
+        private const int MaxReleasedVehicles = 256;
         private static readonly CultureInfo C = CultureInfo.InvariantCulture;
+
+        private static void NoteReleasedVehicle(ulong vehicleId, ulong simId)
+        {
+            if (vehicleId == 0uL || simId == 0uL)
+            {
+                return;
+            }
+
+            if (!sReleasedVehicles.ContainsKey(vehicleId))
+            {
+                while (sReleasedOrder.Count >= MaxReleasedVehicles)
+                {
+                    ulong oldest = sReleasedOrder.Dequeue();
+                    sReleasedVehicles.Remove(oldest);
+                }
+
+                sReleasedOrder.Enqueue(vehicleId);
+            }
+
+            sReleasedVehicles[vehicleId] = simId;
+        }
 
         // Returns true when a dismount ("release") line was emitted so PublishPositions emits
         // an authoritative standing Pz right after the vehicle release.
@@ -78,18 +102,28 @@ namespace SimsOnlineServerHost
                 SacsRecorder.RingLine(line);
                 if (next.Phase == "release")
                 {
+                    NoteReleasedVehicle(next.Vehicle, sim.ObjectId.Value);
                     sRides.Remove(sim.ObjectId.Value);
                     BoundaryState.ForgetKey("Vh|" + sim.ObjectId.Value.ToString(C));
                     return true;
                 }
                 else
                 {
+                    if (next.Vehicle != 0uL)
+                    {
+                        sReleasedVehicles[next.Vehicle] = sim.ObjectId.Value;
+                    }
+
                     sRides[sim.ObjectId.Value] = next;
                     BoundaryState.Remember(line, 2);
                     if (vehicle != null && !sVehicles.ContainsKey(next.Vehicle))
                     {
                         Moving moving = new Moving();
-                        moving.LastPosition = vehicle.Position;
+                        Vector3 pos = vehicle.Position;
+                        if (!VehicleTravel.IsOutOfWorldPosition(pos.x, pos.y, pos.z))
+                        {
+                            moving.LastPosition = pos;
+                        }
                         sVehicles[next.Vehicle] = moving;
                     }
                 }
@@ -160,8 +194,13 @@ namespace SimsOnlineServerHost
                 {
                     Vehicle vehicle = new ObjectGuid(pair.Key).ObjectFromId<Vehicle>();
                     Moving moving = pair.Value;
-                Vector3 p = vehicle == null ? moving.LastPosition : vehicle.Position;
-                moving.LastPosition = p;
+                    bool inWorld = vehicle != null
+                        && !VehicleTravel.IsOutOfWorldPosition(vehicle.Position.x, vehicle.Position.y, vehicle.Position.z);
+                    Vector3 p = inWorld ? vehicle.Position : moving.LastPosition;
+                    if (inWorld)
+                    {
+                        moving.LastPosition = p;
+                    }
                     Sims3.SimIFace.Route route = moving.Route == null ? null : moving.Route.Target as Sims3.SimIFace.Route;
                     if (moving.Route != null && (vehicle == null || route == null || !route.IsActive))
                     {
@@ -189,7 +228,7 @@ namespace SimsOnlineServerHost
                         continue;
                     }
 
-                    if (moving.LastTick == tick)
+                    if (!inWorld || moving.LastTick == tick)
                     {
                         continue;
                     }
@@ -227,6 +266,8 @@ namespace SimsOnlineServerHost
             }
             sRides.Clear();
             sVehicles.Clear();
+            sReleasedVehicles.Clear();
+            sReleasedOrder.Clear();
         }
 
         internal static bool Concerns(ulong vehicle, Dictionary<ulong, bool> targets)
@@ -241,6 +282,11 @@ namespace SimsOnlineServerHost
                 {
                     return true;
                 }
+            }
+            ulong releasedRider;
+            if (sReleasedVehicles.TryGetValue(vehicle, out releasedRider) && targets.ContainsKey(releasedRider))
+            {
+                return true;
             }
             return false;
         }

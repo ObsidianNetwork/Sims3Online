@@ -2924,6 +2924,43 @@ class TwoClients(unittest.TestCase):
                 if not stream_repairs:
                     self.assertIn("idleRepairStream did not rise (1 -> 1)", result["failures"][0])
 
+    def test_rose_preserves_pre_premise_baseline_when_invalidate_only_triggers_stream_repair(self) -> None:
+        check = "rose:client:SACS_RECORDER status:idleRepairStream"
+        spec = {"name": "idle-repair-stand-walk", "steps": ["premise:1:borrowed-idle:Jennifer", "sleep:4"],
+                "after": [check], "expect": "pass"}
+        invalidate_only = (
+            "make:  ok=true;oldValid=0;oldMapped=1;oldHandle=539;viaDriver=551;kill=ok;"
+            "idleRepairStreamDelta=-1;postureValid=0;gateMark=-1\n"
+            "verdict=PASS borrowed idle invalidated; repair left to the stream\n"
+        )
+        for repaired_during_premise, expected_verdict in ((1, "PASS"), (0, "FAIL")):
+            with self.subTest(repaired_during_premise=repaired_during_premise):
+                counter = [0]
+                reads = []
+
+                def step(value):
+                    if value.startswith("premise:"):
+                        counter[0] += repaired_during_premise
+                        return 0, invalidate_only
+                    return 0, ""
+
+                def read(*args):
+                    reads.append(counter[0])
+                    return counter[0], ""
+
+                with tempfile.TemporaryDirectory() as folder, \
+                        mock.patch.object(sc, "quick_step", side_effect=step), \
+                        mock.patch.object(sc, "read_counter", side_effect=read), \
+                        mock.patch.object(sc, "reset", return_value=""):
+                    result = sc.run_scenario(spec, Path(folder))
+                self.assertEqual(result["verdict"], expected_verdict)
+                self.assertEqual(reads, [0, repaired_during_premise, repaired_during_premise])
+                log_text = "\n".join(result["log"])
+                self.assertIn(f"pre=0 post={repaired_during_premise}", log_text)
+                self.assertIn(f"idleRepairStream: 0 -> {repaired_during_premise}", log_text)
+                if not repaired_during_premise:
+                    self.assertIn("idleRepairStream did not rise (0 -> 0)", result["failures"][0])
+
     def test_a_failed_hud_assert_fails_there_and_the_after_checks_run(self) -> None:
         record, ran = self.run_steps("hud:1:5:hudQueue=1")
         self.assertEqual(record["verdict"], "FAIL")
@@ -3464,10 +3501,89 @@ class Households(unittest.TestCase):
         with (
             mock.patch.object(household_read, "read", return_value={"active": {"name": "Pablo"}, "error": None}),
             mock.patch.object(household_read, "sim_id", return_value="123"),
-            mock.patch.object(sc, "python", side_effect=[(0, "claims=999"), (0, "claim_error=refused")]),
+            mock.patch.object(sc, "python", return_value=(0, "claims=999")),
+            mock.patch.object(sc, "quick_step", return_value=(0, "client 2 claimed")) as rejoin,
         ):
-            ok, _ = _ENSURE_PLAYER("2", "Pablo")
+            ok, text = _ENSURE_PLAYER("2", "Pablo")
         self.assertFalse(ok, "Selection alone must not satisfy the reset's ownership gate.")
+        self.assertEqual(rejoin.call_count, 2)
+        self.assertIn("claim mismatch: claims=999", text)
+
+    def test_parse_client_claims(self) -> None:
+        self.assertEqual(sc.parse_client_claims("accepted=True\nclaims="), set())
+        self.assertEqual(sc.parse_client_claims("claims=123"), {"123"})
+        self.assertEqual(sc.parse_client_claims("accepted=True\nclaims=1416,1803"), {"1416", "1803"})
+        self.assertIsNone(sc.parse_client_claims("claim_error=The operation has timed out."))
+
+    def test_ensure_player_claim_switches_and_rejects_multi_claim_without_timeout(self) -> None:
+        import household_read
+
+        # Exact match: no CLIENT_CLAIM needed.
+        with (
+            mock.patch.object(household_read, "sim_id", return_value="1416"),
+            mock.patch.object(sc, "python", return_value=(0, "accepted=True\nclaims=1416")) as bridge,
+        ):
+            ok, report = sc.ensure_player_claim("2", "Iliana")
+        self.assertEqual((ok, report), (True, "claims=1416"))
+        bridge.assert_called_once_with(
+            "scripts/bridgectl.py", "--endpoint", self.C2, "CLIENT_CLAIMS", timeout=30
+        )
+
+        # Empty claims: restores via CLIENT_CLAIM without restarting TS3.
+        with (
+            mock.patch.object(household_read, "sim_id", return_value="1416"),
+            mock.patch.object(
+                sc, "python", side_effect=[(0, "accepted=True\nclaims="), (0, "accepted=True\nclaims=1416")]
+            ) as bridge,
+        ):
+            ok, report = sc.ensure_player_claim("2", "Iliana")
+        self.assertEqual((ok, report), (True, "claims=1416"))
+        self.assertEqual(bridge.call_count, 2)
+
+        # Switching Pablo (1803) -> Iliana (1416) OR stale multi-claim (1416,1803):
+        # never issues additive CLIENT_CLAIM (avoids multi-claim pollution and 15s idempotent timeouts).
+        for raw in ("accepted=True\nclaims=1803", "accepted=True\nclaims=1416,1803"):
+            with self.subTest(raw=raw):
+                with (
+                    mock.patch.object(household_read, "sim_id", return_value="1416"),
+                    mock.patch.object(sc, "python", return_value=(0, raw)) as bridge,
+                ):
+                    ok, report = sc.ensure_player_claim("2", "Iliana")
+                self.assertFalse(ok)
+                self.assertIn("claim mismatch", report)
+                bridge.assert_called_once()
+
+    def test_ensure_player_rejoins_when_switching_sims_or_clearing_stale_claims(self) -> None:
+        import household_read
+
+        for initial_claims, initial_active in (("claims=1803", "Pablo"), ("claims=1416,1803", "Iliana")):
+            with self.subTest(initial_claims=initial_claims, initial_active=initial_active):
+                claims_replies = iter([(0, initial_claims), (0, "claims=1416")])
+                active_replies = [
+                    {"active": {"name": initial_active}, "error": None},
+                    {"active": {"name": "Iliana"}, "error": None},
+                ]
+                with (
+                    mock.patch.object(household_read, "sim_id", return_value="1416"),
+                    mock.patch.object(household_read, "read", side_effect=active_replies),
+                    mock.patch.object(sc, "python", side_effect=lambda *a, **kw: next(claims_replies)),
+                    mock.patch.object(sc, "quick_step", return_value=(0, "client 2 claimed in 81s")) as rejoin,
+                ):
+                    ok, text = _ENSURE_PLAYER("2", "Iliana")
+                self.assertTrue(ok, text)
+                rejoin.assert_called_once_with("rejoin:2:as=Iliana")
+                self.assertIn("joined again as Iliana", text)
+                self.assertIn("player 2 now on Iliana", text)
+
+        # Bad Sim name fails fast without rejoining.
+        with (
+            mock.patch.object(household_read, "sim_id", side_effect=SystemExit("no Sim named Nobody")),
+            mock.patch.object(sc, "quick_step") as rejoin,
+        ):
+            ok, text = _ENSURE_PLAYER("2", "Nobody")
+        self.assertFalse(ok)
+        self.assertIn("claim lookup failed", text)
+        rejoin.assert_not_called()
 
     def test_start_spots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sc, "HOME", self.files(tmp)):
@@ -3643,6 +3759,8 @@ class Households(unittest.TestCase):
             self.assertIn("not found", _SELECT_SERVER_SIM())
 
     def test_the_reset_holds_the_scenario_s_household_and_each_camera_follows_its_player(self) -> None:
+        import household_read
+
         calls: list[list[str]] = []
         cameras: list[tuple] = []
 
@@ -3650,6 +3768,8 @@ class Households(unittest.TestCase):
             calls.append(list(args))
             if "--place-all" in args:
                 return 0, "placed=Jennifer,Iliana"
+            if "SET_ACTIVE_SIM" in args:
+                return 0, "OK"
             return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 at=0,0"
 
         def fake_camera(on: dict[str, str], target: str, distance: float = 1.0, level: str = "") -> list[str]:
@@ -3657,6 +3777,7 @@ class Households(unittest.TestCase):
             return [f"{side}: focused = {target}" for side in on]
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sc, "HOME", self.files(tmp)), \
+                mock.patch.object(household_read, "sim_id", return_value="1416"), \
                 mock.patch.object(sc, "python", fake_python), mock.patch.object(sc.time, "sleep"), \
                 mock.patch.object(sc, "camera", fake_camera):
             sc.reset("langeraks", [self.C1, self.C2], household=["Jennifer", "Iliana"], player2="Iliana")
@@ -3667,8 +3788,58 @@ class Households(unittest.TestCase):
         place = calls[2][calls[2].index("--place-all") + 1]
         self.assertIn("Iliana=1257.300,1206.000", place)
         self.assertNotIn("Pablo", place)
+        self.assertIn(["--endpoint", self.C2, "SET_ACTIVE_SIM", "1416"], calls)
         self.assertEqual(cameras, [(["server"], "1192.85,1097.00", "Jennifer"), (["client 1"], "1128.40,988.00", "Jennifer"),
                                    (["client 2"], "1257.30,1206.00", "Iliana")])
+
+    def test_reset_park_clears_post_place_route_away_and_reselects_player2(self) -> None:
+        import household_read
+
+        calls: list[list[str]] = []
+        order: list[str] = []
+        park = {"Jennifer": [968.0, 1072.5, 0.0, 1.0], "Iliana": [968.0, 1076.0, 0.0, -1.0]}
+        iliana_post_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs) -> tuple[int, str]:
+            calls.append(list(args))
+            if "--place-all" in args:
+                order.append("place")
+                return 0, "placed=Jennifer,Iliana"
+            if "SET_ACTIVE_SIM" in args:
+                order.append(f"select:{args[1]}:{args[3]}")
+                return 0, "OK"
+            if args[0] == "Iliana" and "--clear" in args:
+                if "place" not in order:
+                    return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=5 at=1268.53,1210.67"
+                iliana_post_clears[0] += 1
+                if iliana_post_clears[0] == 1:
+                    order.append("post-clear:Iliana")
+                    return 0, "actor=Iliana was=Terrain+RouteAway queued=1 autonomyOff=1 room=0 at=968.60,1076.00 cleared=1"
+                return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=0 at=968.00,1076.00"
+            if args[0] == "Iliana" and len(args) == 1:
+                return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=0 at=968.60,1076.00"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
+
+        def fake_camera(on: dict[str, str], target: str, distance: float = 1.0, level: str = "") -> list[str]:
+            order.append("camera")
+            return [f"{side}: focused = {target}" for side in on]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            (Path(tmp) / "park.json").write_text(json.dumps(park), encoding="utf-8")
+            with mock.patch.object(sc, "HOME", home), \
+                    mock.patch.object(household_read, "sim_id", return_value="1416"), \
+                    mock.patch.object(sc, "python", fake_python), mock.patch.object(sc.time, "sleep"), \
+                    mock.patch.object(sc, "settle") as settle, \
+                    mock.patch.object(sc, "camera", fake_camera):
+                log = sc.reset("park", [self.C1, self.C2], household=["Jennifer", "Pablo", "Iliana"], player2="Iliana")
+        settle.assert_called_once_with("Iliana")
+        self.assertIn("post-place: actor=Iliana was=Terrain+RouteAway", log)
+        self.assertIn("player 2 selected: Iliana (ok)", log)
+        self.assertIn(["--endpoint", self.C2, "SET_ACTIVE_SIM", "1416"], calls)
+        self.assertEqual(order.count("place"), 6)  # 3 endpoints initially + 3 endpoints after post-place drift
+        self.assertLess(order.index("post-clear:Iliana"), order.index(f"select:{self.C2}:1416"))
+        self.assertLess(order.index(f"select:{self.C2}:1416"), order.index("camera"))
 
     def test_a_player_2_that_never_lands_on_its_sim_fails_the_reset_before_it(self) -> None:
         # a player that is not on the Sim the scenario is about is the reset's failure, not the scenario's

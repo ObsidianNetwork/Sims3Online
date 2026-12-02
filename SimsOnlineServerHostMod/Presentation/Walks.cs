@@ -5,6 +5,7 @@ using System.Reflection;
 using Sims3.Gameplay;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.Core;
 using Sims3.Gameplay.ObjectComponents;
 using Sims3.Gameplay.Routing;
 using Sims3.Gameplay.Utilities;
@@ -90,6 +91,80 @@ namespace SimsOnline.Presentation
         {
             ClientRoute entry;
             return Attachments.Order.HasRuns(localSim) || (sClientRoutes.TryGetValue(localSim, out entry) && entry.Running);
+        }
+
+        internal static bool HasPendingAttachment(ulong localSim)
+        {
+            return Attachments.Order.HasRuns(localSim) || Attachments.Order.Pending(localSim) != null;
+        }
+
+        private static void PromoteLotAndSimLod(Sim sim, Vector3 targetPos)
+        {
+            if (sim == null || sim.HasBeenDestroyed)
+            {
+                return;
+            }
+
+            try
+            {
+                ulong currentLotId = sim.LotCurrent != null ? sim.LotCurrent.LotId : 0uL;
+                ulong targetLotId = 0uL;
+                if (WalkTrack.IsValidWorldPoint(targetPos.x, targetPos.y, targetPos.z))
+                {
+                    LotLocation targetLoc = LotLocation.Invalid;
+                    targetLotId = World.GetLotLocation(targetPos, ref targetLoc);
+                }
+
+                bool lowLod = sim.Autonomy != null && !sim.Autonomy.GetCachedHighLODValue;
+                if (!VehicleTravel.ShouldPromoteLotDetail(currentLotId, targetLotId, lowLod))
+                {
+                    return;
+                }
+
+                if (VehicleTravel.IsRealLotId(currentLotId))
+                {
+                    World.LotSetDetailPriority(currentLotId, LotDetailPriority.PlayerSim);
+                }
+
+                if (VehicleTravel.IsRealLotId(targetLotId))
+                {
+                    World.LotSetDetailPriority(targetLotId, LotDetailPriority.PlayerSim);
+                }
+
+                Vector3 actualPos = sim.Position;
+                if (WalkTrack.IsValidWorldPoint(actualPos.x, actualPos.y, actualPos.z))
+                {
+                    LotLocation actualLoc = LotLocation.Invalid;
+                    ulong actualLotId = World.GetLotLocation(actualPos, ref actualLoc);
+                    if (VehicleTravel.ShouldReassignSimLot(currentLotId, actualLotId))
+                    {
+                        Lot actualLot = VehicleTravel.IsRealLotId(actualLotId)
+                            ? LotManager.GetLot(actualLotId)
+                            : LotManager.GetWorldLot();
+                        if (actualLot != null && sim.LotCurrent != actualLot)
+                        {
+                            sim.InternalOnSetLotCurrent(actualLot);
+                        }
+                    }
+                }
+
+                if (lowLod)
+                {
+                    sim.Autonomy.SetIsHighAutonomyLOD(true);
+                    sim.OnAutonomyLODChanged(true);
+                }
+            }
+            catch (Exception)
+            {
+                // Best-effort lot detail and LOD promotion for streamed Sims crossing lots.
+            }
+        }
+
+        private static void SetSimPositionAndPromoteLod(Sim sim, Vector3 target)
+        {
+            PromoteLotAndSimLod(sim, target);
+            sim.SetPosition(target);
+            PromoteLotAndSimLod(sim, target);
         }
 
         private static long sAttachedPlacementsLeft;
@@ -374,7 +449,7 @@ namespace SimsOnline.Presentation
                     PresentationApi.LocalContext = "mirror Pz";
                     float off = (sim.Position - pending.Position).Length();
                     Reconcile.NotePlaced(localSim, off, "mirror Pz");
-                    sim.SetPosition(pending.Position);
+                    SetSimPositionAndPromoteLod(sim, pending.Position);
                     sStreamPositionApplies++;
                 }
 
@@ -645,6 +720,7 @@ namespace SimsOnline.Presentation
 
             Vehicles.EscapeStrandedForSim(simId,
                 PresentationApi.ServerSimStanding(simId.Value) || !PresentationApi.ServerSimOnObject(simId.Value));
+            PromoteLotAndSimLod(sim, target);
             // How far this copy is from the server's Sim at this point of the timeline, for every copy (CopyLag).
             Vector3 off = sim.Position - target;
             off.y = 0f;
@@ -734,7 +810,7 @@ namespace SimsOnline.Presentation
                     {
                         PresentationApi.LocalContext = "rails";
                         Reconcile.NotePlaced(simId.Value, railStep, "rails");
-                        sim.SetPosition(target);
+                        SetSimPositionAndPromoteLod(sim, target);
                         if (pending.HasForward)
                         {
                             sim.SetForward(pending.Forward);
@@ -782,7 +858,7 @@ namespace SimsOnline.Presentation
                 {
                     PresentationApi.LocalContext = "mirror posture snap";
                     Reconcile.NotePlaced(simId.Value, (sim.Position - target).Length(), "mirror posture snap");
-                    sim.SetPosition(target);
+                    SetSimPositionAndPromoteLod(sim, target);
                     // The facing too: a late joiner's history replays the get-in clip from the pose the join already placed
                     // (sleep-bed, client 2, 2026-10-21: one 2.43 m snap, the copy's root left facing the other way; the body in
                     // bed looked right, the root shows when the Sim gets up).
@@ -2260,7 +2336,7 @@ namespace SimsOnline.Presentation
                 PresentationApi.LocalContext = "join settle";
                 if (placeOff)
                 {
-                    sim.SetPosition(pending.Position);
+                    SetSimPositionAndPromoteLod(sim, pending.Position);
                 }
 
                 if (facingOff)
@@ -2658,6 +2734,7 @@ namespace SimsOnline.Presentation
         internal static void TakeVehicleOwnership(ulong localSim)
         {
             sMirrorTargets.Remove(localSim);
+            sOnRails.Remove(localSim);
             sVehicleDismounts.OnVehicleHold(localSim);
             ClientRoute entry;
             if (sClientRoutes.TryGetValue(localSim, out entry))
@@ -2672,12 +2749,15 @@ namespace SimsOnline.Presentation
                 entry.Running = false;
                 sClientRoutes.Remove(localSim);
             }
+            StopAttachmentRuns(localSim);
             PresentationApi.ReleaseHeldLines(localSim);
         }
 
         internal static void ReleaseVehicleOwnership(ulong localSim)
         {
             sVehicleDismounts.OnVehicleRelease(localSim, UtcMs());
+            Vehicles.EscapeStrandedForSim(new ObjectGuid(localSim),
+                PresentationApi.ServerSimStanding(localSim) || !PresentationApi.ServerSimOnObject(localSim));
             string[] pending;
             if (sVehiclePendingRoutes.TryGetValue(localSim, out pending))
             {
@@ -3126,7 +3206,7 @@ namespace SimsOnline.Presentation
                 float off = (sim.Position - entry.Goal).Length();
                 PresentationApi.LocalContext = "mirror place";
                 Reconcile.NotePlaced(id, off, "mirror place");
-                sim.SetPosition(entry.Goal);
+                SetSimPositionAndPromoteLod(sim, entry.Goal);
                 MirrorTarget pending;
                 if (sMirrorTargets.TryGetValue(id, out pending) && pending.HasForward)
                 {
@@ -3167,7 +3247,7 @@ namespace SimsOnline.Presentation
             {
                 PresentationApi.LocalContext = "rails";
                 Reconcile.NotePlaced(id, off, "rails");
-                sim.SetPosition(end);
+                SetSimPositionAndPromoteLod(sim, end);
             }
             finally
             {
@@ -3361,6 +3441,7 @@ namespace SimsOnline.Presentation
                             PresentationApi.StandPuppet(id);
                         }
 
+                        PromoteLotAndSimLod(sim, entry.Goal);
                         PresentationApi.RepairOwnMachines(sim.ObjectId);
                         Route route = NewCopyRoute(sim);
                         bool planned = false;
@@ -5752,7 +5833,7 @@ namespace SimsOnline.Presentation
                 PresentationApi.RepairOrphanedSocializingPosture(sim);
                 PresentationApi.LocalContext = label;
                 Reconcile.NotePlaced(id, off, label);
-                sim.SetPosition(target);
+                SetSimPositionAndPromoteLod(sim, target);
                 if (pending.HasForward)
                 {
                     sim.SetForward(pending.Forward);
@@ -5950,7 +6031,7 @@ namespace SimsOnline.Presentation
                         {
                             PresentationApi.LocalContext = "walk end snap";
                             Reconcile.NotePlaced(id, off, "walk end snap");
-                            sim.SetPosition(target);
+                            SetSimPositionAndPromoteLod(sim, target);
                         }
                         finally
                         {
