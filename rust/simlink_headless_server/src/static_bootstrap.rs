@@ -13,7 +13,8 @@ use std::io;
 use std::path::Path;
 
 use sim96_kernel_cleanroom::dbpf::{DbpfArchive, DbpfError, DbpfSummary};
-use sim96_kernel_cleanroom::iworld_spatial::WorldSpatialStore;
+use sim96_kernel_cleanroom::iworld_spatial::{SpatialError, WorldSpatialStore};
+use sim96_kernel_cleanroom::nhd_world::{NhdDecodeError, NhdWorldDecoder, NhdWorldSnapshot};
 use sim96_kernel_cleanroom::kernel_iface::{LockingPolicy, SlotIndex, SlotReservation, SlotReservationStore};
 use sim96_kernel_cleanroom::live_navigation::{
     Bindings, CellBinding, InputError, PortalBinding, Provenance, Request as NavRequest, Snapshot,
@@ -204,6 +205,8 @@ pub enum WalkExecutionMode {
 pub enum DbpfBootstrapError {
     Io(io::Error),
     Dbpf(DbpfError),
+    NhdDecode(NhdDecodeError),
+    Spatial(SpatialError),
 }
 
 impl fmt::Display for DbpfBootstrapError {
@@ -211,6 +214,8 @@ impl fmt::Display for DbpfBootstrapError {
         match self {
             Self::Io(err) => write!(f, "failed to read DBPF world file: {err}"),
             Self::Dbpf(err) => write!(f, "invalid DBPF world archive: {err}"),
+            Self::NhdDecode(err) => write!(f, "failed to decode NHD world records: {err}"),
+            Self::Spatial(err) => write!(f, "failed to project NHD spatial state: {err}"),
         }
     }
 }
@@ -226,6 +231,18 @@ impl From<io::Error> for DbpfBootstrapError {
 impl From<DbpfError> for DbpfBootstrapError {
     fn from(err: DbpfError) -> Self {
         Self::Dbpf(err)
+    }
+}
+
+impl From<NhdDecodeError> for DbpfBootstrapError {
+    fn from(err: NhdDecodeError) -> Self {
+        Self::NhdDecode(err)
+    }
+}
+
+impl From<SpatialError> for DbpfBootstrapError {
+    fn from(err: SpatialError) -> Self {
+        Self::Spatial(err)
     }
 }
 
@@ -248,6 +265,7 @@ pub struct StaticBootstrapDriver {
     external_slot_claims: BTreeMap<(u64, u32), SlotReservation>,
     spatial: WorldSpatialStore,
     dbpf_summary: Option<DbpfSummary>,
+    nhd_snapshot: Option<NhdWorldSnapshot>,
 }
 
 impl Default for StaticBootstrapDriver {
@@ -259,16 +277,26 @@ impl Default for StaticBootstrapDriver {
 impl StaticBootstrapDriver {
     #[must_use]
     pub fn new() -> Self {
-        Self::build_with_summary(None)
+        Self::build_with_dbpf(None, None, None)
     }
 
-    /// Construct a [`StaticBootstrapDriver`] after validating and verifying a
-    /// DBPF v2.0 archive in memory (zero `TS3W.exe` dependency).
+    /// Construct a [`StaticBootstrapDriver`] after validating, verifying, and
+    /// decoding a DBPF v2.0 `.nhd` world archive in memory (zero `TS3W.exe` dependency).
     pub fn from_dbpf_bytes(bytes: &[u8]) -> Result<Self, DbpfBootstrapError> {
         let archive = DbpfArchive::parse(bytes)?;
         archive.verify_all_records()?;
         let summary = archive.summary();
-        Ok(Self::build_with_summary(Some(summary)))
+        let snapshot = NhdWorldDecoder::decode(&archive)?;
+        let decoded_spatial = if snapshot.lots.is_empty() {
+            None
+        } else {
+            Some(snapshot.to_spatial_store()?)
+        };
+        Ok(Self::build_with_dbpf(
+            Some(summary),
+            Some(snapshot),
+            decoded_spatial,
+        ))
     }
 
     /// Construct a [`StaticBootstrapDriver`] after reading and validating a
@@ -278,9 +306,13 @@ impl StaticBootstrapDriver {
         Self::from_dbpf_bytes(&bytes)
     }
 
-    fn build_with_summary(dbpf_summary: Option<DbpfSummary>) -> Self {
+    fn build_with_dbpf(
+        dbpf_summary: Option<DbpfSummary>,
+        nhd_snapshot: Option<NhdWorldSnapshot>,
+        decoded_spatial: Option<WorldSpatialStore>,
+    ) -> Self {
         let (nav, simnav_bytes, bindings) = build_static_nav();
-        let spatial = WorldSpatialStore::from_simnav(&nav);
+        let spatial = decoded_spatial.unwrap_or_else(|| WorldSpatialStore::from_simnav(&nav));
         let mut world = AuthorityWorld::new();
         world.attach_routing_census();
         world.invalidate_navigation(STATIC_NAV_EPOCH, false);
@@ -331,6 +363,7 @@ impl StaticBootstrapDriver {
             external_slot_claims: BTreeMap::new(),
             spatial,
             dbpf_summary,
+            nhd_snapshot,
         }
     }
 
@@ -338,6 +371,12 @@ impl StaticBootstrapDriver {
     #[must_use]
     pub fn dbpf_summary(&self) -> Option<&DbpfSummary> {
         self.dbpf_summary.as_ref()
+    }
+
+    /// Decoded `.nhd` world snapshot when booted with `--world-dbpf`.
+    #[must_use]
+    pub fn nhd_snapshot(&self) -> Option<&NhdWorldSnapshot> {
+        self.nhd_snapshot.as_ref()
     }
 
     /// Cleanroom `IWorld` spatial store backing this driver.
@@ -350,8 +389,29 @@ impl StaticBootstrapDriver {
     #[must_use]
     pub fn dbpf_world_summary_line(&self) -> String {
         let spatial_hash = self.spatial.fingerprint();
-        match &self.dbpf_summary {
-            Some(summary) => format!(
+        match (&self.dbpf_summary, &self.nhd_snapshot) {
+            (Some(summary), Some(nhd)) => format!(
+                "world-dbpf validated version={}.{} entries={} compressed={} raw={} types={} compressed_bytes={} uncompressed_bytes={} index_fingerprint={:016x} nhd_lots={} nhd_rooms={} nhd_sims={} nhd_layers={} nhd_script_objects={} nhd_fingerprint={:016x} lots={} doors={} spatial_hash={:016x}",
+                summary.major_version,
+                summary.minor_version,
+                summary.entry_count,
+                summary.compressed_count,
+                summary.raw_count,
+                summary.type_counts.len(),
+                summary.total_compressed_bytes,
+                summary.total_uncompressed_bytes,
+                summary.index_fingerprint,
+                nhd.lots.len(),
+                nhd.total_room_count(),
+                nhd.sim_description_ids.len(),
+                nhd.layers.len(),
+                nhd.script_object_count,
+                nhd.fingerprint,
+                self.spatial.lots.len(),
+                self.spatial.doors.len(),
+                spatial_hash,
+            ),
+            (Some(summary), None) => format!(
                 "world-dbpf validated version={}.{} entries={} compressed={} raw={} types={} compressed_bytes={} uncompressed_bytes={} index_fingerprint={:016x} lots={} doors={} spatial_hash={:016x}",
                 summary.major_version,
                 summary.minor_version,
@@ -366,7 +426,7 @@ impl StaticBootstrapDriver {
                 self.spatial.doors.len(),
                 spatial_hash,
             ),
-            None => format!(
+            (None, _) => format!(
                 "world-dbpf none lots={} doors={} spatial_hash={:016x}",
                 self.spatial.lots.len(),
                 self.spatial.doors.len(),
@@ -774,6 +834,16 @@ impl StaticBootstrapDriver {
                 summary.compressed_count,
                 summary.raw_count,
                 self.spatial.fingerprint(),
+            ));
+        }
+        if let Some(nhd) = &self.nhd_snapshot {
+            meta.push_str(&format!(
+                ";nhd_lots={};nhd_rooms={};nhd_sims={};nhd_script_objects={};nhd_fingerprint={:016x}",
+                nhd.lots.len(),
+                nhd.total_room_count(),
+                nhd.sim_description_ids.len(),
+                nhd.script_object_count,
+                nhd.fingerprint,
             ));
         }
         meta.push('\n');

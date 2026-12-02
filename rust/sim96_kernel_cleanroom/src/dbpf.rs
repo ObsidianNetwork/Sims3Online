@@ -475,6 +475,21 @@ impl<'a> DbpfArchive<'a> {
         })
     }
 
+    /// Iterate over `(index, entry)` pairs matching `type_id` in archive order.
+    pub fn entries_of_type(&self, type_id: u32) -> impl Iterator<Item = (usize, &DbpfIndexEntry)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(move |(_, e)| e.type_id == type_id)
+    }
+
+    /// Locate and decompress the first entry matching `type_id`, if present.
+    pub fn decompress_first_of_type(&self, type_id: u32) -> Option<Result<Vec<u8>, DbpfError>> {
+        self.entries_of_type(type_id)
+            .next()
+            .map(|(idx, _)| self.decompress_entry(idx))
+    }
+
     /// Compute an aggregate summary and deterministic FNV-1a 64 index fingerprint.
     #[must_use]
     pub fn summary(&self) -> DbpfSummary {

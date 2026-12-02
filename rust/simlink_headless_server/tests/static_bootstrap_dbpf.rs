@@ -3,6 +3,7 @@
 
 pub mod common;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -10,6 +11,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sim96_kernel_cleanroom::dbpf::{DbpfBuilder, DbpfError, MAX_DECOMPRESSED_RECORD_BYTES};
+use sim96_kernel_cleanroom::iworld_spatial::LotCorners;
+use sim96_kernel_cleanroom::nhd_world::{
+    NhdDecodeError, NhdLotRecord, NhdLotRoom, NhdWorldSnapshot, ObjectLayerEntry,
+    ObjectLayerRecord, WorldGridSummary, WorldStreamInfo, TYPE_WORLD_STREAM_HEADER,
+};
+use sim96_kernel_cleanroom::ObjectGuid;
 use simlink_headless_server::messages::{hex_encode, Command as WireCommand};
 use simlink_headless_server::serve::RunningServer;
 use simlink_headless_server::static_bootstrap::{
@@ -40,15 +47,81 @@ impl Drop for TempFile {
 }
 
 fn synthetic_world_dbpf() -> Vec<u8> {
-    let mut builder = DbpfBuilder::new();
-    builder.add_raw_record(0x03E8_0CDC, 1, 1, b"WORLD_META");
-    builder.add_compressed_record(
-        0x0166_1233,
-        1,
-        2,
-        b"SimDescriptionPayloadRepeatedForRefPack0123456789",
+    let mut lots = BTreeMap::new();
+    lots.insert(
+        501,
+        NhdLotRecord {
+            lot_id: 501,
+            version: 69,
+            name: "BootstrapLotA".into(),
+            address: "10 Cleanroom Rd".into(),
+            description: "Synthetic lot A".into(),
+            origin_xz_mm: [100_000, 200_000],
+            elevation_mm: 40_000,
+            rotation_millirad: 0,
+            width_tiles: 30,
+            depth_tiles: 20,
+            level_count: 2,
+            rooms: vec![
+                NhdLotRoom { room_id: 1, flags: 1 },
+                NhdLotRoom { room_id: 2, flags: 2 },
+            ],
+        },
     );
-    builder.build()
+    lots.insert(
+        502,
+        NhdLotRecord {
+            lot_id: 502,
+            version: 69,
+            name: "BootstrapLotB".into(),
+            address: "20 Cleanroom Rd".into(),
+            description: "Synthetic lot B".into(),
+            origin_xz_mm: [300_000, 400_000],
+            elevation_mm: 36_000,
+            rotation_millirad: 0,
+            width_tiles: 20,
+            depth_tiles: 20,
+            level_count: 1,
+            rooms: vec![NhdLotRoom { room_id: 3, flags: 1 }],
+        },
+    );
+    NhdWorldSnapshot {
+        stream_info: Some(WorldStreamInfo {
+            stream_version: 1,
+            engine_tag: "0.Cleanroom-1.0".into(),
+            content_tag: "1.Test.1".into(),
+            world_file: "CleanroomBootstrap.world".into(),
+            world_seed: 0x1234_5678_9ABC_DEF0,
+        }),
+        save_meta: None,
+        world_grid: Some(WorldGridSummary {
+            version: 1,
+            declared_lot_count: 2,
+            residential_lot_count: 1,
+            commercial_lot_count: 1,
+            household_count: 1,
+            world_width: 512,
+            world_depth: 512,
+        }),
+        lots,
+        layers: vec![ObjectLayerRecord {
+            layer_id: 1,
+            version: 4,
+            name: "WorldObjects".into(),
+            entries: vec![ObjectLayerEntry {
+                object_guid: ObjectGuid(8801),
+                flags: 1,
+            }],
+        }],
+        world_object_index: Vec::new(),
+        script_object_count: 11,
+        sim_description_ids: vec![7001, 7002],
+        door_portal_state_count: 2,
+        decoded_record_count: 0,
+        unrecognized_record_count: 0,
+        fingerprint: 0,
+    }
+    .to_dbpf_bytes(true)
 }
 
 fn request_world_meta(driver: &mut StaticBootstrapDriver) -> String {
@@ -134,6 +207,7 @@ fn default_static_bootstrap_stays_byte_identical_and_dbpf_mode_loads() {
     let mut default_a = StaticBootstrapDriver::new();
     let default_b = StaticBootstrapDriver::new();
     assert!(default_a.dbpf_summary().is_none());
+    assert!(default_a.nhd_snapshot().is_none());
     assert_eq!(default_a.routing_state(), default_b.routing_state());
     assert_eq!(
         request_world_meta(&mut default_a),
@@ -143,14 +217,43 @@ fn default_static_bootstrap_stays_byte_identical_and_dbpf_mode_loads() {
     let dbpf_bytes = synthetic_world_dbpf();
     let mut dbpf_driver = StaticBootstrapDriver::from_dbpf_bytes(&dbpf_bytes).unwrap();
     let summary = dbpf_driver.dbpf_summary().expect("dbpf summary present");
-    assert_eq!(summary.entry_count, 2);
-    assert_eq!(summary.compressed_count, 1);
-    assert_eq!(summary.raw_count, 1);
-    assert_eq!(dbpf_driver.spatial().lots.len(), 1);
-    assert_eq!(dbpf_driver.spatial().doors.len(), 2);
+    assert!(summary.entry_count >= 10);
+    assert!(summary.compressed_count >= 1);
+    assert!(summary.raw_count >= 1);
+
+    let nhd = dbpf_driver.nhd_snapshot().expect("nhd snapshot present");
+    assert_eq!(nhd.lots.len(), 2);
+    assert_eq!(nhd.total_room_count(), 3);
+    assert_eq!(nhd.sim_description_ids, vec![7001, 7002]);
+    assert_eq!(nhd.script_object_count, 11);
+
+    assert_eq!(dbpf_driver.spatial().lots.len(), 2);
+    assert_eq!(
+        dbpf_driver.spatial().lot_corners(501),
+        Some(LotCorners::from_rect_mm(
+            100_000, 200_000, 130_000, 220_000, 40_000
+        ))
+    );
+    assert_eq!(
+        dbpf_driver
+            .spatial()
+            .get_room_id_at_pos_on_lot(501, 101_500, 40_000, 200_500, 100),
+        2
+    );
 
     let meta = request_world_meta(&mut dbpf_driver);
-    assert!(meta.contains("dbpf_entries=2;dbpf_compressed=1;dbpf_raw=1;spatial_hash="));
+    assert!(meta.contains("dbpf_entries="), "{meta}");
+    assert!(
+        meta.contains("nhd_lots=2;nhd_rooms=3;nhd_sims=2;nhd_script_objects=11;nhd_fingerprint="),
+        "{meta}"
+    );
+
+    // Non-NHD DBPF package (zero recognized lot records) falls back to static-nav spatial store.
+    let mut non_nhd = DbpfBuilder::new();
+    non_nhd.add_raw_record(0x00B2_D882, 0, 1, b"DDS_PLACEHOLDER");
+    let non_nhd_driver = StaticBootstrapDriver::from_dbpf_bytes(&non_nhd.build()).unwrap();
+    assert_eq!(non_nhd_driver.spatial().lots.len(), 1);
+    assert_eq!(non_nhd_driver.spatial().doors.len(), 2);
 }
 
 #[test]
@@ -172,6 +275,17 @@ fn from_dbpf_fails_closed_on_missing_corrupt_or_zip_bomb() {
     assert!(matches!(
         StaticBootstrapDriver::from_dbpf_bytes(&corrupt_bytes),
         Err(DbpfBootstrapError::Dbpf(DbpfError::TruncatedRefPackStream))
+    ));
+
+    let mut bad_nhd_builder = DbpfBuilder::new();
+    bad_nhd_builder.add_raw_record(TYPE_WORLD_STREAM_HEADER, 1, 1, b"\x01BAD!");
+    let bad_nhd_bytes = bad_nhd_builder.build();
+    assert!(matches!(
+        StaticBootstrapDriver::from_dbpf_bytes(&bad_nhd_bytes),
+        Err(DbpfBootstrapError::NhdDecode(NhdDecodeError::InvalidMagic {
+            type_id: TYPE_WORLD_STREAM_HEADER,
+            ..
+        }))
     ));
 
     let mut bomb_builder = DbpfBuilder::new();
@@ -205,7 +319,9 @@ fn cli_world_dbpf_validates_fails_closed_and_serves_walk() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("world-dbpf validated"), "stdout={stdout}");
-    assert!(stdout.contains("entries=2"), "stdout={stdout}");
+    assert!(stdout.contains("nhd_lots=2"), "stdout={stdout}");
+    assert!(stdout.contains("nhd_rooms=3"), "stdout={stdout}");
+    assert!(stdout.contains("nhd_sims=2"), "stdout={stdout}");
     assert!(
         !stderr.contains("ignoring unrecognized argument"),
         "stderr={stderr}"
@@ -265,7 +381,8 @@ fn cli_world_dbpf_validates_fails_closed_and_serves_walk() {
     let bulk_id = simlink_headless_server::messages::dec_bulk_ref(&world_fields[5]).unwrap();
     let chunk = read_bulk_chunk(&mut peer, bulk_id);
     let meta = String::from_utf8(simlink_headless_server::b64_decode(&chunk.b64).unwrap()).unwrap();
-    assert!(meta.contains("dbpf_entries=2;"), "{meta}");
+    assert!(meta.contains("dbpf_entries="), "{meta}");
+    assert!(meta.contains("nhd_lots=2;"), "{meta}");
 
     let join_ack = peer.exchange(&format!(
         "CMD|2|JoinSession|2|7|{}|~",

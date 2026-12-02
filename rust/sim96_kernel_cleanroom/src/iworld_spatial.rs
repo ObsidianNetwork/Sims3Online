@@ -259,11 +259,17 @@ impl LotSpatial {
         if width_tiles == 0 || depth_tiles == 0 || tile_size_mm <= 0 {
             return Err(SpatialError::InvalidLotDimensions);
         }
+        let span_x = i32::from(width_tiles)
+            .checked_mul(tile_size_mm)
+            .ok_or(SpatialError::InvalidLotDimensions)?;
+        let span_z = i32::from(depth_tiles)
+            .checked_mul(tile_size_mm)
+            .ok_or(SpatialError::InvalidLotDimensions)?;
         let max_x = origin_xz_mm[0]
-            .checked_add(i32::from(width_tiles) * tile_size_mm)
+            .checked_add(span_x)
             .ok_or(SpatialError::InvalidLotDimensions)?;
         let max_z = origin_xz_mm[1]
-            .checked_add(i32::from(depth_tiles) * tile_size_mm)
+            .checked_add(span_z)
             .ok_or(SpatialError::InvalidLotDimensions)?;
         Ok(Self {
             lot_id,

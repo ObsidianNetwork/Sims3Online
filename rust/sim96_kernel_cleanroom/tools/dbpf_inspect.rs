@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 //! `dbpf_inspect`: cleanroom DBPF v2.0 + TS3 RefPack/QFS validator and
 //! aggregate summary CLI. Reports header validity, aggregate record counts,
-//! byte totals, index fingerprint, and top resource type frequencies without
-//! emitting extracted record strings or user-specific paths.
+//! byte totals, index fingerprint, top resource type frequencies, and optional
+//! `--world-summary` decoded counts without emitting extracted record strings
+//! or user-specific paths.
 
 use std::process::ExitCode;
 
 use sim96_kernel_cleanroom::dbpf::DbpfArchive;
+use sim96_kernel_cleanroom::nhd_world::NhdWorldDecoder;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut path: Option<&str> = None;
     let mut verify_all = true;
+    let mut world_summary = false;
     let mut top_n = 10usize;
 
     let mut i = 0usize;
@@ -19,12 +22,16 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: dbpf_inspect <archive.nhd|archive.package> [--no-decompress] [--top <N>]"
+                    "Usage: dbpf_inspect <archive.nhd|archive.package> [--no-decompress] [--world-summary] [--top <N>]"
                 );
                 return ExitCode::SUCCESS;
             }
             "--no-decompress" => {
                 verify_all = false;
+                i += 1;
+            }
+            "--world-summary" => {
+                world_summary = true;
                 i += 1;
             }
             "--top" => {
@@ -57,7 +64,9 @@ fn main() -> ExitCode {
     }
 
     let Some(archive_path) = path else {
-        eprintln!("Usage: dbpf_inspect <archive.nhd|archive.package> [--no-decompress] [--top <N>]");
+        eprintln!(
+            "Usage: dbpf_inspect <archive.nhd|archive.package> [--no-decompress] [--world-summary] [--top <N>]"
+        );
         return ExitCode::from(1);
     };
 
@@ -97,6 +106,59 @@ fn main() -> ExitCode {
         verify_all,
         summary.index_fingerprint,
     );
+
+    if world_summary {
+        let snapshot = match NhdWorldDecoder::decode(&archive) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("dbpf_inspect: NHD world decode failed: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let spatial = match snapshot.to_spatial_store() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("dbpf_inspect: spatial projection failed: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let (declared_lots, res_lots, com_lots, households, world_w, world_d) =
+            match &snapshot.world_grid {
+                Some(g) => (
+                    g.declared_lot_count,
+                    g.residential_lot_count,
+                    g.commercial_lot_count,
+                    g.household_count,
+                    g.world_width,
+                    g.world_depth,
+                ),
+                None => (0, 0, 0, 0, 0, 0),
+            };
+        let spatial_cells: usize = spatial.lots.values().map(|lot| lot.cells.len()).sum();
+        println!(
+            "world_summary lots={} declared_lots={} residential_lots={} commercial_lots={} households={} world_dims={}x{} total_rooms={} object_layers={} layer_objects={} world_index_objects={} script_objects={} sim_descriptions={} door_states={} decoded_records={} unrecognized_records={} nhd_fingerprint={:016x} spatial_lots={} spatial_cells={} spatial_hash={:016x}",
+            snapshot.lots.len(),
+            declared_lots,
+            res_lots,
+            com_lots,
+            households,
+            world_w,
+            world_d,
+            snapshot.total_room_count(),
+            snapshot.layers.len(),
+            snapshot.total_layer_object_count(),
+            snapshot.world_object_index.len(),
+            snapshot.script_object_count,
+            snapshot.sim_description_ids.len(),
+            snapshot.door_portal_state_count,
+            snapshot.decoded_record_count,
+            snapshot.unrecognized_record_count,
+            snapshot.fingerprint,
+            spatial.lots.len(),
+            spatial_cells,
+            spatial.fingerprint(),
+        );
+    }
 
     if top_n > 0 && !summary.type_counts.is_empty() {
         let mut by_count: Vec<(u32, usize)> =

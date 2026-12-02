@@ -51,6 +51,7 @@ pub mod runtime_bridge;
 pub mod walk_coordination;
 pub mod dbpf;
 pub mod iworld_spatial;
+pub mod nhd_world;
 
 pub use handles::{GenHandle, HandleArena, KernelError};
 
