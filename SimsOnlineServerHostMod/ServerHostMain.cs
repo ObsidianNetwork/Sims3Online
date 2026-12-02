@@ -11492,15 +11492,90 @@ namespace SimsOnlineServerHost
         // own IAudio; the server's sound handle maps to this client's.
         private static IAudio sClientAudio;
         private static readonly Dictionary<uint, uint> sClientSoundHandles = new Dictionary<uint, uint>();
+        private static readonly ClientAudioState sAudioReplay = new ClientAudioState(sClientSoundHandles);
         private static long sSoundsPlayed;
         private static long sSoundsFailed;
         private static long sSoundArrays; // sound arrays started (Au a): the dj-booth scenario's check
 
-        private static bool ReplayAudio(string[] f)
+        private static bool IsStreamObjectMapped(ulong serverId)
         {
-            if (f.Length < 4)
+            return serverId != 0uL && ReplayObject(serverId).IsValid;
+        }
+
+        private static void InsertReadyAudio(List<string> work, int afterIndex)
+        {
+            if (sAudioReplay.PendingCount == 0)
             {
-                return false;
+                return;
+            }
+
+            AudioObjectCheck check = new AudioObjectCheck(IsStreamObjectMapped);
+            if (!sAudioReplay.HasReady(check))
+            {
+                return;
+            }
+
+            List<string> readyAudio = sAudioReplay.TakeReady(check);
+            for (int i = 0; i < readyAudio.Count; i++)
+            {
+                work.Insert(afterIndex + 1 + i, readyAudio[i]);
+            }
+        }
+
+        private static bool AllAudioObjectsMapped(List<ulong> ids)
+        {
+            for (int i = 0; i < ids.Count; i++)
+            {
+                if (!IsStreamObjectMapped(ids[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void StopTrackedSound(uint localHandle, char kind, ulong serverObj)
+        {
+            if (sClientAudio == null || localHandle == 0u)
+            {
+                return;
+            }
+
+            try
+            {
+                if (kind == 'a')
+                {
+                    sClientAudio.StopSoundArray(localHandle);
+                }
+                else if (kind == 't')
+                {
+                    sClientAudio.StopSound(localHandle);
+                }
+                else
+                {
+                    ObjectGuid obj = serverObj == 0uL ? ObjectGuid.InvalidObjectGuid : ReplayObject(serverObj);
+                    if (obj.IsValid)
+                    {
+                        sClientAudio.StopObjectSound(obj, localHandle);
+                    }
+                    else
+                    {
+                        sClientAudio.StopSound(localHandle);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static AudioReplayOutcome ReplayAudio(string[] f, string rawLine)
+        {
+            if (f == null || f.Length < 4 || string.IsNullOrEmpty(f[3]))
+            {
+                return AudioReplayOutcome.Failed;
             }
 
             if (sClientAudio == null)
@@ -11509,22 +11584,28 @@ namespace SimsOnlineServerHost
                 sClientAudio = field == null ? null : field.GetValue(null) as IAudio;
             }
 
+            if (sClientAudio == null)
+            {
+                return AudioReplayOutcome.Failed;
+            }
+
             CultureInfo c = CultureInfo.InvariantCulture;
             if (f[2] == "0")
             {
-                return sClientAudio != null && ReplayPointSound(f);
+                return ReplayPointSound(f, rawLine);
             }
 
-            ObjectGuid obj = ReplayObject(ulong.Parse(f[2], c));
-            if (sClientAudio == null || !obj.IsValid)
+            ulong serverObj;
+            if (!ulong.TryParse(f[2], NumberStyles.None, c, out serverObj) || serverObj == 0uL)
             {
-                return false;
+                return AudioReplayOutcome.Failed;
             }
 
+            long seq = ClientAudioState.ParseSeq(f);
             string opcode = f[3];
             if (opcode == null || opcode.Length != 1)
             {
-                return false;
+                return AudioReplayOutcome.Failed;
             }
 
             // The legacy compiler lowers large string switches to a generic dictionary, which faulted here in Mono.
@@ -11532,121 +11613,282 @@ namespace SimsOnlineServerHost
             try
             {
                 uint local;
+                uint existingLocal;
+                char existingKind;
+                ulong existingObj;
+
                 switch (operation)
                 {
-                    case 'o':
-                        local = sClientAudio.StartObjectSound(obj, BridgeCodec.DecodeText(f[5]), f[6] == "1");
-                        KeepSound(uint.Parse(f[4], c), local);
-                        break;
-                    case 'w':
-                        local = sClientAudio.StartObjectSoundWithFlags(obj, BridgeCodec.DecodeText(f[5]), uint.Parse(f[6], c));
-                        KeepSound(uint.Parse(f[4], c), local);
-                        break;
                     case 'x':
                         {
-                            uint server = uint.Parse(f[4], c);
-                            if (sClientSoundHandles.TryGetValue(server, out local))
+                            uint server;
+                            if (f.Length < 5 || !uint.TryParse(f[4], NumberStyles.None, c, out server) || server == 0u)
                             {
-                                sClientSoundHandles.Remove(server);
-                                sClientAudio.StopObjectSound(obj, local);
+                                return AudioReplayOutcome.Failed;
                             }
 
-                            break;
+                            if (sAudioReplay.TakeForStop(server, out existingLocal, out existingKind, out existingObj))
+                            {
+                                StopTrackedSound(existingLocal, existingKind, existingObj != 0uL ? existingObj : serverObj);
+                                sSoundsPlayed++;
+                            }
+
+                            return AudioReplayOutcome.Applied;
+                        }
+                    case 'y':
+                        {
+                            uint server;
+                            if (f.Length < 5 || !uint.TryParse(f[4], NumberStyles.None, c, out server) || server == 0u)
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            if (sAudioReplay.TakeForStop(server, out existingLocal, out existingKind, out existingObj))
+                            {
+                                sClientAudio.StopSoundArray(existingLocal);
+                                sSoundsPlayed++;
+                            }
+
+                            return AudioReplayOutcome.Applied;
                         }
                     case 'z':
-                        sClientAudio.StopAllObjectSound(obj);
-                        break;
-                    case 'u':
-                        sClientAudio.MuteAllObjectSounds(obj, f[4] == "1");
-                        break;
-                    case 's':
-                        if (sClientSoundHandles.TryGetValue(uint.Parse(f[4], c), out local))
                         {
-                            sClientAudio.SetSoundProperty(local, uint.Parse(f[5], c), float.Parse(f[6], c));
-                        }
-
-                        break;
-                    case 'p':
-                    case 'g':
-                        {
-                            ObjectGuid target = ReplayObject(ulong.Parse(f[4], c));
-                            if (!target.IsValid)
+                            List<uint> stoppedLocals = new List<uint>();
+                            List<char> stoppedKinds = new List<char>();
+                            sAudioReplay.TakeForStopAllObject(serverObj, stoppedLocals, stoppedKinds);
+                            ObjectGuid obj = ReplayObject(serverObj);
+                            if (obj.IsValid)
                             {
-                                return false;
+                                sClientAudio.StopAllObjectSound(obj);
+                                sSoundsPlayed++;
+                            }
+                            else if (stoppedLocals.Count > 0)
+                            {
+                                for (int i = 0; i < stoppedLocals.Count; i++)
+                                {
+                                    StopTrackedSound(stoppedLocals[i], stoppedKinds[i], 0uL);
+                                }
+
+                                sSoundsPlayed++;
                             }
 
-                            if (operation == 'p')
+                            return AudioReplayOutcome.Applied;
+                        }
+                    case 'A':
+                        {
+                            if (f.Length < 6)
                             {
-                                sClientAudio.PlayObjectPutSound(obj, target);
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            uint server;
+                            if (!uint.TryParse(f[4], NumberStyles.None, c, out server) || server == 0u)
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            if (sAudioReplay.TryFoldPendingArrayUpdate(f))
+                            {
+                                return AudioReplayOutcome.Deferred;
+                            }
+
+                            List<ulong> deps = new List<ulong>(8);
+                            if (!AudioSyncProtocol.CollectClientDependencies(f, 1, deps))
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            if (sAudioReplay.HasPendingHandle(server))
+                            {
+                                sAudioReplay.BufferPending(rawLine, f, deps.ToArray());
+                                return AudioReplayOutcome.Deferred;
+                            }
+
+                            AudioUpdateDecision updateDecision = sAudioReplay.PlanArrayUpdate(seq, server, f[5], out local);
+                            if (updateDecision == AudioUpdateDecision.NotTracked || updateDecision == AudioUpdateDecision.SuppressDuplicate)
+                            {
+                                return AudioReplayOutcome.Applied;
+                            }
+
+                            if (!AllAudioObjectsMapped(deps))
+                            {
+                                sAudioReplay.BufferPending(rawLine, f, deps.ToArray());
+                                return AudioReplayOutcome.Deferred;
+                            }
+
+                            SoundSpec[] children = ReplaySoundSpecs(f[5]);
+                            if (children == null)
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            sClientAudio.UpdateSoundArray(local, children);
+                            sAudioReplay.NoteArrayUpdated(seq, server, f[5]);
+                            sSoundsPlayed++;
+                            return AudioReplayOutcome.Applied;
+                        }
+                    case 'o':
+                    case 'w':
+                    case 'a':
+                        {
+                            List<ulong> deps = new List<ulong>(8);
+                            if (!AudioSyncProtocol.CollectClientDependencies(f, 1, deps))
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            uint server = uint.Parse(f[4], c);
+                            AudioStartDecision decision = sAudioReplay.PlanStart(seq, f, out existingLocal, out existingKind, out existingObj);
+                            if (decision == AudioStartDecision.SuppressDuplicate)
+                            {
+                                return AudioReplayOutcome.Applied;
+                            }
+
+                            if (decision == AudioStartDecision.UpdateArrayInPlace)
+                            {
+                                if (!AllAudioObjectsMapped(deps))
+                                {
+                                    string[] updateFields = new string[] { f[0], f[1], f[2], "A", f[4], f[6] };
+                                    sAudioReplay.BufferPending(string.Join("|", updateFields), updateFields, deps.ToArray());
+                                    return AudioReplayOutcome.Deferred;
+                                }
+
+                                SoundSpec[] updatedChildren = ReplaySoundSpecs(f[6]);
+                                if (updatedChildren == null)
+                                {
+                                    return AudioReplayOutcome.Failed;
+                                }
+
+                                sClientAudio.UpdateSoundArray(existingLocal, updatedChildren);
+                                sAudioReplay.NoteArrayUpdated(seq, server, f[6]);
+                                sSoundsPlayed++;
+                                return AudioReplayOutcome.Applied;
+                            }
+
+                            if (decision == AudioStartDecision.ReplaceExisting)
+                            {
+                                StopTrackedSound(existingLocal, existingKind, existingObj);
+                            }
+
+                            if (!AllAudioObjectsMapped(deps))
+                            {
+                                sAudioReplay.BufferPending(rawLine, f, deps.ToArray());
+                                return AudioReplayOutcome.Deferred;
+                            }
+
+                            if (operation == 'o')
+                            {
+                                local = sClientAudio.StartObjectSound(ReplayObject(serverObj), BridgeCodec.DecodeText(f[5]), f[6] == "1");
+                                sAudioReplay.RecordStarted(seq, f, local);
+                            }
+                            else if (operation == 'w')
+                            {
+                                local = sClientAudio.StartObjectSoundWithFlags(ReplayObject(serverObj), BridgeCodec.DecodeText(f[5]), uint.Parse(f[6], c));
+                                sAudioReplay.RecordStarted(seq, f, local);
                             }
                             else
                             {
-                                sClientAudio.PlayObjectGetSound(obj, target);
-                            }
+                                SoundSpec[] children = ReplaySoundSpecs(f[6]);
+                                if (children == null)
+                                {
+                                    return AudioReplayOutcome.Failed;
+                                }
 
-                            break;
-                        }
-                    case 'a':
-                    case 'A':
-                        {
-                            SoundSpec[] children = ReplaySoundSpecs(f[operation == 'a' ? 6 : 5]);
-                            if (children == null)
-                            {
-                                return false;
-                            }
-
-                            uint server = uint.Parse(f[4], c);
-                            if (operation == 'a')
-                            {
                                 local = sClientAudio.StartSoundArray(BridgeCodec.DecodeText(f[5]), children);
-                                KeepSound(server, local);
+                                sAudioReplay.RecordStarted(seq, f, local);
                                 if (local != 0u)
                                 {
                                     sSoundArrays++;
                                 }
                             }
-                            else if (sClientSoundHandles.TryGetValue(server, out local))
-                            {
-                                sClientAudio.UpdateSoundArray(local, children);
-                            }
 
-                            break;
-                        }
-                    case 'y':
-                        {
-                            uint server = uint.Parse(f[4], c);
-                            if (sClientSoundHandles.TryGetValue(server, out local))
-                            {
-                                sClientSoundHandles.Remove(server);
-                                sClientAudio.StopSoundArray(local);
-                            }
-
-                            break;
+                            sSoundsPlayed++;
+                            return AudioReplayOutcome.Applied;
                         }
                     case 'q':
-                        if (sClientSoundHandles.TryGetValue(uint.Parse(f[4], c), out local))
+                    case 's':
                         {
-                            sClientAudio.SetSoundArrayGain(local, float.Parse(f[5], c));
+                            List<ulong> deps = new List<ulong>(1);
+                            if (!AudioSyncProtocol.CollectClientDependencies(f, 1, deps))
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
+
+                            uint server = uint.Parse(f[4], c);
+                            if (sAudioReplay.HasPendingHandle(server))
+                            {
+                                sAudioReplay.BufferPending(rawLine, f, deps.ToArray());
+                                return AudioReplayOutcome.Deferred;
+                            }
+
+                            if (sAudioReplay.TryGetActiveHandle(server, out local))
+                            {
+                                if (operation == 'q')
+                                {
+                                    sClientAudio.SetSoundArrayGain(local, float.Parse(f[5], c));
+                                }
+                                else
+                                {
+                                    sClientAudio.SetSoundProperty(local, uint.Parse(f[5], c), float.Parse(f[6], c));
+                                }
+
+                                sSoundsPlayed++;
+                            }
+
+                            return AudioReplayOutcome.Applied;
                         }
-
-                        break;
+                    case 'u':
+                    case 'p':
+                    case 'g':
                     case 'P':
-                        sClientAudio.PlayObjectPutOnFloorSound(obj);
-                        break;
                     case 'G':
-                        sClientAudio.PlayObjectGetFromFloorSound(obj);
-                        break;
-                    default:
-                        return false;
-                }
+                        {
+                            List<ulong> deps = new List<ulong>(2);
+                            if (!AudioSyncProtocol.CollectClientDependencies(f, 1, deps))
+                            {
+                                return AudioReplayOutcome.Failed;
+                            }
 
-                sSoundsPlayed++;
-                return true;
+                            if (!AllAudioObjectsMapped(deps))
+                            {
+                                sAudioReplay.BufferPending(rawLine, f, deps.ToArray());
+                                return AudioReplayOutcome.Deferred;
+                            }
+
+                            ObjectGuid obj = ReplayObject(serverObj);
+                            if (operation == 'u')
+                            {
+                                sClientAudio.MuteAllObjectSounds(obj, f[4] == "1");
+                            }
+                            else if (operation == 'p')
+                            {
+                                sClientAudio.PlayObjectPutSound(obj, ReplayObject(ulong.Parse(f[4], c)));
+                            }
+                            else if (operation == 'g')
+                            {
+                                sClientAudio.PlayObjectGetSound(obj, ReplayObject(ulong.Parse(f[4], c)));
+                            }
+                            else if (operation == 'P')
+                            {
+                                sClientAudio.PlayObjectPutOnFloorSound(obj);
+                            }
+                            else
+                            {
+                                sClientAudio.PlayObjectGetFromFloorSound(obj);
+                            }
+
+                            sSoundsPlayed++;
+                            return AudioReplayOutcome.Applied;
+                        }
+                    default:
+                        return AudioReplayOutcome.Failed;
+                }
             }
             catch (Exception)
             {
                 sSoundsFailed++;
-                return false;
+                SwallowedErrors.Note();
+                return AudioReplayOutcome.Failed;
             }
         }
 
@@ -11654,52 +11896,93 @@ namespace SimsOnlineServerHost
         // point on this client (lots and terrain are where they are on every game); the server's handle maps to this client's.
         private static long sPointSounds;
 
-        private static bool ReplayPointSound(string[] f)
+        private static AudioReplayOutcome ReplayPointSound(string[] f, string rawLine)
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             try
             {
+                if (f.Length < 5)
+                {
+                    return AudioReplayOutcome.Failed;
+                }
+
+                uint server;
+                if (!uint.TryParse(f[4], NumberStyles.None, c, out server) || server == 0u)
+                {
+                    return AudioReplayOutcome.Failed;
+                }
+
+                long seq = ClientAudioState.ParseSeq(f);
                 uint local;
-                uint server = uint.Parse(f[4], c);
+                uint existingLocal;
+                char existingKind;
+                ulong existingObj;
                 switch (f[3])
                 {
                     case "t":
+                        if (f.Length < 9)
+                        {
+                            return AudioReplayOutcome.Failed;
+                        }
+
+                        AudioStartDecision decision = sAudioReplay.PlanStart(seq, f, out existingLocal, out existingKind, out existingObj);
+                        if (decision == AudioStartDecision.SuppressDuplicate)
+                        {
+                            return AudioReplayOutcome.Applied;
+                        }
+
+                        if (decision == AudioStartDecision.ReplaceExisting)
+                        {
+                            StopTrackedSound(existingLocal, existingKind, existingObj);
+                        }
+
                         local = sClientAudio.StartSound(BridgeCodec.DecodeText(f[8]), new Vector3(float.Parse(f[5], c), float.Parse(f[6], c), float.Parse(f[7], c)));
-                        KeepSound(server, local);
+                        sAudioReplay.RecordStarted(seq, f, local);
                         if (local == 0u)
                         {
                             sSoundsFailed++;
-                            return false;
+                            return AudioReplayOutcome.Failed;
                         }
 
                         sPointSounds++;
-                        break;
+                        sSoundsPlayed++;
+                        return AudioReplayOutcome.Applied;
                     case "x":
-                        if (sClientSoundHandles.TryGetValue(server, out local))
+                        if (sAudioReplay.TakeForStop(server, out existingLocal, out existingKind, out existingObj))
                         {
-                            sClientSoundHandles.Remove(server);
-                            sClientAudio.StopSound(local);
+                            sClientAudio.StopSound(existingLocal);
+                            sSoundsPlayed++;
                         }
 
-                        break;
+                        return AudioReplayOutcome.Applied;
                     case "s":
-                        if (sClientSoundHandles.TryGetValue(server, out local))
+                        if (f.Length < 7)
+                        {
+                            return AudioReplayOutcome.Failed;
+                        }
+
+                        if (sAudioReplay.HasPendingHandle(server))
+                        {
+                            sAudioReplay.BufferPending(rawLine, f, new ulong[0]);
+                            return AudioReplayOutcome.Deferred;
+                        }
+
+                        if (sAudioReplay.TryGetActiveHandle(server, out local))
                         {
                             sClientAudio.SetSoundProperty(local, uint.Parse(f[5], c), float.Parse(f[6], c));
+                            sSoundsPlayed++;
                         }
 
-                        break;
+                        return AudioReplayOutcome.Applied;
                     default:
-                        return false;
+                        return AudioReplayOutcome.Failed;
                 }
-
-                sSoundsPlayed++;
-                return true;
             }
             catch (Exception)
             {
                 sSoundsFailed++;
-                return false;
+                SwallowedErrors.Note();
+                return AudioReplayOutcome.Failed;
             }
         }
 
@@ -11728,16 +12011,6 @@ namespace SimsOnlineServerHost
             }
 
             return specs;
-        }
-
-        private static void KeepSound(uint server, uint local)
-        {
-            if (sClientSoundHandles.Count > 2048)
-            {
-                sClientSoundHandles.Clear();
-            }
-
-            sClientSoundHandles[server] = local;
         }
 
         // Client side of the direct-animation boundary (AnimationRecorder): the same calls on this client's copy, through
@@ -14105,8 +14378,23 @@ namespace SimsOnlineServerHost
                 RecordReplaySkip(SkipSiteResetDropped, sRouteReleasedLines[i]);
             }
 
+            List<string> waitingAudio = sAudioReplay.PendingLinesSnapshot();
+            for (int i = 0; i < waitingAudio.Count; i++)
+            {
+                RecordReplaySkip(SkipSiteResetDropped, waitingAudio[i]);
+            }
+
             try
             {
+                List<uint> activeSounds = new List<uint>();
+                List<char> activeKinds = new List<char>();
+                List<ulong> activeObjs = new List<ulong>();
+                sAudioReplay.TakeAllForReset(activeSounds, activeKinds, activeObjs);
+                for (int i = 0; i < activeSounds.Count; i++)
+                {
+                    StopTrackedSound(activeSounds[i], activeKinds[i], activeObjs[i]);
+                }
+
                 List<ulong> created = new List<ulong>();
                 foreach (KeyValuePair<ulong, ObjectGuid> alias in sObjectAliases)
                 {
@@ -14251,6 +14539,14 @@ namespace SimsOnlineServerHost
         private static bool DropStreamObject(string[] f)
         {
             ulong id = ulong.Parse(f[2], CultureInfo.InvariantCulture);
+            List<uint> droppedSounds = new List<uint>();
+            List<char> droppedKinds = new List<char>();
+            sAudioReplay.DropObject(id, droppedSounds, droppedKinds);
+            for (int i = 0; i < droppedSounds.Count; i++)
+            {
+                StopTrackedSound(droppedSounds[i], droppedKinds[i], id);
+            }
+
             sStandIns.Remove(id); // its effects end with their own stop / dispose lines
             ObjectGuid copyId;
             if (!sObjectAliases.TryGetValue(id, out copyId))
@@ -14729,6 +15025,11 @@ namespace SimsOnlineServerHost
                 sReplayPending.Remove(ready[i]);
             }
 
+            if (sAudioReplay.PendingCount > 0 && sAudioReplay.HasReady(new AudioObjectCheck(IsStreamObjectMapped)))
+            {
+                work.AddRange(sAudioReplay.TakeReady(new AudioObjectCheck(IsStreamObjectMapped)));
+            }
+
             int releasedEnd = work.Count + sRouteReleasedLines.Count;
             int releasedStart = work.Count;
             if (sRouteReleasedLines.Count > 0)
@@ -14867,6 +15168,10 @@ namespace SimsOnlineServerHost
                         if (kind == "O" ? ResolveStreamObject(f) : DropStreamObject(f))
                         {
                             applied++;
+                            if (kind == "O")
+                            {
+                                InsertReadyAudio(work, wi);
+                            }
                         }
                         else
                         {
@@ -14955,15 +15260,17 @@ namespace SimsOnlineServerHost
 
                     if (kind == "Au")
                     {
-                        if (ReplayAudio(f))
+                        AudioReplayOutcome outcome = ReplayAudio(f, line);
+                        if (outcome == AudioReplayOutcome.Applied)
                         {
                             applied++;
                         }
-                        else
+                        else if (outcome == AudioReplayOutcome.Failed)
                         {
                             skipped++; RecordReplaySkip(7112, line);
                         }
 
+                        InsertReadyAudio(work, wi);
                         continue;
                     }
 
@@ -15577,6 +15884,7 @@ namespace SimsOnlineServerHost
                 + "/points:" + sPointSounds.ToString(c) + "/stingsPlayed:" + sStingsPlayed.ToString(c) + ",pointLines:" + AudioRecorder.PointLines.ToString(c)
                 + ",pointsOwn:" + AudioRecorder.PointsOwn.ToString(c) + ",pointsSent:" + SacsRecorder.PointSoundsSent.ToString(c)
                 + ",stings:" + AudioRecorder.Stings.ToString(c) + "/stingsSent:" + sStingsSent.ToString(c) + "/stingsUnowned:" + AudioRecorder.StingsUnowned.ToString(c)
+                + ",pending:" + sAudioReplay.PendingCount.ToString(c) + "/deduped:" + sAudioReplay.DuplicateSuppressed.ToString(c) + "/deferred:" + sAudioReplay.DeferredCount.ToString(c)
                 + ";lookat=" + LookAtRecorder.Report()
                 + ";objects2=installed:" + (ObjectsRecorder.Installed ? "1" : "0") + ",lines:" + ObjectsRecorder.Lines.ToString(c) + ",client:"
                 + BoundaryReplay.Report(BoundaryReplay.Objects) + ";standUpTasks=" + sStandUpTasks.ToString(CultureInfo.InvariantCulture) + "/maxMs:" + sStandUpTaskMaxMs.ToString(CultureInfo.InvariantCulture) + "/open:" + sStandingUp.Count.ToString(CultureInfo.InvariantCulture)

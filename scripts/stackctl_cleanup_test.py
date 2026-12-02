@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -334,6 +335,93 @@ class ControllerLaunch(unittest.TestCase):
             self.assertEqual(stackctl.main(), 0)
             self.assertEqual(cmd_launch.call_args.args[1].windows_desktop, r"WinSta0\Default")
             self.assertEqual(stackctl.os.environ.get(stackctl.WINDOWS_DESKTOP_ENV), r"WinSta0\Default")
+
+
+GAME_STYLE = "[options]\r\nedgescrolling = 0\r\n\r\nsimquality = 3\r\n\r\ntexturequality = 2\r\n\r\ntreequality = 3\r\n\r\n"
+
+
+class PinOptions(unittest.TestCase):
+    def test_sets_both_keys_and_keeps_the_rest(self):
+        text, changed = stackctl.pin_options(GAME_STYLE)
+        self.assertEqual(changed, ["simquality", "texturequality"])
+        self.assertEqual(text, GAME_STYLE.replace("simquality = 3", "simquality = 1")
+                         .replace("texturequality = 2", "texturequality = 1"))
+
+    def test_already_pinned_is_unchanged(self):
+        pinned, _ = stackctl.pin_options(GAME_STYLE)
+        again, changed = stackctl.pin_options(pinned)
+        self.assertEqual(changed, [])
+        self.assertIs(again, pinned)
+
+    def test_missing_key_is_added_in_the_file_style(self):
+        text, changed = stackctl.pin_options("[options]\r\nsimquality = 1\r\n\r\n")
+        self.assertEqual(changed, ["texturequality"])
+        self.assertEqual(text, "[options]\r\nsimquality = 1\r\n\r\ntexturequality = 1\r\n\r\n")
+
+    def test_lf_file_and_odd_spacing(self):
+        text, changed = stackctl.pin_options("[options]\nSimQuality=2\ntexturequality   =  1\n")
+        self.assertEqual(changed, ["simquality"])
+        self.assertEqual(text, "[options]\nsimquality = 1\ntexturequality   =  1\n")
+
+
+class PinServerQuality(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.profile = Path(self.tmp.name) / "Documents" / "Electronic Arts" / "The Sims 3"
+        self.profile.mkdir(parents=True)
+        self.ini = self.profile / "Options.ini"
+        env = mock.patch.dict(os.environ, {"SIMSONLINE_REAL_PROFILE": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.plat = SimpleNamespace(home_dir=self.tmp.name)
+
+    def test_profile_is_documents_under_home(self):
+        self.assertEqual(stackctl.server_options_ini(self.plat), str(self.ini))
+
+    def test_profile_override(self):
+        with mock.patch.dict(os.environ, {"SIMSONLINE_REAL_PROFILE": "X:/p"}):
+            self.assertEqual(stackctl.server_options_ini(self.plat), os.path.join("X:/p", "Options.ini"))
+
+    def test_rewrites_the_file(self):
+        self.ini.write_bytes(GAME_STYLE.encode())
+        status = stackctl.pin_server_quality(SimpleNamespace(keep_server_quality=False), self.plat)
+        self.assertIn("set simquality=1, texturequality=1", status)
+        data = self.ini.read_bytes().decode()
+        self.assertIn("\r\nsimquality = 1\r\n", data)
+        self.assertIn("\r\ntexturequality = 1\r\n", data)
+        self.assertIn("treequality = 3", data)
+        self.assertFalse((self.profile / "Options.ini.stackctl-tmp").exists())
+
+    def test_flag_leaves_the_file(self):
+        self.ini.write_bytes(GAME_STYLE.encode())
+        status = stackctl.pin_server_quality(SimpleNamespace(keep_server_quality=True), self.plat)
+        self.assertIn("--keep-server-quality", status)
+        self.assertEqual(self.ini.read_bytes(), GAME_STYLE.encode())
+
+    def test_missing_file_is_not_created(self):
+        status = stackctl.pin_server_quality(SimpleNamespace(keep_server_quality=False), self.plat)
+        self.assertIn("no Options.ini", status)
+        self.assertFalse(self.ini.exists())
+
+    def test_flag_parses_and_defaults_off(self):
+        self.assertFalse(stackctl.Args.keep_server_quality)
+
+    def test_launch_server_pins_before_the_controller_starts(self):
+        order = []
+        args = SimpleNamespace(json_mode=False, endpoint="127.0.0.1:1")
+        with (
+            mock.patch.object(stackctl, "_front_door_enabled", return_value=False),
+            mock.patch.object(stackctl, "_server_controller_pids", return_value=[]),
+            mock.patch.object(stackctl, "save_run_logs"),
+            mock.patch.object(stackctl, "_build_server_args", return_value=["x"]),
+            mock.patch.object(stackctl, "pin_server_quality", side_effect=lambda *a: order.append("pin") or "ok"),
+            mock.patch.object(stackctl, "launch_controller", side_effect=lambda *a: order.append("launch")),
+            mock.patch.object(stackctl, "cprint"),
+            mock.patch.object(stackctl.os.path, "exists", return_value=False),
+        ):
+            stackctl.launch_server(args)
+        self.assertEqual(order, ["pin", "launch"])
 
 
 if __name__ == "__main__":

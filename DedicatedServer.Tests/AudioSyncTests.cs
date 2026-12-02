@@ -289,7 +289,12 @@ internal static partial class Program
         string sacsRecorder = File.ReadAllText(Path.Combine(root, "SimsOnlineServerHostMod", "SacsRecorder.cs"));
         Assert(sacsRecorder.Contains("AnnounceSnapshotAudio") && sacsRecorder.Contains("AudioSyncProtocol.CollectAnnouncedObjects"),
             "SacsRecorder must announce primary and child audio objects.");
-        // Note: client-side ServerHostMain.cs ReplayAudio/ApplyReplayBatch wiring of ClientAudioState (sAudioReplay)
-        // from ag/mod-audio-sync (368a61d6) is staged separately to avoid editing ServerHostMain.cs concurrently.
+
+        string serverMain = File.ReadAllText(Path.Combine(root, "SimsOnlineServerHostMod", "ServerHostMain.cs"));
+        Assert(serverMain.Contains("sAudioReplay.TakeReady") && serverMain.Contains("sAudioReplay.PlanStart")
+            && serverMain.Contains("sAudioReplay.TryFoldPendingArrayUpdate")
+            && serverMain.Contains("sAudioReplay.DropObject")
+            && serverMain.Contains("sAudioReplay.TakeAllForReset"),
+            "ServerHostMain must route ReplayAudio, ResetPresentation, DropStreamObject, and ApplyReplayBatch through ClientAudioState.");
     }
 }

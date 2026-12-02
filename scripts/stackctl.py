@@ -175,6 +175,8 @@ Flags (after the verb):
   --probe            status: probe the bridge even when another session holds the stack claim
   --timeout N        wait-ready/boot timeout in seconds (default 600)
   --require-client   wait-ready: require client listener too
+  --keep-server-quality  server launches: leave Options.ini as is (default: simquality and texturequality set to 1
+                     before the server game starts; the game rewrites the file at exit)
 
 Exit codes:
   wait-ready/boot-*: 0=ready, 1=timeout, 2=boot failed
@@ -1523,6 +1525,7 @@ class Args:
     player_command_timeout = 0
     bridge_trace = False
     minimize_server_ts3 = False
+    keep_server_quality = False
     build = False
     front_door = False
     front_door_bin = None
@@ -1603,6 +1606,9 @@ def main():
                               help="player-paced command timeout (0=default 10s)")
     global_flags.add_argument("--minimize-server-ts3", action="store_true",
                               help="minimize the server TS3 window once ready")
+    global_flags.add_argument("--keep-server-quality", action="store_true",
+                              help="leave the server's Options.ini as is (default: simquality and texturequality "
+                                   "set to 1 before the server game starts)")
     global_flags.add_argument("--client-wineprefix", default=None,
                               help="client Wine prefix path (Linux)")
     global_flags.add_argument("--client2-wineprefix", default=None,
@@ -1686,6 +1692,7 @@ def main():
     A.player_command_timeout = args.player_command_timeout
     A.bridge_trace = args.bridge_trace
     A.minimize_server_ts3 = getattr(args, "minimize_server_ts3", False)
+    A.keep_server_quality = getattr(args, "keep_server_quality", False)
     A.build = args.build
     A.front_door = args.front_door
     A.front_door_bin = args.front_door_bin
@@ -2454,6 +2461,78 @@ def _build_client_args(args, player_id=1, bridgectl=CLIENT_BRIDGECTL, wineprefix
     return [exe] + cmd_args[cmd_args.index("--") + 1:] if exe else ["dotnet"] + cmd_args
 
 
+# The server game's render quality, pinned low before every launch (2026-11-18). Nobody watches the server's window,
+# and the game writes Options.ini back at exit, so a value set from inside the game or by hand does not stay: the file
+# is rewritten here before the game starts. --keep-server-quality leaves the file alone.
+SERVER_QUALITY_OPTIONS = (("simquality", "1"), ("texturequality", "1"))
+
+
+def server_options_ini(plat=None):
+    """The server profile's Options.ini. The server game runs unboxed: on Windows it uses this user's Documents (the
+    same folder quick_loop.py's REAL names; SIMSONLINE_REAL_PROFILE overrides it); under Wine its prefix (~/.sims3)
+    has Documents linked to ~/Documents, so the same relative path from $HOME."""
+    plat = plat or Platform()
+    profile = os.environ.get("SIMSONLINE_REAL_PROFILE") or os.path.join(
+        getattr(plat, "home_dir", None) or "", "Documents", "Electronic Arts", "The Sims 3")
+    return os.path.join(profile, "Options.ini")
+
+
+def pin_options(text, pins=SERVER_QUALITY_OPTIONS):
+    """(new text, changed keys) with each `key = value` line of pins set. A key the file lacks is added at the end in
+    the file's own style (the game writes `key = value`, a blank line after each, CRLF)."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+    changed = []
+    for key, value in pins:
+        pattern = re.compile(r"^\s*" + re.escape(key) + r"\s*=\s*(.*?)\s*$", re.IGNORECASE)
+        found = False
+        for i, line in enumerate(lines):
+            m = pattern.match(line)
+            if m:
+                found = True
+                if m.group(1) != value:
+                    lines[i] = f"{key} = {value}"
+                    changed.append(key)
+        if not found:
+            while lines and lines[-1] == "":
+                lines.pop()
+            lines += ["", f"{key} = {value}", "", ""]
+            changed.append(key)
+    if not changed:
+        return text, []
+    out = newline.join(lines)
+    if not out.endswith(newline):
+        out += newline
+    return out, changed
+
+
+def pin_server_quality(args, plat=None):
+    """Set SERVER_QUALITY_OPTIONS in the server's Options.ini before its game starts. A missing file is left missing
+    (the game writes its defaults on the first run; the next launch pins them). Returns a one-line status."""
+    if getattr(args, "keep_server_quality", False):
+        return "server quality: left as is (--keep-server-quality)"
+    path = server_options_ini(plat)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return f"server quality: no Options.ini at {path} (the game writes one on its first run)"
+    except OSError as e:
+        return f"server quality: cannot read {path}: {e}"
+    text = raw.decode("utf-8", errors="surrogateescape")
+    new, changed = pin_options(text)
+    if not changed:
+        return "server quality: already " + ", ".join(f"{k}={v}" for k, v in SERVER_QUALITY_OPTIONS)
+    tmp = path + ".stackctl-tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(new.encode("utf-8", errors="surrogateescape"))
+        os.replace(tmp, path)
+    except OSError as e:
+        return f"server quality: cannot write {path}: {e}"
+    return "server quality: set " + ", ".join(f"{k}={v}" for k, v in SERVER_QUALITY_OPTIONS if k in changed)
+
+
 def launch_server(args):
     """Launch the server controller. Kills any stale controller first (recycles if port in use)."""
     plat = Platform()
@@ -2480,6 +2559,7 @@ def launch_server(args):
             pass
     if cmd_args is None:
         cmd_args = _build_server_args(args)
+    cprint(pin_server_quality(args, plat))  # before the controller starts the game, which rewrites the file at exit
     _launch_procs["server"] = launch_controller(cmd_args, "server", SERVER_LOG, REPO)
     if args.json_mode:
         _emit_event("launched", "launching", "server", None)
