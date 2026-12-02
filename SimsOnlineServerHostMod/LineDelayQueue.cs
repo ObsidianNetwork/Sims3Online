@@ -15,7 +15,10 @@ namespace SimsOnlineServerHost
     //     turned down while batches wait, the newer ones still follow the older ones.
     //   - A Sim whose walk line (Rs) waits in the queue counts as about to walk, so a transform of it that arrives
     //     meanwhile is not taken for a moving object.
-    internal sealed class LineDelayQueue
+    //   - A batch carries the presentation session it was queued under (PresentationSession). A reset drops every
+    //     waiting batch (Drop), and a batch from an older session that is applied anyway is rejected at apply: its ids
+    //     resolve then, so it would land on the objects the reset rebuilt.
+    internal sealed class LineDelayQueue : ISessionOwned
     {
         internal sealed class Batch
         {
@@ -23,34 +26,57 @@ namespace SimsOnlineServerHost
             public long ArrivedMs;
             public long DueMs;
             public string[] Walkers; // the Sims with a walk line in this batch
+            public int Generation; // the presentation session it was queued under
         }
 
         private readonly List<Batch> mQueue = new List<Batch>();
         private int mHead;
         private long mLastDueMs;
         private readonly Dictionary<string, int> mPendingWalks = new Dictionary<string, int>();
+        private int mGeneration;
+
+        // Each line a reset drops, for the caller's skip record; null: only counted.
+        internal SessionLineSink Dropped;
 
         internal int Waiting
         {
             get { return mQueue.Count - mHead; }
         }
 
-        // Drops every waiting batch (e.g., on presentation reset). Returns the lines dropped.
-        internal int Clear()
+        public string Name
         {
+            get { return "lineDelay"; }
+        }
+
+        // The session new batches are stamped with.
+        internal int Generation
+        {
+            get { return mGeneration; }
+        }
+
+        // A new session: every waiting batch goes. Returns the lines dropped.
+        public int Drop(int newGeneration)
+        {
+            mGeneration = newGeneration;
             int lines = 0;
             for (int i = mHead; i < mQueue.Count; i++)
             {
                 Batch batch = mQueue[i];
-                if (batch != null && batch.Lines != null)
+                if (batch == null || batch.Lines == null)
                 {
-                    lines += batch.Lines.Length;
+                    continue;
+                }
+
+                lines += batch.Lines.Length;
+                for (int k = 0; Dropped != null && k < batch.Lines.Length; k++)
+                {
+                    Dropped(batch.Lines[k]);
                 }
             }
 
             mQueue.Clear();
             mHead = 0;
-            mLastDueMs = 0L;
+            mLastDueMs = 0;
             mPendingWalks.Clear();
             return lines;
         }
@@ -71,6 +97,7 @@ namespace SimsOnlineServerHost
             Batch batch = new Batch();
             batch.Lines = lines;
             batch.ArrivedMs = nowMs;
+            batch.Generation = mGeneration;
             long due = nowMs + (long)Math.Max(0.0, delayMs);
             batch.DueMs = due > mLastDueMs ? due : mLastDueMs;
             mLastDueMs = batch.DueMs;
@@ -101,6 +128,19 @@ namespace SimsOnlineServerHost
 
             batch.Walkers = walkers == null ? null : walkers.ToArray();
             mQueue.Add(batch);
+        }
+
+        // The oldest batch when its time has come, otherwise null, left in the queue (piece 7: the budget prices it
+        // before Next takes it).
+        internal Batch Peek(long nowMs)
+        {
+            if (mHead >= mQueue.Count)
+            {
+                return null;
+            }
+
+            Batch batch = mQueue[mHead];
+            return batch.DueMs > nowMs ? null : batch;
         }
 
         // The oldest batch when its time has come, otherwise null. Its walk lines no longer count as waiting.

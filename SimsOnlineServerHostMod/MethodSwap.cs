@@ -43,6 +43,35 @@ namespace SimsOnlineServerHost
     // server, so the client's own game never sends one home, whoever it is (the fork's PresenterHook.IsPuppet: presenter
     // on and not the player's own Sim; it answers false on the server, where presenter mode is off).
     // Status: goHomeSwap=off|on|skipped:<why>,goHomeCalls=N,goHomeRefused=N,goHomePuppets=N,goHomeLast=<FirstName>/<id>/<level>.
+    //
+    // The third swap is Sim.LoopIdle, with its own switch: the package tunable kLoopIdleSwap
+    // (True unless SIMSONLINE_LOOPIDLE_SWAP=0 on the build) or the tunable swap.loop-idle. The game's routing code calls LoopIdle
+    // when a route has to wait or make room at a portal (PortalComponent's lane wait and
+    // PushSimsAtPortalDestRouteInterruptCallback, RoutingComponent.PushSims with waitForPushes, the steering
+    // adaptor's push at the destination), and LoopIdle throws "Attempt to call LoopIdle from another thread" on any
+    // task but the Sim's own. A client's copy walks on the presentation module's task (Walks: DoRoute with
+    // ExecutionFromNonSimTaskIsSafe), so contention at a staircase or a door ended the copy's walk and it stood until
+    // the walk-end snap (ride m3, both clients: 1.5 s into the porch climb, a 5.41 m snap). On a client, a call from
+    // another task for a Sim with no sync target now returns without idling (the stream carries the server Sim's idle);
+    // the server, the Sim's own task and a Sim in a synchronised pair go through the original. It is the first swap of
+    // an instance method: the stub and the replacement are instance methods of LoopIdleShape with LoopIdle's own
+    // shape (this, no parameters, void), so every caller's argument count stays right, and `this` is the Sim.
+    // Status: loopIdleSwap=off|on|skipped:<why>|error:<type>,loopIdleCalls=N,loopIdleSkips=N,loopIdleLast=<sim id>.
+    //
+    // The fourth swap is Sim.SwitchToOutfitWithSpin(ClothesChangeReason) (2026-11-16), with its own switch: the package
+    // tunable kOutfitReasonSwap (True unless SIMSONLINE_OUTFIT_SWAP=0 on the build) or the tunable swap.outfit-reason. It is the
+    // game's entry for an outfit change it decides itself, by a reason: the weather, the room, going off the lot, work.
+    // The route adaptor asks it before every route (SimScriptAdaptor: GoingOffLot, GoingOutside, LeavingRoom). A copy
+    // walks its own plan and starts a route again at each of the server's legs, so a client's game asked at moments
+    // the server's game did not, and decided by its own weather. Ride 050220 on boot claude-tick1, both clients: as
+    // the copy left the porch stairs for its run to the car the client's game changed its outfit with the spin
+    // (0.5 s, 18:02:27.5); the server's Sim did not change until 18:02:51. The copy's run began 0.9 s after the
+    // server's, it walked 0.67 times the server's speed for 3 s and boarded 490 ms late (the scorer: pace, two
+    // teleports, a slide of 6.89 m). A copy's outfit is the server's: the Ou line carries the category and index
+    // (ServerHostMain.ReplayOutfit) and the spin streams as animation. On a client the call now returns without
+    // changing anything unless outfit.own-change is 1; the server goes through the original. The other overloads
+    // (a category, an outfit key, a helper: interactions and the replay) are untouched.
+    // Status: outfitSwap=off|on|skipped:<why>|error:<type>,outfitCalls=N,outfitSkips=N,outfitLast=<sim id>/<reason>.
     internal static class MethodSwap
     {
         internal const string TunableName = "swap.stream-owns-idle";
@@ -61,6 +90,92 @@ namespace SimsOnlineServerHost
         private static bool sPuppetResolved;
         public static string GoHomeLast = "-"; // the last call's Sim and level (which Sims a client's own game sends home)
         private static string sGoHomeStatus = "off";
+
+        internal const string LoopIdleTunableName = "swap.loop-idle";
+        public static long LoopIdleCalls;
+        public static long LoopIdleSkips;
+        public static ulong LoopIdleLast; // the last Sim whose LoopIdle from another task was skipped
+        private static string sLoopIdleStatus = "off";
+
+        internal const string OutfitTunableName = "swap.outfit-reason";
+        public static long OutfitCalls;
+        public static long OutfitSkips;
+        public static string OutfitLast = "-"; // the last copy whose own outfit change was skipped, and the reason
+        private static string sOutfitStatus = "off";
+
+        // Sim.LoopIdle's shape: an instance method, no parameters, void. After Install `this` is a Sim in both.
+        public sealed class LoopIdleShape
+        {
+            // Receives LoopIdle's header; its own body never runs after Install.
+            public void Stub()
+            {
+                LoopIdleLast = 0;
+            }
+
+            // Runs under LoopIdle's MonoMethod.
+            public void Hook()
+            {
+                object self = this;
+                Sim sim = self as Sim;
+                LoopIdleCalls++;
+                if (sim != null && !ServerHostMain.IsServerRole && sim.SynchronizationTarget == null
+                    && Sims3.SimIFace.Simulator.CurrentTask != sim.ObjectId)
+                {
+                    LoopIdleSkips++;
+                    LoopIdleLast = sim.ObjectId.Value;
+                    try
+                    {
+                        MotionWatch.Note(LoopIdleLast, "LoopIdle from another task skipped (a route's wait or push at a portal)");
+                    }
+                    catch (Exception)
+                    {
+                        // Diagnostic MotionWatch logging must never abort the animation swap hook.
+                        SwallowedErrors.Note();
+                    }
+
+                    return;
+                }
+
+                Stub();
+            }
+        }
+
+        // Sim.SwitchToOutfitWithSpin(ClothesChangeReason)'s shape: an instance method, one parameter, void. After
+        // Install `this` is a Sim in both.
+        public sealed class OutfitReasonShape
+        {
+            // Receives the game method's header; its own body never runs after Install.
+            public void Stub(Sim.ClothesChangeReason reason)
+            {
+                OutfitLast = "-";
+            }
+
+            // Runs under the game method's MonoMethod.
+            public void Hook(Sim.ClothesChangeReason reason)
+            {
+                object self = this;
+                Sim sim = self as Sim;
+                OutfitCalls++;
+                if (sim != null && !ServerHostMain.IsServerRole && Tunables.Get("outfit.own-change", 0.0) < 1.0)
+                {
+                    OutfitSkips++;
+                    try
+                    {
+                        OutfitLast = sim.ObjectId.Value.ToString(CultureInfo.InvariantCulture) + "/" + reason.ToString();
+                        MotionWatch.Note(sim.ObjectId.Value, "outfit change of the client's own game skipped (" + reason.ToString() + "): the server's outfit line decides");
+                    }
+                    catch (Exception)
+                    {
+                        // Diagnostic MotionWatch logging must never abort the outfit swap hook.
+                        SwallowedErrors.Note();
+                    }
+
+                    return;
+                }
+
+                Stub(reason);
+            }
+        }
 
         // Receives StreamOwnsIdle's header; its own body never runs after Install.
         public static bool StreamOwnsIdleStub(Sim sim)
@@ -148,7 +263,11 @@ namespace SimsOnlineServerHost
         {
             return "methodSwap=" + sStatus + ",methodSwapHits=" + Hits.ToString(CultureInfo.InvariantCulture)
                 + ",goHomeSwap=" + sGoHomeStatus + ",goHomeCalls=" + GoHomeCalls.ToString(CultureInfo.InvariantCulture)
-                + ",goHomeRefused=" + GoHomeRefused.ToString(CultureInfo.InvariantCulture) + ",goHomePuppets=" + GoHomePuppets.ToString(CultureInfo.InvariantCulture) + ",goHomeLast=" + GoHomeLast;
+                + ",goHomeRefused=" + GoHomeRefused.ToString(CultureInfo.InvariantCulture) + ",goHomePuppets=" + GoHomePuppets.ToString(CultureInfo.InvariantCulture) + ",goHomeLast=" + GoHomeLast
+                + ",loopIdleSwap=" + sLoopIdleStatus + ",loopIdleCalls=" + LoopIdleCalls.ToString(CultureInfo.InvariantCulture)
+                + ",loopIdleSkips=" + LoopIdleSkips.ToString(CultureInfo.InvariantCulture) + ",loopIdleLast=" + LoopIdleLast.ToString(CultureInfo.InvariantCulture)
+                + ",outfitSwap=" + sOutfitStatus + ",outfitCalls=" + OutfitCalls.ToString(CultureInfo.InvariantCulture)
+                + ",outfitSkips=" + OutfitSkips.ToString(CultureInfo.InvariantCulture) + ",outfitLast=" + OutfitLast;
         }
 
         private static bool Wanted()
@@ -174,6 +293,16 @@ namespace SimsOnlineServerHost
         // OnStartupApp, after the startup commands and before the bridge pump: the swap, when wanted and safe.
         internal static void Install()
         {
+            if (Initializer.LoopIdleSwapWanted || Tunables.Get(LoopIdleTunableName, 0.0) >= 1.0)
+            {
+                sLoopIdleStatus = InstallLoopIdle();
+            }
+
+            if (Initializer.OutfitReasonSwapWanted || Tunables.Get(OutfitTunableName, 0.0) >= 1.0)
+            {
+                sOutfitStatus = InstallOutfitReason();
+            }
+
             try
             {
                 if (!Wanted())
@@ -220,6 +349,74 @@ namespace SimsOnlineServerHost
             catch (Exception ex)
             {
                 sStatus = "error:" + ex.GetType().Name;
+            }
+        }
+
+        // The stock game's own instance method, so no fork is needed; the status for Describe.
+        private static string InstallLoopIdle()
+        {
+            try
+            {
+                BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
+                MethodInfo target = typeof(Sim).GetMethod("LoopIdle", flags, null, Type.EmptyTypes, null);
+                MethodInfo stub = typeof(LoopIdleShape).GetMethod("Stub", flags, null, Type.EmptyTypes, null);
+                MethodInfo repl = typeof(LoopIdleShape).GetMethod("Hook", flags, null, Type.EmptyTypes, null);
+                if (target == null || stub == null || repl == null)
+                {
+                    return "skipped:no-method";
+                }
+
+                if (target.IsVirtual || target.IsStatic)
+                {
+                    return "skipped:shape";
+                }
+
+                if (RuntimeMethodWord(target) != 0 || RuntimeMethodWord(stub) != 0)
+                {
+                    return "skipped:resolved-already";
+                }
+
+                Swap(stub, target);
+                Swap(target, repl);
+                return "on";
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.GetType().Name;
+            }
+        }
+
+        private static string InstallOutfitReason()
+        {
+            try
+            {
+                BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
+                Type[] shape = new Type[] { typeof(Sim.ClothesChangeReason) };
+                MethodInfo target = typeof(Sim).GetMethod("SwitchToOutfitWithSpin", flags, null, shape, null);
+                MethodInfo stub = typeof(OutfitReasonShape).GetMethod("Stub", flags, null, shape, null);
+                MethodInfo repl = typeof(OutfitReasonShape).GetMethod("Hook", flags, null, shape, null);
+                if (target == null || stub == null || repl == null)
+                {
+                    return "skipped:no-method";
+                }
+
+                if (target.IsVirtual || target.IsStatic || target.ReturnType != typeof(void))
+                {
+                    return "skipped:shape";
+                }
+
+                if (RuntimeMethodWord(target) != 0 || RuntimeMethodWord(stub) != 0)
+                {
+                    return "skipped:resolved-already";
+                }
+
+                Swap(stub, target);
+                Swap(target, repl);
+                return "on";
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.GetType().Name;
             }
         }
 

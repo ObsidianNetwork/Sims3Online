@@ -9,7 +9,8 @@ namespace SimsOnlineServerHost
     // joins later never saw them (a prop's hidden flags or model, a meter's bone position, a looping sound, a walk under
     // way, a balloon on screen). Each recorder also keeps the latest line per state key here, in the order of last
     // change, and the late-join snapshot pages them out (SACS_RECORDER snapshot lists the pseudo driver Handle first;
-    // snapshot-driver Handle pages these lines, kept to the snapshot's Sims and the props of interest). Live effects come
+    // snapshot-driver Handle pages these lines, kept to the snapshot's Sims and the props of interest). Inventory lines
+    // come from a separate bounded current-state cache, scoped through the owner-to-target watch map. Live effects come
     // whole from VfxRecorder. Bounded: when full, the entries of objects that no longer exist go first (the server
     // records the whole town, and its passing props would otherwise push out a Sim's long-lived state), then the oldest.
     // A transform is not the last script placement but where each joining Sim and prop is when the snapshot is taken:
@@ -287,6 +288,15 @@ namespace SimsOnlineServerHost
                 }
             }
 
+            // Last-change order can put a nested owner before its parent. Replay the current inventory tree in
+            // parent-first order, and never revive a cached smaller set after the owner's inventory overflowed.
+            List<string> inventories = ServerHostMain.InventorySnapshotLines(targets);
+            for (int i = 0; i < inventories.Count; i++)
+            {
+                SacsRecorder.AnnounceInventoryObjects(inventories[i], lines);
+                lines.Add("0|" + inventories[i]);
+            }
+
             List<string> effects = VfxRecorder.LiveLines(targets);
             for (int i = 0; i < effects.Count; i++)
             {
@@ -311,7 +321,7 @@ namespace SimsOnlineServerHost
         // client that joined later had it pushed in from its save, so the next sit and the props near the Sim differed,
         // 2026-10-15), and a transform set on a slotted object becomes its offset in the parent's frame, still attached
         // (apply-state-mirror.md, native-slot-attach.md).
-        private static string CurrentTransform(ulong id)
+        internal static string CurrentTransform(ulong id)
         {
             try
             {

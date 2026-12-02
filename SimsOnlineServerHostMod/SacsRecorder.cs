@@ -596,6 +596,12 @@ namespace SimsOnlineServerHost
                 + ";" + SacsOnScreen.Describe() // the on-screen walk's install state
                 + ";" + RustRoadPlace.DescribeStatus()
                 + ";" + SacsGcHeap.Describe() // the GC heap lever: install state, heap size, forced collections, commit
+                + ";" + SacsNoIdle.Describe() // the inactive-window idle's install state (native version 18)
+                + ";" + SacsInitobj.Describe() // the initobj size: mode, sites sized, the over-wide types
+                + ";" + SacsStallWatch.Describe() // the stall watch: beats, stalls of each thread, the longest
+                + ";" + SacsPacing.Describe() // the pacing switches: timer/QoS opt-out, the probe's effective timer
+                + ";" + SacsNoPresent.Describe() // the main loop's draw-and-present skip (native version 20)
+                + ";" + ServerSceneDraw.Describe() // the server's 3D scene draw switch (render.scene-draw-off)
                 + ";" + EventQueueRecorder.StatusField() // enabled= and ever= for the switch arm
                 + ";unknownDrivers=" + sUnknownDrivers.Count.ToString(CultureInfo.InvariantCulture)
                 + ";adoptedDrivers=" + AdoptedDrivers.ToString(CultureInfo.InvariantCulture)
@@ -672,6 +678,14 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
+                // The stream's clock line (LineClock.cs): it names no object, and every reader places the lines after it by it.
+                if (f[1] == "Ck")
+                {
+                    lines.Add(line);
+                    chars += line.Length + 1;
+                    continue;
+                }
+
                 // A sound at a point in the world (AudioRecorder, Au|0|t|handle|x|y|z|hexName: a puddle, a career's music):
                 // no object to scope by, so it goes where the point is within stream.world-radius of a streamed Sim, and
                 // its stop and property lines follow the handles that went.
@@ -714,7 +728,7 @@ namespace SimsOnlineServerHost
 
                 // item 4: slot attach / detach (SlotsRecorder) and prop visibility (H). Relevant when the
                 // object or its new parent is a target, or the object is a prop a target held.
-                if (f[1] == "T" || f[1] == "Tx" || f[1] == "B" || f[1] == "U" || f[1] == "H" || f[1] == "Hd" || f[1] == "Ou" || f[1] == "Qu" || f[1] == "Rt" || f[1] == "Rte" || f[1] == "Pz" || f[1] == "Po" || f[1] == "Pl" || f[1] == "Bf" || f[1] == "Rl" || f[1] == "Cv" || f[1] == "Vx" || f[1] == "An" || f[1] == "Wd" || f[1] == "Ob" || f[1] == "Rs" || f[1] == "Rx" || f[1] == "Rh" || f[1] == "Ru" || f[1] == "Au" || f[1] == "Rg" || f[1] == "Ci" || f[1] == "Iv" || f[1] == "Rf" || f[1] == "Us" || f[1] == "Lk")
+                if (f[1] == "T" || f[1] == "Tx" || f[1] == "B" || f[1] == "U" || f[1] == "H" || f[1] == "Hd" || f[1] == "Ou" || f[1] == "Qu" || f[1] == "Rt" || f[1] == "Rte" || f[1] == "Pz" || f[1] == "Po" || f[1] == "Pl" || f[1] == "Bf" || f[1] == "Rl" || f[1] == "Cv" || f[1] == "Vx" || f[1] == "An" || f[1] == "Wd" || f[1] == "Ob" || f[1] == "Rs" || f[1] == "Rx" || f[1] == "Rh" || f[1] == "Ru" || f[1] == "Rn" || f[1] == "Au" || f[1] == "Rg" || f[1] == "Ci" || f[1] == "Iv" || f[1] == "Rf" || f[1] == "Us" || f[1] == "Lk")
                 {
                     ulong obj;
                     ulong parent = 0uL;
@@ -724,7 +738,7 @@ namespace SimsOnlineServerHost
                     }
 
                     // T / Tx / B: the new parent; U: the parent it left. (Hd: f[2] is the Sim.)
-                    if (f[1] != "H" && f[1] != "Hd" && f[1] != "Ou" && f[1] != "Qu" && f[1] != "Rt" && f[1] != "Rte" && f[1] != "Pz" && f[1] != "Po" && f[1] != "Pl" && f[1] != "Bf" && f[1] != "Rl" && f[1] != "Cv" && f[1] != "Vx" && f[1] != "An" && f[1] != "Wd" && f[1] != "Ob" && f[1] != "Rs" && f[1] != "Rx" && f[1] != "Rh" && f[1] != "Ru" && f[1] != "Au" && f[1] != "Rg" && f[1] != "Ci" && f[1] != "Iv" && f[1] != "Rf" && f[1] != "Us" && f[1] != "Lk" && f.Length > 3)
+                    if (f[1] != "H" && f[1] != "Hd" && f[1] != "Ou" && f[1] != "Qu" && f[1] != "Rt" && f[1] != "Rte" && f[1] != "Pz" && f[1] != "Po" && f[1] != "Pl" && f[1] != "Bf" && f[1] != "Rl" && f[1] != "Cv" && f[1] != "Vx" && f[1] != "An" && f[1] != "Wd" && f[1] != "Ob" && f[1] != "Rs" && f[1] != "Rx" && f[1] != "Rh" && f[1] != "Ru" && f[1] != "Rn" && f[1] != "Au" && f[1] != "Rg" && f[1] != "Ci" && f[1] != "Iv" && f[1] != "Rf" && f[1] != "Us" && f[1] != "Lk" && f.Length > 3)
                     {
                         ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out parent);
                     }
@@ -838,6 +852,60 @@ namespace SimsOnlineServerHost
             }
         }
 
+        internal static void RingInventoryLine(ulong owner, List<ulong> items, string line)
+        {
+            if (!RingEnabled)
+            {
+                return;
+            }
+
+            List<string> descriptions = new List<string>();
+            int chars = 0;
+            AnnounceObject(owner, descriptions, ref chars, false);
+            for (int i = 0; items != null && i < items.Count; i++)
+            {
+                AnnounceObject(items[i], descriptions, ref chars, false);
+            }
+
+            for (int i = 0; i < descriptions.Count; i++)
+            {
+                if (descriptions[i].StartsWith("0|O|", StringComparison.Ordinal))
+                {
+                    Ring(descriptions[i].Substring(2), false);
+                }
+            }
+
+            Ring(line, false);
+        }
+
+        internal static void AnnounceInventoryObjects(string line, List<string> lines)
+        {
+            string[] fields = line == null ? new string[0] : line.Split('|');
+            ulong owner;
+            if (fields.Length < 3 || fields[0] != InventorySet.Kind
+                || !ulong.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out owner))
+            {
+                return;
+            }
+
+            int chars = 0;
+            AnnounceObject(owner, lines, ref chars, true);
+            if (fields[2] == "-")
+            {
+                return;
+            }
+
+            string[] items = fields[2].Split(',');
+            for (int i = 0; i < items.Length; i++)
+            {
+                ulong item;
+                if (ulong.TryParse(items[i], NumberStyles.None, CultureInfo.InvariantCulture, out item))
+                {
+                    AnnounceObject(item, lines, ref chars, true);
+                }
+            }
+        }
+
         // Props of interest: objects ever attached to a streamed (target) Sim, so their later detach,
         // re-attach elsewhere and visibility follow them. Filled while filtering the ring; capped.
         internal static readonly Dictionary<ulong, bool> Props = new Dictionary<ulong, bool>();
@@ -933,6 +1001,11 @@ namespace SimsOnlineServerHost
             if (kind != "Vx" && kind != "Au" && kind != "Ob" && kind != "Wd" && kind != "An" && kind != "Iv" && kind != "Us")
             {
                 return false;
+            }
+
+            if (kind == "Iv" && ServerHostMain.InventoryOwnerInTargets(obj, targets))
+            {
+                return true;
             }
 
             // Once near, an object's lines keep coming until its Od: a fire's stop and dispose lines are dumped after the
@@ -1060,7 +1133,7 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, bool> sNearObjects = new Dictionary<ulong, bool>();
         private const int NearObjectsCapacity = 4096;
 
-        // The objects a ring line names: A host, S actor, T/Tx/B object and parent, U/H object.
+        // The objects a ring line names: A host, S actor, T/Tx/B object and parent, U/H object, or Iv owner and items.
         private static void AnnounceObjectsOf(string line, List<string> lines, ref int chars, bool always)
         {
             if (DescribeObject == null)
@@ -1158,6 +1231,25 @@ namespace SimsOnlineServerHost
                     if (ulong.TryParse(f[i], NumberStyles.None, CultureInfo.InvariantCulture, out id))
                     {
                         AnnounceObject(id, lines, ref chars, always);
+                    }
+                }
+            }
+            else if (kind == InventorySet.Kind && f.Length > 3)
+            {
+                if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
+                {
+                    AnnounceObject(id, lines, ref chars, always);
+                }
+
+                if (f[3] != "-")
+                {
+                    string[] items = f[3].Split(',');
+                    for (int i = 0; i < items.Length; i++)
+                    {
+                        if (ulong.TryParse(items[i], NumberStyles.None, CultureInfo.InvariantCulture, out id))
+                        {
+                            AnnounceObject(id, lines, ref chars, always);
+                        }
                     }
                 }
             }
@@ -1724,6 +1816,63 @@ namespace SimsOnlineServerHost
         // Late join: replay the driver's own calls (Head then Tail, seq 0) so a client plays the path to the
         // current state, transitions included. Paged: lines from offset until maxChars, next = the offset
         // to ask for next or -1 at the end. Marks the driver forwarded, so later ring lines flow via dump.
+        private static readonly DriverHistoryPages sHistoryPages = new DriverHistoryPages();
+        private static readonly DriverHistoryPages sBoundaryHistoryPages = new DriverHistoryPages(8);
+
+        internal static void ClearFrozenHistory()
+        {
+            sHistoryPages.Clear();
+            sBoundaryHistoryPages.Clear();
+        }
+
+        internal static List<string> SnapshotBoundaryFrozen(int offset, int maxChars, string token, string targetField, out int next, out long cursor)
+        {
+            ulong[] ids = SimScopeWire.Parse(targetField);
+            string scope = DriverHistoryPages.TargetScope(ids);
+            if (offset == 0 && !sBoundaryHistoryPages.ContainsScoped(token, BoundaryState.Handle, scope))
+            {
+                Dictionary<ulong, bool> targets = new Dictionary<ulong, bool>();
+                for (int i = 0; i < ids.Length; i++) targets[ids[i]] = true;
+                // No LastTargets dependency: intervening dumps or another recipient's
+                // snapshot cannot rebuild or change this gather's remaining pages.
+                List<string> all = BoundaryState.Lines(targets);
+                sBoundaryHistoryPages.CaptureScoped(token, BoundaryState.Handle, Sequence, all, scope);
+            }
+            return sBoundaryHistoryPages.PageScoped(token, BoundaryState.Handle, scope, offset, maxChars, out next, out cursor);
+        }
+
+        private static List<string> AdoptedCurrentStates(uint handle, Driver driver)
+        {
+            List<string> empty = new List<string>();
+            if (driver.AdoptHead <= 0 || driver.Cosmetic || !SimLinkShadow.WalkersReady) return empty;
+            bool missing = false;
+            foreach (ulong actor in driver.Actors.Values)
+                if (!driver.LastStates.ContainsKey(actor)) missing = true;
+            if (!missing) return empty;
+            int read = SimLinkShadow.WalkerRead(handle, -1);
+            if ((read & unchecked((int)0xffff0000)) != AdoptedStateSnapshot.Marker) return empty;
+            int count = read & 0xffff;
+            if (count > 64) return empty;
+            List<uint> words = new List<uint>();
+            for (int i = 0; i < count * AdoptedStateSnapshot.Stride; i++)
+                words.Add(unchecked((uint)SimLinkShadow.WalkerWord(1003 + i)));
+            return AdoptedStateSnapshot.Lines(handle, driver.Actors, driver.LastStates.Keys, read, words);
+        }
+
+        internal static List<string> SnapshotDriverFrozen(uint handle, int offset, int maxChars, string token, out int next, out long cursor)
+        {
+            if (offset == 0 && !sHistoryPages.Contains(token, handle))
+            {
+                // One simulator task captures the cursor and history. SnapshotDriver's walker mark is emitted
+                // afterwards, so its AW remains a live update rather than being discarded at the cutover.
+                long captured = Sequence;
+                int ignored;
+                List<string> all = SnapshotDriver(handle, 0, int.MaxValue, out ignored);
+                sHistoryPages.Capture(token, handle, captured, all);
+            }
+            return sHistoryPages.Page(token, handle, offset, maxChars, out next, out cursor);
+        }
+
         internal static List<string> SnapshotDriver(uint handle, int offset, int maxChars, out int next)
         {
             if (handle == BoundaryState.Handle)
@@ -1776,6 +1925,9 @@ namespace SimsOnlineServerHost
             driver.MetWithoutSeeds = driver.MetWithoutSeeds || !SacsSeedCopy.On;
             List<string> all = DriverIntroduction.Snapshot(driver.Head, SacsSeedCopy.On ? driver.SeedLine : null, driver.AdoptHead,
                 adoptParams, SacsSeedCopy.On, gapSettings, gapStates, driver.Tail);
+            // Save loading restores native walkers without calling ISacsProxy.EnterState/RequestState.
+            // Supply their observed current node only where history has no state, after all recorded setup.
+            all.AddRange(AdoptedCurrentStates(handle, driver));
             int chars = 0;
             for (int i = Math.Max(0, offset); i < all.Count; i++)
             {

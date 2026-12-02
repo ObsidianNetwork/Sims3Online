@@ -137,6 +137,66 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // The world-query census (piece 7; WorldQueryCensus): the timed queries by slot, in the configuration's order.
+        private static readonly string[] sTimedNames = new string[] { "IsSimRoutable", "IsCameraRoutable", "ArePointsConnectedByLand", "ArePointsInSameBodyOfWater", "CanSeePoint", "WallExistsBetweenPoints", "TestObjectPlacement", "TestIfObjectsIntersect", "FindGoodLocation", "FindGoodLocationOnWorld", "FindGoodLocationOnWorldAtCustomDepth", "FindGoodLocationForSpecialLotObject", "FindPlaceOnRoad", "FindPlacesOnRoad", "FindPlaceOutsideLot", "FindPlacesOnShoreline", "FindPlacesToDisembarkOnShoreline", "FindNearbyPointToSwimTo", "FindPointsOnRoofs", "FindPointsOnRoofsAbove", "GetNearestSwimmingPoint", "GetRoomId", "GetRoomIdAtPos", "GetRoomIdAtPosOnLot", "GetConnectedRooms", "GetDoorRooms", "GetInsideRoomsAtLevel", "GetInformationAboutRoom", "IsPositionOutside", "LotGetPtInside", "GetLotLocation", "GetLotLocationAtFloor", "ObjectFootprintContainsPoint", "ObjectFootprintContainsPoints", "GetObjects", "GetObjectCount" };
+
+        // A timed query that began at `start` (UTC ticks, DateTime's ~1 ms resolution) is over. The managed caller (as the
+        // motion watch names it) is taken only for a call at or over WorldQueryCensus.SlowMs: a stack walk on every
+        // call (thousands a second for the room lookups) would cost more than the queries it measures. A faster call
+        // is counted under the caller "-".
+        private static void Timed(int slot, long start)
+        {
+            try
+            {
+                long ticks = DateTime.UtcNow.Ticks - start;
+                double ms = ticks <= 0L ? 0.0 : ticks / (double)TimeSpan.TicksPerMillisecond;
+                string caller = ms >= WorldQueryCensus.SlowMs ? MotionWatch.Callers(5) : "-";
+                WorldQueryCensus.Note(sTimedNames[slot], caller, ms, start);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        // Report only (2026-11-18): the server's sim thread froze 290-435 ms inside the engine's per-tile object lookup
+        // (a physics range query through the lot's footprint quadtree). These two IWorld calls are the script paths into
+        // it; this times them (DateTime, ~1 ms resolution) and names the managed caller of the slowest. A slow call that
+        // never shows here came from the engine's own native callers.
+        private static readonly long[] sTileCalls = new long[2];
+        private static readonly long[] sTileTicks = new long[2];
+        private static readonly long[] sTileMaxTicks = new long[2];
+        private static readonly long[] sTileSlow = new long[2];
+        private static readonly string[] sTileMaxCaller = new string[] { "-", "-" };
+
+        private static void NoteTileQuery(int kind, long start)
+        {
+            long ticks = DateTime.UtcNow.Ticks - start;
+            sTileCalls[kind]++;
+            sTileTicks[kind] += ticks;
+            if (ticks >= 50L * TimeSpan.TicksPerMillisecond) sTileSlow[kind]++;
+            if (ticks > sTileMaxTicks[kind])
+            {
+                sTileMaxTicks[kind] = ticks;
+                sTileMaxCaller[kind] = ticks >= 20L * TimeSpan.TicksPerMillisecond ? MotionWatch.Callers(5) : "-";
+            }
+        }
+
+        internal static string TileQueryReport()
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string[] names = new string[] { "objects", "count" };
+            string text = "";
+            for (int i = 0; i < 2; i++)
+            {
+                text += (i == 0 ? "" : ",") + names[i] + ":" + sTileCalls[i].ToString(c) + "/" + (sTileTicks[i] / TimeSpan.TicksPerMillisecond).ToString(c)
+                    + "ms/max" + (sTileMaxTicks[i] / TimeSpan.TicksPerMillisecond).ToString(c) + "ms/slow" + sTileSlow[i].ToString(c)
+                    + "/by:" + sTileMaxCaller[i].Replace(';', ',').Replace(',', '/');
+            }
+
+            return text;
+        }
+
         public void RegisterCallbackMethod(WorldEvent worldEvent, string typeName, string methodName)
         {
             mInner.RegisterCallbackMethod(worldEvent, typeName, methodName);
@@ -433,7 +493,9 @@ namespace SimsOnlineServerHost
 
         public Vector3 LotGetPtInside(ulong lotId)
         {
-            return mInner.LotGetPtInside(lotId);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.LotGetPtInside(lotId); }
+            finally { Timed(29, queryStart); }
         }
 
         public short GetObjectTombRoomId(ulong guid)
@@ -473,12 +535,16 @@ namespace SimsOnlineServerHost
 
         public short GetRoomIdAtPos(Vector3 position, eRoomDefinition def)
         {
-            return mInner.GetRoomIdAtPos(position, def);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetRoomIdAtPos(position, def); }
+            finally { Timed(22, queryStart); }
         }
 
         public short GetRoomIdAtPosOnLot(ulong lotId, Vector3 position, eRoomDefinition def)
         {
-            return mInner.GetRoomIdAtPosOnLot(lotId, position, def);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetRoomIdAtPosOnLot(lotId, position, def); }
+            finally { Timed(23, queryStart); }
         }
 
         public void SetActiveLot(ulong lotId)
@@ -579,72 +645,100 @@ namespace SimsOnlineServerHost
 
         public bool TestIfObjectsIntersect(ObjectGuid obj1Id, ObjectGuid obj2Id, ref Matrix44 mat1)
         {
-            return mInner.TestIfObjectsIntersect(obj1Id, obj2Id, ref mat1);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestIfObjectsIntersect(obj1Id, obj2Id, ref mat1); }
+            finally { Timed(7, queryStart); }
         }
 
         public bool TestObjectPlacement(ObjectGuid objectGuid, uint options, ref Vector3 position)
         {
-            return mInner.TestObjectPlacement(objectGuid, options, ref position);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestObjectPlacement(objectGuid, options, ref position); }
+            finally { Timed(6, queryStart); }
         }
 
         public bool TestObjectPlacement(ObjectGuid objectGuid, uint options, ref Vector3 position, uint maxErrors, ref uint numErrors, ref ObjectPlacementError[] errors)
         {
-            return mInner.TestObjectPlacement(objectGuid, options, ref position, maxErrors, ref numErrors, ref errors);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestObjectPlacement(objectGuid, options, ref position, maxErrors, ref numErrors, ref errors); }
+            finally { Timed(6, queryStart); }
         }
 
         public bool TestObjectPlacement(ObjectGuid objectGuid, uint options, ref Vector3 position, ref Quaternion orientation)
         {
-            return mInner.TestObjectPlacement(objectGuid, options, ref position, ref orientation);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestObjectPlacement(objectGuid, options, ref position, ref orientation); }
+            finally { Timed(6, queryStart); }
         }
 
         public bool TestObjectPlacement(ObjectGuid objectGuid, uint options, ulong[] objIdsToIgnore, ref Vector3 position, ref Quaternion orientation)
         {
-            return mInner.TestObjectPlacement(objectGuid, options, objIdsToIgnore, ref position, ref orientation);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestObjectPlacement(objectGuid, options, objIdsToIgnore, ref position, ref orientation); }
+            finally { Timed(6, queryStart); }
         }
 
         public bool TestObjectPlacement(ObjectGuid objectGuid, uint options, ref Vector3 position, ref Quaternion orientation, uint maxErrors, ref uint numErrors, ref ObjectPlacementError[] errors)
         {
-            return mInner.TestObjectPlacement(objectGuid, options, ref position, ref orientation, maxErrors, ref numErrors, ref errors);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestObjectPlacement(objectGuid, options, ref position, ref orientation, maxErrors, ref numErrors, ref errors); }
+            finally { Timed(6, queryStart); }
         }
 
         public bool TestObjectPlacement(ObjectGuid objectGuid, uint options, ulong[] objIdsToIgnore, ref Vector3 position, ref Quaternion orientation, uint maxErrors, ref uint numErrors, ref ObjectPlacementError[] errors)
         {
-            return mInner.TestObjectPlacement(objectGuid, options, objIdsToIgnore, ref position, ref orientation, maxErrors, ref numErrors, ref errors);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.TestObjectPlacement(objectGuid, options, objIdsToIgnore, ref position, ref orientation, maxErrors, ref numErrors, ref errors); }
+            finally { Timed(6, queryStart); }
         }
 
         public bool FindGoodLocation(ulong objId, Vector3 startPosition, int directionToSelect, int initialsearchDirection, uint facingMask, uint booleanConstraints, int requiredRoomID, int requiredPlatformRoomID, ValidatePlacementDelegate ValidatePlacementDelegate, int offsetScale, ulong[] objIdsToIgnore, float maxSearchRadius, ref Vector3 outPos, ref float outOrientation)
         {
-            return mInner.FindGoodLocation(objId, startPosition, directionToSelect, initialsearchDirection, facingMask, booleanConstraints, requiredRoomID, requiredPlatformRoomID, ValidatePlacementDelegate, offsetScale, objIdsToIgnore, maxSearchRadius, ref outPos, ref outOrientation);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindGoodLocation(objId, startPosition, directionToSelect, initialsearchDirection, facingMask, booleanConstraints, requiredRoomID, requiredPlatformRoomID, ValidatePlacementDelegate, offsetScale, objIdsToIgnore, maxSearchRadius, ref outPos, ref outOrientation); }
+            finally { Timed(8, queryStart); }
         }
 
         public bool FindGoodLocationOnWorld(ulong objId, Vector3 startPosition, int directionToSelect, int initialsearchDirection, uint facingMask, uint booleanConstraints, int requiredRoomID, int requiredPlatformRoomID, ValidatePlacementDelegate ValidatePlacementDelegate, int offsetScale, float maxSearchRadius, ref Vector3 outPos, ref float outOrientation)
         {
-            return mInner.FindGoodLocationOnWorld(objId, startPosition, directionToSelect, initialsearchDirection, facingMask, booleanConstraints, requiredRoomID, requiredPlatformRoomID, ValidatePlacementDelegate, offsetScale, maxSearchRadius, ref outPos, ref outOrientation);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindGoodLocationOnWorld(objId, startPosition, directionToSelect, initialsearchDirection, facingMask, booleanConstraints, requiredRoomID, requiredPlatformRoomID, ValidatePlacementDelegate, offsetScale, maxSearchRadius, ref outPos, ref outOrientation); }
+            finally { Timed(9, queryStart); }
         }
 
         public bool FindGoodLocationOnWorldAtCustomDepth(ulong objId, ulong[] objIdsToIgnore, Vector3 startPosition, int directionToSelect, int initialsearchDirection, uint facingMask, uint booleanConstraints, int requiredRoomID, int requiredPlatformRoomID, ValidatePlacementDelegate ValidatePlacementDelegate, int offsetScale, float maxSearchRadius, float minDepth, float maxDepth, ref Vector3 outPos, ref float outOrientation)
         {
-            return mInner.FindGoodLocationOnWorldAtCustomDepth(objId, objIdsToIgnore, startPosition, directionToSelect, initialsearchDirection, facingMask, booleanConstraints, requiredRoomID, requiredPlatformRoomID, ValidatePlacementDelegate, offsetScale, maxSearchRadius, minDepth, maxDepth, ref outPos, ref outOrientation);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindGoodLocationOnWorldAtCustomDepth(objId, objIdsToIgnore, startPosition, directionToSelect, initialsearchDirection, facingMask, booleanConstraints, requiredRoomID, requiredPlatformRoomID, ValidatePlacementDelegate, offsetScale, maxSearchRadius, minDepth, maxDepth, ref outPos, ref outOrientation); }
+            finally { Timed(10, queryStart); }
         }
 
         public bool FindPlaceOnRoad(IScriptProxy scriptHandle, Vector3 pos, uint option, ref Vector3 outPos, ref Quaternion outOrient)
         {
-            return mInner.FindPlaceOnRoad(scriptHandle, pos, option, ref outPos, ref outOrient);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPlaceOnRoad(scriptHandle, pos, option, ref outPos, ref outOrient); }
+            finally { Timed(12, queryStart); }
         }
 
         public bool FindPlacesOnRoad(IScriptProxy scriptHandle, ulong[] objIdsToIgnore, Vector3 pos, FindPlaceOnRoadOption option, uint requestCount, float stepSize, ref float[] posArray, ref float[] orientArray)
         {
-            return mInner.FindPlacesOnRoad(scriptHandle, objIdsToIgnore, pos, option, requestCount, stepSize, ref posArray, ref orientArray);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPlacesOnRoad(scriptHandle, objIdsToIgnore, pos, option, requestCount, stepSize, ref posArray, ref orientArray); }
+            finally { Timed(13, queryStart); }
         }
 
         public bool FindPointsOnRoofs(ulong lotId, uint requestCount, ref float[] posArray)
         {
-            return mInner.FindPointsOnRoofs(lotId, requestCount, ref posArray);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPointsOnRoofs(lotId, requestCount, ref posArray); }
+            finally { Timed(18, queryStart); }
         }
 
         public bool FindPointsOnRoofsAbove(ulong lotId, ref float[] seedArray, ref float[] posArray)
         {
-            return mInner.FindPointsOnRoofsAbove(lotId, ref seedArray, ref posArray);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPointsOnRoofsAbove(lotId, ref seedArray, ref posArray); }
+            finally { Timed(19, queryStart); }
         }
 
         public bool FindPondRepresentativePositions(ulong lotId, ref float[] posArray)
@@ -674,7 +768,9 @@ namespace SimsOnlineServerHost
 
         public bool FindPlaceOutsideLot(ulong lotId, ref uint offsetHint, ref Vector3 outPos)
         {
-            return mInner.FindPlaceOutsideLot(lotId, ref offsetHint, ref outPos);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPlaceOutsideLot(lotId, ref offsetHint, ref outPos); }
+            finally { Timed(14, queryStart); }
         }
 
         public bool IsSimNearShoreline(IScriptProxy scriptHandle, Vector3 pointInWater)
@@ -684,17 +780,23 @@ namespace SimsOnlineServerHost
 
         public bool FindPlacesOnShoreline(IScriptProxy scriptHandle, Vector3 pos, uint requestCount, bool bAllowPointsAboveGroundLevel, ref float[] posArray, ref float[] orientArray)
         {
-            return mInner.FindPlacesOnShoreline(scriptHandle, pos, requestCount, bAllowPointsAboveGroundLevel, ref posArray, ref orientArray);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPlacesOnShoreline(scriptHandle, pos, requestCount, bAllowPointsAboveGroundLevel, ref posArray, ref orientArray); }
+            finally { Timed(15, queryStart); }
         }
 
         public bool FindPlacesToDisembarkOnShoreline(IScriptProxy scriptHandle, Vector3 pos, uint requestCount, ref float[] posArray, ref float[] orientArray)
         {
-            return mInner.FindPlacesToDisembarkOnShoreline(scriptHandle, pos, requestCount, ref posArray, ref orientArray);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindPlacesToDisembarkOnShoreline(scriptHandle, pos, requestCount, ref posArray, ref orientArray); }
+            finally { Timed(16, queryStart); }
         }
 
         public bool FindGoodLocationForSpecialLotObject(ulong objId, ulong refObjId, ulong lotId, ref Vector3 outPos, ref Quaternion outOrient)
         {
-            return mInner.FindGoodLocationForSpecialLotObject(objId, refObjId, lotId, ref outPos, ref outOrient);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindGoodLocationForSpecialLotObject(objId, refObjId, lotId, ref outPos, ref outOrient); }
+            finally { Timed(11, queryStart); }
         }
 
         public bool PickWallAtWindowPoint(int x, int y, ref Vector3 outHitPt, ref Vector3 outOrig, ref Vector3 outDest)
@@ -709,27 +811,37 @@ namespace SimsOnlineServerHost
 
         public bool ArePointsConnectedByLand(Vector3 pos1, Vector3 pos2)
         {
-            return mInner.ArePointsConnectedByLand(pos1, pos2);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.ArePointsConnectedByLand(pos1, pos2); }
+            finally { Timed(2, queryStart); }
         }
 
         public bool ArePointsInSameBodyOfWater(Vector3 pos1, Vector3 pos2)
         {
-            return mInner.ArePointsInSameBodyOfWater(pos1, pos2);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.ArePointsInSameBodyOfWater(pos1, pos2); }
+            finally { Timed(3, queryStart); }
         }
 
         public ulong GetLotLocation(Vector3 worldPos, ref LotLocation location, eRoomDefinition def)
         {
-            return mInner.GetLotLocation(worldPos, ref location, def);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetLotLocation(worldPos, ref location, def); }
+            finally { Timed(30, queryStart); }
         }
 
         public ulong GetLotLocationAtFloor(Vector3 worldPos, ref LotLocation location, eRoomDefinition def)
         {
-            return mInner.GetLotLocationAtFloor(worldPos, ref location, def);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetLotLocationAtFloor(worldPos, ref location, def); }
+            finally { Timed(31, queryStart); }
         }
 
         public bool IsPositionOutside(Vector3 worldPos)
         {
-            return mInner.IsPositionOutside(worldPos);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.IsPositionOutside(worldPos); }
+            finally { Timed(28, queryStart); }
         }
 
         public bool IsOnRoof(ulong objId)
@@ -739,7 +851,9 @@ namespace SimsOnlineServerHost
 
         public short GetRoomId(ulong lotId, LotLocation location, eRoomDefinition def)
         {
-            return mInner.GetRoomId(lotId, location, def);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetRoomId(lotId, location, def); }
+            finally { Timed(21, queryStart); }
         }
 
         public void GetWorldPosition(ulong lotId, LotLocation location, ref Vector3 worldPos)
@@ -749,12 +863,16 @@ namespace SimsOnlineServerHost
 
         public ObjectGuid[] GetObjects(ulong lotId, LotLocation location)
         {
-            return mInner.GetObjects(lotId, location);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetObjects(lotId, location); }
+            finally { NoteTileQuery(0, queryStart); Timed(34, queryStart); }
         }
 
         public uint GetObjectCount(ulong lotId, LotLocation location)
         {
-            return mInner.GetObjectCount(lotId, location);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetObjectCount(lotId, location); }
+            finally { NoteTileQuery(1, queryStart); Timed(35, queryStart); }
         }
 
         public ResourceKey ObjectGetProductKey(ObjectGuid objId)
@@ -944,12 +1062,16 @@ namespace SimsOnlineServerHost
 
         public bool ObjectFootprintContainsPoint(ObjectGuid objId, uint footprintNameHash, Vector3 position)
         {
-            return mInner.ObjectFootprintContainsPoint(objId, footprintNameHash, position);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.ObjectFootprintContainsPoint(objId, footprintNameHash, position); }
+            finally { Timed(32, queryStart); }
         }
 
         public bool ObjectFootprintContainsPoints(ObjectGuid objId, uint footprintNameHash, ulong[] positions, ref int[] results)
         {
-            return mInner.ObjectFootprintContainsPoints(objId, footprintNameHash, positions, ref results);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.ObjectFootprintContainsPoints(objId, footprintNameHash, positions, ref results); }
+            finally { Timed(33, queryStart); }
         }
 
         public uint[] ObjectGetFootprintNameHashes(ObjectGuid objId)
@@ -1453,7 +1575,9 @@ namespace SimsOnlineServerHost
 
         public EnvironmentRoomInfo GetInformationAboutRoom(ulong lotId, int roomID, eRoomDefinition def)
         {
-            return mInner.GetInformationAboutRoom(lotId, roomID, def);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetInformationAboutRoom(lotId, roomID, def); }
+            finally { Timed(27, queryStart); }
         }
 
         public float GetPercentageOfWallsCovered(ulong lotID, int roomID, eRoomDefinition def)
@@ -1628,7 +1752,9 @@ namespace SimsOnlineServerHost
 
         public int[] GetDoorRooms(ObjectGuid scriptHandle, eRoomDefinition roomDef)
         {
-            return mInner.GetDoorRooms(scriptHandle, roomDef);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetDoorRooms(scriptHandle, roomDef); }
+            finally { Timed(25, queryStart); }
         }
 
         public void DropLeavesFromTrees(ulong lotId, float amount)
@@ -1704,7 +1830,9 @@ namespace SimsOnlineServerHost
 
         public bool WallExistsBetweenPoints(ulong lotId, Vector3 a, Vector3 b, eRoomDefinition roomDef)
         {
-            return mInner.WallExistsBetweenPoints(lotId, a, b, roomDef);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.WallExistsBetweenPoints(lotId, a, b, roomDef); }
+            finally { Timed(5, queryStart); }
         }
 
         public bool IsLiveDraggingEnabled(ObjectGuid objId)
@@ -1724,7 +1852,9 @@ namespace SimsOnlineServerHost
 
         public bool CanSeePoint(Vector3 start, Vector3 end, ObjectGuid endObjectId)
         {
-            return mInner.CanSeePoint(start, end, endObjectId);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.CanSeePoint(start, end, endObjectId); }
+            finally { Timed(4, queryStart); }
         }
 
         public bool IsEditInGameFromWBMode()
@@ -1744,12 +1874,16 @@ namespace SimsOnlineServerHost
 
         public bool IsSimRoutable(float worldX, float worldZ)
         {
-            return mInner.IsSimRoutable(worldX, worldZ);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.IsSimRoutable(worldX, worldZ); }
+            finally { Timed(0, queryStart); }
         }
 
         public bool IsCameraRoutable(float worldX, float worldZ)
         {
-            return mInner.IsCameraRoutable(worldX, worldZ);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.IsCameraRoutable(worldX, worldZ); }
+            finally { Timed(1, queryStart); }
         }
 
         public bool LotWasRefreshed(ulong lotId)
@@ -1855,12 +1989,16 @@ namespace SimsOnlineServerHost
 
         public int[] GetConnectedRooms(ulong lotId, int roomId, int level)
         {
-            return mInner.GetConnectedRooms(lotId, roomId, level);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetConnectedRooms(lotId, roomId, level); }
+            finally { Timed(24, queryStart); }
         }
 
         public int[] GetInsideRoomsAtLevel(ulong lotId, int level, eRoomDefinition roomDef)
         {
-            return mInner.GetInsideRoomsAtLevel(lotId, level, roomDef);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetInsideRoomsAtLevel(lotId, level, roomDef); }
+            finally { Timed(26, queryStart); }
         }
 
         public int[] GetPoolRooms(ulong lotId)
@@ -1900,12 +2038,16 @@ namespace SimsOnlineServerHost
 
         public bool GetNearestSwimmingPoint(Vector3 currentLocation, ref Vector3 nearestShoreline, ref Vector3 oceanPoint)
         {
-            return mInner.GetNearestSwimmingPoint(currentLocation, ref nearestShoreline, ref oceanPoint);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.GetNearestSwimmingPoint(currentLocation, ref nearestShoreline, ref oceanPoint); }
+            finally { Timed(20, queryStart); }
         }
 
         public bool FindNearbyPointToSwimTo(Vector3 currentLocation, float distance, float depth, ref Vector3 destination)
         {
-            return mInner.FindNearbyPointToSwimTo(currentLocation, distance, depth, ref destination);
+            long queryStart = DateTime.UtcNow.Ticks;
+            try { return mInner.FindNearbyPointToSwimTo(currentLocation, distance, depth, ref destination); }
+            finally { Timed(17, queryStart); }
         }
 
         public void UpdateMoodState(uint reserved, bool bEnabled, float r, float g, float b, int val)

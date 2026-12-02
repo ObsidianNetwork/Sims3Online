@@ -10,24 +10,32 @@ namespace SimsOnlineServerHost
     // are 30 to 110 ms apart and sometimes clumped; applied on arrival the copy stalls and jumps (two-lots-travel run 19:
     // the copy stood still in half of the ride's samples). Here each object in motion is shown a little in the past
     // (playout.hold-ms) and moved every update along the received poses at their smoothed rate, so an uneven arrival
-    // becomes an even ride. Off by default (hold 0): every line is then applied on arrival as before.
+    // becomes an even ride. 200 ms hold by default (aligned to the game-tick clock); set playout.hold-ms=0 to opt out
+    // so every line is applied on arrival as before.
     //
     // Order is kept against the rest of the stream in two ways. A placement line for the object itself or for anything
     // riding in it (the get-out SetPosition) first brings the object to its newest pose, then applies. A position line of
     // a Sim riding in it (Pz) waits until the object reaches the pose that was newest when the line arrived, so the copy
     // is never pulled ahead of its seat. A line that waited is dropped when its Sim has left the object by then.
+    //
+    // A track belongs to the presentation session (PresentationSession.cs, internal documentation piece 1). Its
+    // object was looked up through the alias when its first pose arrived, so the track is stamped with the server id,
+    // the session and that id's binding; each waiting line is stamped the same way for its own Sim. A reset drops every
+    // track. A track whose stamp is no longer current (a rebind of its id) is rejected before it would place anything,
+    // its final snap included, and its waiting lines are recorded as stale, never applied.
     internal static class TransformPlayout
     {
         private sealed class Pose
         {
             public Matrix44 Transform;
             public long ArrivedMs;
-            public List<string> Then; // lines that wait for this pose
+            public StampedLines Then; // lines that wait for this pose
         }
 
         private sealed class Track
         {
             public ObjectGuid Object;
+            public SessionStamp Stamp;     // the server id this track's object was resolved from, its session and binding
             public Matrix44 From;          // the pose the copy last passed (what it shows when Progress is 0)
             public long FromMs;            // when From counts as having arrived (the stamps' playout, LineClock)
             public long ShownMs;           // the stamps' playout: the time on the server's timeline shown now; 0 = not yet
@@ -35,6 +43,7 @@ namespace SimsOnlineServerHost
             public double Progress;        // 0..1 from From to Queue[0]
             public bool Playing;
             public long LastArrivalMs;
+            public long LastStampMs;       // when the last pose counts as having arrived (its stamp with playout.stamped)
             public readonly long[] Arrivals = new long[ArrivalWindow];
             public int ArrivalCount;
         }
@@ -58,23 +67,83 @@ namespace SimsOnlineServerHost
         private static Converter<ulong, ObjectGuid> sAlias;
 
         private static long sTaken, sDirect, sPosesPlayed, sUpdates, sBarriers, sDeferred, sCatchUps, sDry, sStalled, sDropped, sErrors;
-        private static long sLimited, sLimitJumps;
+        private static long sLimited, sLimitJumps, sStaleTracks;
+        // Piece 7 part 2 (PlayoutClock.cs): frame stalls the catch-up played through, starved tracks resumed from their
+        // last pose; and the largest gap between two arrivals of one track with the stamp gap of the same two poses
+        // (stamps close, arrivals far: late on the way or read late; stamps far apart: the server did not send).
+        private static long sStallCaught, sResumed, sArrivalGapMaxMs, sStampGapMs;
         private static double sLagMs, sSpeed = 1.0, sIntervalMs;
+        private const string OwnerName = "playout";
+        private static readonly SessionLineSink sStaleSink = new SessionLineSink(ServerHostMain.RecordStaleGenerationLine);
+        private static readonly SessionLineSink sDroppedSink = new SessionLineSink(ServerHostMain.RecordResetDroppedLine);
 
-        // Minimal reset hook for ResetPresentation(); Slice 2 replaces this with PresentationSession generation/binding stamps.
-        internal static void Reset()
+        static TransformPlayout()
         {
-            sTracks.Clear();
-            sScratch.Clear();
-            sApplyingDeferred = false;
-            sOnArrival = false;
-            sDelayed = false;
-            sLineArrivedMs = 0L;
+            PresentationSession.Current.Register(new SessionOwner());
+        }
+
+        // The tracks as a store of the presentation session: a reset empties them without placing anything.
+        private sealed class SessionOwner : ISessionOwned
+        {
+            public string Name
+            {
+                get { return OwnerName; }
+            }
+
+            public int Drop(int newGeneration)
+            {
+                int items = 0;
+                foreach (KeyValuePair<ulong, Track> pair in sTracks)
+                {
+                    items += Empty(pair.Value, sDroppedSink);
+                }
+
+                sTracks.Clear();
+                return items;
+            }
+        }
+
+        // Empties a track's queue: each waiting line to sink. Returns the poses and lines it held.
+        private static int Empty(Track track, SessionLineSink sink)
+        {
+            int items = track.Queue.Count;
+            for (int i = 0; i < track.Queue.Count; i++)
+            {
+                if (track.Queue[i].Then != null)
+                {
+                    items += track.Queue[i].Then.Drain(sink);
+                }
+            }
+
+            track.Queue.Clear();
+            return items;
+        }
+
+        // True when the track may still place its object. A track of an older session, or whose server id was rebound
+        // since it began, is rejected: emptied without a placement, its waiting lines recorded as stale, and removed.
+        private static bool Admit(Track track)
+        {
+            if (track.Stamp == null || track.Stamp.Current(PresentationSession.Current))
+            {
+                return true;
+            }
+
+            sStaleTracks++;
+            PresentationSession.Current.NoteStale(OwnerName, Empty(track, sStaleSink));
+            Track held;
+            if (sTracks.TryGetValue(track.Object.Value, out held) && object.ReferenceEquals(held, track))
+            {
+                sTracks.Remove(track.Object.Value);
+            }
+
+            return false;
         }
 
         // Milliseconds an object in motion is shown behind its newest received pose; 0 turns the buffer off.
         // With the stamps in use the hold follows the measured lateness (LineClock.Hold); the line delay uses the same.
-        private static double HoldMs { get { return LineClock.Hold(Tunables.Get("playout.hold-ms", 0.0)); } }
+        // 200 ms by default since 2026-11-16: the fixed hold of the 16 passes of 16 valid two-lots-travel-stability
+        // rides on two boots (series g and h), with the game-tick clock (LineClock).
+        private static double HoldMs { get { return LineClock.Hold(Tunables.Get("playout.hold-ms", 200.0)); } }
         // A stream with no pose for this long has stopped: the next pose starts over and is applied at once.
         private static double IdleMs { get { return Tunables.Get("playout.idle-ms", 400.0); } }
         // How hard the playout rate follows the buffer's depth (1 = twice the rate when a whole hold behind).
@@ -83,7 +152,12 @@ namespace SimsOnlineServerHost
         // the arrival-time playout's own limit); under 1 the shown time jumps to where it should be, as before.
         private static double CatchUpRate { get { return Tunables.Get("playout.catchup-rate", 2.0); } }
         // Further behind than this the shown time does jump: a backlog this long is not worth playing.
-        private const long CatchUpMostMs = 1500;
+        private const long CatchUpMostMs = PlayoutClock.CatchUpMostMs;
+        // Piece 7 part 2: 1 lets a frame stall be played through and starved input resume from its last pose, with the
+        // stamps in use; 0 (the default) is the behaviour before piece 7. The measurement series runs 0.
+        private static bool StallResume { get { return Tunables.Get("playout.stall-resume", 0.0) > 0.0; } }
+        // How long after the last pose a starved track may still resume (the catch-up limit).
+        private static double ResumeMs { get { return Tunables.Get("playout.resume-ms", 1500.0); } }
 
         private static long NowMs { get { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; } }
 
@@ -128,7 +202,8 @@ namespace SimsOnlineServerHost
 
             try
             {
-                ObjectGuid obj = alias(ulong.Parse(f[2], CultureInfo.InvariantCulture));
+                ulong serverId = ulong.Parse(f[2], CultureInfo.InvariantCulture);
+                ObjectGuid obj = alias(serverId);
                 if (!obj.IsValid)
                 {
                     return false;
@@ -147,6 +222,12 @@ namespace SimsOnlineServerHost
 
                 Track track;
                 bool known = sTracks.TryGetValue(obj.Value, out track);
+                if (known && !Admit(track))
+                {
+                    known = false; // rejected and removed: this pose begins a new track under the current binding
+                    track = null;
+                }
+
                 if (hold <= 0.0 || (walking != null && walking(obj.Value)))
                 {
                     if (known)
@@ -175,14 +256,38 @@ namespace SimsOnlineServerHost
                 {
                     track = new Track();
                     track.Object = obj;
+                    track.Stamp = SessionStamp.Bind(PresentationSession.Current, serverId);
                     sTracks[obj.Value] = track;
                 }
 
-                bool stalled = track.Queue.Count > 0 && (now - sLastUpdateMs > 250 || track.Queue.Count >= MaxQueue);
-                if (!known || stalled || now - track.LastArrivalMs > IdleMs)
+                if (known)
+                {
+                    long arrivalGap = now - track.LastArrivalMs;
+                    if (arrivalGap > sArrivalGapMaxMs)
+                    {
+                        sArrivalGapMaxMs = arrivalGap;
+                        sStampGapMs = at - track.LastStampMs;
+                    }
+                }
+
+                // PlayoutClock: with playout.stall-resume 0 or the stamps off, the rule before piece 7 (a frame stall, a
+                // backlog or starved input restarts the track); with it on, a stall is played through and starved input
+                // resumes from the last pose.
+                int decision = PlayoutClock.Decide(known, track.Queue.Count, now, sLastUpdateMs, track.LastArrivalMs, IdleMs,
+                    LineClock.Stamped, StallResume, ResumeMs);
+                if (decision == PlayoutClock.StallCaught)
+                {
+                    sStallCaught++;
+                }
+                else if (decision == PlayoutClock.Resumed)
+                {
+                    sResumed++;
+                }
+
+                if (PlayoutClock.Restarts(decision))
                 {
                     // The first pose of a move (or the updates stopped coming): shown at once, the buffer starts behind it.
-                    if (stalled)
+                    if (PlayoutClock.CountsStalled(decision))
                     {
                         sStalled++;
                     }
@@ -194,7 +299,7 @@ namespace SimsOnlineServerHost
                     track.Progress = 0.0;
                     track.Playing = false;
                     track.ArrivalCount = 0;
-                    NoteArrival(track, now);
+                    NoteArrival(track, now, at);
                     sDirect++;
                     Schedule();
                     if (!sOnArrival)
@@ -217,7 +322,7 @@ namespace SimsOnlineServerHost
                 pose.Transform = transform;
                 pose.ArrivedMs = at;
                 track.Queue.Add(pose);
-                NoteArrival(track, now);
+                NoteArrival(track, now, at);
                 BoundaryReplay.Objects.Applied++;
                 sTaken++;
                 Schedule();
@@ -242,8 +347,9 @@ namespace SimsOnlineServerHost
             {
                 sApplyLines = applyLines;
                 sAlias = alias;
-                Track carrier = Carrier(alias(ulong.Parse(f[2], CultureInfo.InvariantCulture)));
-                if (carrier == null || carrier.Queue.Count == 0)
+                ulong simId = ulong.Parse(f[2], CultureInfo.InvariantCulture);
+                Track carrier = Carrier(alias(simId));
+                if (carrier == null || !Admit(carrier) || carrier.Queue.Count == 0)
                 {
                     return false;
                 }
@@ -265,10 +371,11 @@ namespace SimsOnlineServerHost
 
                 if (newest.Then == null)
                 {
-                    newest.Then = new List<string>();
+                    newest.Then = new StampedLines();
                 }
 
-                newest.Then.Add(line);
+                // The Sim was resolved now: if its id is rebound before the line is released, the line is stale.
+                newest.Then.Add(line, SessionStamp.Bind(PresentationSession.Current, simId));
                 sDeferred++;
                 return true;
             }
@@ -288,7 +395,23 @@ namespace SimsOnlineServerHost
                 + "/dry:" + sDry.ToString(c) + "/stalled:" + sStalled.ToString(c) + "/dropped:" + sDropped.ToString(c) + "/errors:" + sErrors.ToString(c)
                 + "/lag_ms:" + sLagMs.ToString("F0", c) + "/speed:" + sSpeed.ToString("F2", c) + "/interval_ms:" + sIntervalMs.ToString("F1", c)
                 + "/limited:" + sLimited.ToString(c) + "/limit_jumps:" + sLimitJumps.ToString(c)
+                + "/stale_tracks:" + sStaleTracks.ToString(c)
+                + "/stallCaught:" + sStallCaught.ToString(c) + "/resumed:" + sResumed.ToString(c)
+                + "/stallResume:" + (StallResume ? "1" : "0") + "/arrivalGapMaxMs:" + sArrivalGapMaxMs.ToString(c)
+                + "/stampGapMs:" + sStampGapMs.ToString(c)
                 + "/" + LineDelay.Report();
+        }
+
+        // Piece 7 part 3 (BaselineTxn's NotRiding): true while obj rides a buffered object whose track has poses waiting.
+        internal static bool RidesBuffered(ObjectGuid obj)
+        {
+            if (sTracks.Count == 0 || !obj.IsValid)
+            {
+                return false;
+            }
+
+            Track carrier = Carrier(obj);
+            return carrier != null && carrier.Queue.Count > 0;
         }
 
         // The buffered object this one rides in (itself excluded), through its slot parents.
@@ -334,6 +457,11 @@ namespace SimsOnlineServerHost
         // The same, up to the newest pose that arrived no later than arrivedBy; later poses stay queued.
         private static void FinishThrough(Track track, long arrivedBy)
         {
+            if (!Admit(track))
+            {
+                return; // a stale track places nothing, not even its newest pose
+            }
+
             int count = 0;
             while (count < track.Queue.Count && track.Queue[count].ArrivedMs <= arrivedBy)
             {
@@ -345,7 +473,7 @@ namespace SimsOnlineServerHost
                 return;
             }
 
-            List<string> due = null;
+            StampedLines due = null;
             for (int i = 0; i < count; i++)
             {
                 due = Collect(due, track.Queue[i]);
@@ -359,16 +487,16 @@ namespace SimsOnlineServerHost
             Release(track, due);
         }
 
-        private static List<string> Collect(List<string> due, Pose pose)
+        private static StampedLines Collect(StampedLines due, Pose pose)
         {
-            if (pose.Then != null)
+            if (pose.Then != null && pose.Then.Count > 0)
             {
                 if (due == null)
                 {
-                    due = new List<string>();
+                    due = new StampedLines();
                 }
 
-                due.AddRange(pose.Then);
+                due.AddFrom(pose.Then);
             }
 
             return due;
@@ -380,13 +508,15 @@ namespace SimsOnlineServerHost
         // the copy back at the taxi's seat 6.9 m from where the get-out had just placed it, as a "mirror posture snap"
         // (two-lots-travel-stability with playout.hold-ms 120, 2026-11-15: motion 061417-c2 at 19:14:44.464 and
         // 062012). Such a line is dropped.
-        private static void Release(Track track, List<string> due)
+        // A line whose Sim was rebound since it was deferred (or whose track went stale) is recorded as stale instead.
+        private static void Release(Track track, StampedLines held)
         {
-            if (due == null || sApplyLines == null)
+            if (held == null || sApplyLines == null)
             {
                 return;
             }
 
+            List<string> due = held.Take(PresentationSession.Current, track.Stamp, OwnerName, sStaleSink);
             for (int i = due.Count - 1; i >= 0; i--)
             {
                 if (!StillRides(due[i], track))
@@ -429,9 +559,10 @@ namespace SimsOnlineServerHost
             }
         }
 
-        private static void NoteArrival(Track track, long now)
+        private static void NoteArrival(Track track, long now, long at)
         {
             track.LastArrivalMs = now;
+            track.LastStampMs = at;
             if (track.ArrivalCount < ArrivalWindow)
             {
                 track.Arrivals[track.ArrivalCount++] = now;
@@ -468,17 +599,21 @@ namespace SimsOnlineServerHost
         private static bool Update()
         {
             long now = NowMs;
-            double dt = Math.Max(0.0, Math.Min(now - sLastUpdateMs, 100.0));
+            double dt = PlayoutClock.Dt(now, sLastUpdateMs);
             sLastUpdateMs = now;
             sUpdates++;
             double hold = HoldMs;
             double idle = IdleMs;
+            bool stamped = LineClock.Stamped;
+            bool stallResume = StallResume;
+            double resumeMs = ResumeMs;
             sScratch.Clear();
             sScratch.AddRange(sTracks.Keys);
             for (int i = 0; i < sScratch.Count; i++)
             {
+                // A line released earlier in this loop can remove or reject another track (a barrier, a reset).
                 Track track;
-                if (!sTracks.TryGetValue(sScratch[i], out track))
+                if (!sTracks.TryGetValue(sScratch[i], out track) || !Admit(track))
                 {
                     continue;
                 }
@@ -492,7 +627,9 @@ namespace SimsOnlineServerHost
 
                 if (track.Queue.Count == 0)
                 {
-                    if (now - track.LastArrivalMs > idle)
+                    // A dry track stays while a resume may still come (PlayoutClock.KeepDry): dropped at idle-ms, it
+                    // would restart on its next pose before it could resume.
+                    if (!PlayoutClock.KeepDry(now, track.LastArrivalMs, idle, stamped, stallResume, resumeMs))
                     {
                         sTracks.Remove(sScratch[i]);
                     }
@@ -537,25 +674,20 @@ namespace SimsOnlineServerHost
                     // playout.catchup-rate times real time until it is back. When the poses run out it stays at the last
                     // one's stamp, so what comes next is played from there and nothing is skipped.
                     long target = now - (long)hold;
-                    long shown = target;
                     double rate = CatchUpRate;
-                    if (rate >= 1.0 && track.ShownMs != 0L)
+                    int how;
+                    long shown = PlayoutClock.Shown(track.ShownMs, track.FromMs, now, hold, dt, rate, out how);
+                    if (how == PlayoutClock.LimitJump)
                     {
-                        long from = track.ShownMs < track.FromMs ? track.FromMs : track.ShownMs;
-                        long most = from + (long)(dt * rate) + 1L;
-                        if (target - from > CatchUpMostMs)
-                        {
-                            sLimitJumps++;
-                        }
-                        else if (most < target)
-                        {
-                            shown = most;
-                            sLimited++;
-                        }
+                        sLimitJumps++;
+                    }
+                    else if (how == PlayoutClock.Limited)
+                    {
+                        sLimited++;
                     }
 
                     track.ShownMs = shown;
-                    List<string> reachedLines = null;
+                    StampedLines reachedLines = null;
                     while (track.Queue.Count > 0 && shown >= track.Queue[0].ArrivedMs)
                     {
                         Pose passed = track.Queue[0];
@@ -595,7 +727,7 @@ namespace SimsOnlineServerHost
                 sSpeed = speed;
                 sIntervalMs = interval;
                 track.Progress += dt * speed / interval;
-                List<string> due = null;
+                StampedLines due = null;
                 while (track.Progress >= 1.0 && track.Queue.Count > 0)
                 {
                     Pose reached = track.Queue[0];
@@ -716,6 +848,7 @@ namespace SimsOnlineServerHost
             public override void Simulate()
             {
                 bool keep;
+                ServerHostMain.SpanEnter(FrameLedger.Playout); // piece 7: the playout's update as its own class
                 try
                 {
                     keep = Update();
@@ -739,10 +872,15 @@ namespace SimsOnlineServerHost
                     }
                     catch (Exception)
                     {
-                        // Teardown best-effort after an Update failure already counted in sErrors above.
+                        // Best-effort track cleanup during Simulate exception teardown before sTracks.Clear().
+                        SwallowedErrors.Note();
                     }
 
                     sTracks.Clear();
+                }
+                finally
+                {
+                    ServerHostMain.SpanLeave();
                 }
 
                 if (!keep)

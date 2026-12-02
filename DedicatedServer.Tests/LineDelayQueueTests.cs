@@ -60,11 +60,13 @@ internal static partial class Program
     private static void LineDelayQueueClearDropsWaitingBatchesAndPendingWalks()
     {
         LineDelayQueue queue = new LineDelayQueue();
+        int sinkCount = 0;
+        queue.Dropped = _ => sinkCount++;
         queue.Add(new[] { "1|Rs|77|1|2|3", "2|Pz|77|1|2|3|0|0|1" }, 1000, 120.0);
         queue.Add(new[] { "3|Ob|42|SetPosition:v|1~2~3" }, 1020, 120.0);
         Assert(queue.Waiting == 2 && queue.WalkPending("77"), "Both batches wait before reset.");
-        int dropped = queue.Clear();
-        Assert(dropped == 3 && queue.Waiting == 0 && !queue.WalkPending("77") && queue.Next(5000) == null,
-            "Clear drops every waiting line and clears pending walkers.");
+        int dropped = queue.Drop(1);
+        Assert(dropped == 3 && sinkCount == 3 && queue.Generation == 1 && queue.Waiting == 0 && !queue.WalkPending("77") && queue.Next(5000) == null,
+            "Drop drops every waiting line, updates generation, and clears pending walkers.");
     }
 }

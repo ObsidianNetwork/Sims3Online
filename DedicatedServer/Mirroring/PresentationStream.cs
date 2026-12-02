@@ -33,6 +33,9 @@ public static class PresentationStream
     /// <summary>Upper bound on dump pages per pump tick (each page is one bridge round trip).</summary>
     public const int MaxDumpPages = 16;
 
+    /// <summary>The host's first snapshot handle; its pages are scoped by the most recent snapshot target set.</summary>
+    public const uint BoundaryStateDriverHandle = 0xFFFFFFF0u;
+
     /// <summary>Lines per SimAnimation event.</summary>
     public const int MaxLinesPerEvent = 200;
 
@@ -198,6 +201,20 @@ public static class PresentationStream
         }
 
         return lines;
+    }
+
+    internal static bool TrySnapshotCursor(string? report, string token, out long cursor)
+    {
+        cursor = -1;
+        string header = (report ?? "").Split('\n', 2)[0];
+        Dictionary<string, string> fields = header.Split(';').Select(part => part.Split('=', 2))
+            .Where(pair => pair.Length == 2).ToDictionary(pair => pair[0], pair => pair[1]);
+        if (!fields.ContainsKey("snapshot") && !fields.ContainsKey("cursor")) return false;
+        if (!fields.TryGetValue("snapshot", out string? found) || found != token
+            || !fields.TryGetValue("cursor", out string? value)
+            || !long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out cursor))
+            throw new InvalidDataException("Invalid frozen history cursor or token.");
+        return true;
     }
 
     /// <summary>

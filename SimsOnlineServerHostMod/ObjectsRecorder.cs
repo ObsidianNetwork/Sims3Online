@@ -115,6 +115,13 @@ namespace SimsOnlineServerHost
         }
 
         // canSkip: a setter, which a call repeating the object's previous line leaves unchanged (BoundaryState.Repeat).
+        internal static bool RecordObservedTransform(string line)
+        {
+            long before = Lines;
+            Record(line, false);
+            return Lines != before;
+        }
+
         private static void Record(string line, bool canSkip)
         {
             try

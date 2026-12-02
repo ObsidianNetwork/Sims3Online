@@ -16,14 +16,17 @@ namespace SimsOnlineServerHost
     //   Ru|sim|style|age|gender|species|route                                                               (walk style)
     //   Rh|sim|x|y|z|route|stopMs|mode|moved|leftBefore|leftAfter|sinceMs|sinceTicks                          (Stop taken)
     //   Rx|sim|x|y|z|route|endMs|fx|fz|by|stopMode|stopAccepted|stopMs                                       (end)
+    //   Rn|sim|fx|fz|startMs|route                                                                           (turn in place)
     // The first fields are the route stream's Rt/Rte, so a client walks the server's path the way it did, now from the
     // moment the server's Sim starts moving and in its walk style; nothing polls the gameplay route actions. A route
-    // that does not move the Sim (under RouteMinDistance: a social's turn to face) is not sent.
+    // that does not move the Sim (under RouteMinDistance) is not sent as a walk; one planned with a facing (a social's
+    // turn to face, Route.PlanToMatrix) is sent as Rn, the turn alone.
     internal sealed class RouteRecorder : ScriptCore.Route
     {
-        // STOPGAP(boundary-recording): route-min-distance a turn to face is not sent, so the facing mirror turns the copy later; send every route.
+        // STOPGAP(boundary-recording): route-min-distance a short walk is not sent (only its turn, as Rn); send every route.
         private const float RouteMinDistance = 0.3f;
         internal static long Starts;
+        internal static long Turns;
         internal static long Stops;
         internal static long StyleChanges;
         internal static long StopCalls;
@@ -44,6 +47,10 @@ namespace SimsOnlineServerHost
         private long mStopMs;
         private ulong mPrivateRequest;
         private uint mAgeGenderFlags;
+        // The facing of the last point destination added since the destination list was cleared (Route.PlanToMatrix
+        // adds one with the matrix's forward): a route that does not move the Sim is that turn (SendTurn).
+        private Vector3 mDestFacing;
+        private bool mHasDestFacing;
         // A stopped walk still routing this long after its Stop ends where its Sim is (the slowest rest seen: 0.9 s).
         private const long StopRestCapMs = 3000L;
 
@@ -101,9 +108,12 @@ namespace SimsOnlineServerHost
         internal static string Report()
         {
             CultureInfo c = CultureInfo.InvariantCulture;
-            return "installed:" + (Installed ? "1" : "0") + ",starts:" + Starts.ToString(c) + ",stops:" + Stops.ToString(c) + ",styles:" + StyleChanges.ToString(c)
+            return "installed:" + (Installed ? "1" : "0") + ",starts:" + Starts.ToString(c) + ",turns:" + Turns.ToString(c) + ",stops:" + Stops.ToString(c) + ",styles:" + StyleChanges.ToString(c)
                 + ",stopCalls:" + StopCalls.ToString(c) + ",stopsRefused:" + StopsRefused.ToString(c)
-                + (RustRoutePlan.Enabled ? "," + RustRoutePlan.Report() : "");
+                + ",objectRoutes:" + sObjectPoses.Count.ToString(c) + ",objectPoses:" + sObjectPoses.Emitted.ToString(c)
+                + ",objectPoseOverflow:" + sObjectPoses.Overflow.ToString(c) + ",objectPoseErrors:" + sObjectPoses.Errors.ToString(c)
+                + (RustRoutePlan.Enabled ? "," + RustRoutePlan.Report() : "")
+                + ",plans:" + PlanCensus.Report().Replace(',', '+').Replace(':', '=').Replace('/', '.');
         }
 
         // card 55: the four plan entries (the only managed callers of the route-plan ICALLs). With the switch off
@@ -113,25 +123,395 @@ namespace SimsOnlineServerHost
         public override RoutePlanResult Plan()
         {
             RoutePlanResult rust;
-            return TryRustPlan(RustRoutePlan.EntryPlan, false, Vector3.Zero, out rust) ? rust : base.Plan();
+            if (TryRustPlan(RustRoutePlan.EntryPlan, false, Vector3.Zero, out rust))
+            {
+                return rust;
+            }
+
+            if (ClientGameGate(RustRoutePlan.EntryPlan, out rust))
+            {
+                return rust;
+            }
+
+            long began = PlanCensus.Begin();
+            bool cleared = ClearObstacleReplan();
+            RoutePlanResult planned;
+            try
+            {
+                planned = base.Plan();
+            }
+            finally
+            {
+                RestoreObstacleReplan(cleared);
+            }
+
+            NoteSearch(began, RustRoutePlan.EntryPlan, planned, false, Vector3.Zero, cleared);
+            return planned;
         }
 
         public override RoutePlanResult PlanFromPoint(Vector3 startPosition)
         {
             RoutePlanResult rust;
-            return TryRustPlan(RustRoutePlan.EntryPlanFromPoint, true, startPosition, out rust) ? rust : base.PlanFromPoint(startPosition);
+            if (TryRustPlan(RustRoutePlan.EntryPlanFromPoint, true, startPosition, out rust))
+            {
+                return rust;
+            }
+
+            if (ClientGameGate(RustRoutePlan.EntryPlanFromPoint, out rust))
+            {
+                return rust;
+            }
+
+            long began = PlanCensus.Begin();
+            bool cleared = ClearObstacleReplan();
+            RoutePlanResult planned;
+            try
+            {
+                planned = base.PlanFromPoint(startPosition);
+            }
+            finally
+            {
+                RestoreObstacleReplan(cleared);
+            }
+
+            NoteSearch(began, RustRoutePlan.EntryPlanFromPoint, planned, true, startPosition, cleared);
+            return planned;
         }
 
         public override RoutePlanResult Replan()
         {
             RoutePlanResult rust;
-            return TryRustPlan(RustRoutePlan.EntryReplan, false, Vector3.Zero, out rust) ? rust : base.Replan();
+            if (TryRustPlan(RustRoutePlan.EntryReplan, false, Vector3.Zero, out rust))
+            {
+                return rust;
+            }
+
+            if (ClientGameGate(RustRoutePlan.EntryReplan, out rust))
+            {
+                return rust;
+            }
+
+            long began = PlanCensus.Begin();
+            bool cleared = ClearObstacleReplan();
+            RoutePlanResult planned;
+            try
+            {
+                planned = base.Replan();
+            }
+            finally
+            {
+                RestoreObstacleReplan(cleared);
+            }
+
+            NoteSearch(began, RustRoutePlan.EntryReplan, planned, false, Vector3.Zero, cleared);
+            return planned;
         }
 
         public override RoutePlanResult ReplanFromPoint(Vector3 fromPt)
         {
             RoutePlanResult rust;
-            return TryRustPlan(RustRoutePlan.EntryReplanFromPoint, true, fromPt, out rust) ? rust : base.ReplanFromPoint(fromPt);
+            if (TryRustPlan(RustRoutePlan.EntryReplanFromPoint, true, fromPt, out rust))
+            {
+                return rust;
+            }
+
+            if (ClientGameGate(RustRoutePlan.EntryReplanFromPoint, out rust))
+            {
+                return rust;
+            }
+
+            long began = PlanCensus.Begin();
+            bool cleared = ClearObstacleReplan();
+            RoutePlanResult planned;
+            try
+            {
+                planned = base.ReplanFromPoint(fromPt);
+            }
+            finally
+            {
+                RestoreObstacleReplan(cleared);
+            }
+
+            NoteSearch(began, RustRoutePlan.EntryReplanFromPoint, planned, true, fromPt, cleared);
+            return planned;
+        }
+
+        // Stage 1, game side (sync research 2026-11-16): a client's own game must not plan for a Sim the server owns; its
+        // copy moves by the stream (and its copy walks, which are not gated). With client.game-plan-gate above 0 such a
+        // search is refused here as FailedBecausePlannerAborted, before any native work, and counted (PlanCensus gated).
+        // Only on a client in the enforce authority mode, only for a Sim it does not own, only a search from the Sim's own
+        // position (Plan, Replan) while the Sim has a current interaction. Off by default.
+        // For the census: the Sim's current interaction (or "none") and the nearest game callers of this search.
+        private static string GameAsker(ulong sim)
+        {
+            Sim follower = new ObjectGuid(sim).ObjectFromId<Sim>();
+            Sims3.Gameplay.Interactions.InteractionInstance head = follower != null && follower.InteractionQueue != null
+                ? follower.InteractionQueue.GetCurrentInteraction() : null;
+            return (head == null ? "none" : head.GetType().Name) + "@" + MotionWatch.Callers(4);
+        }
+
+        private bool ClientGameGate(int entry, out RoutePlanResult result)
+        {
+            result = PlanResult;
+            try
+            {
+                if (!ServerHostMain.IsClientRole || ExecutionFromNonSimTaskIsSafe || Tunables.Get("client.game-plan-gate", 0f) <= 0f)
+                {
+                    return false;
+                }
+
+                // A search from another point is a query (routability, placement), never a walk the Sim starts.
+                if (entry != RustRoutePlan.EntryPlan && entry != RustRoutePlan.EntryReplan)
+                {
+                    return false;
+                }
+
+                ulong sim = SimFollower();
+                if (sim == 0uL || !ServerHostMain.ClientMayGate(sim))
+                {
+                    return false;
+                }
+
+                // With no current interaction the asker is a game system (the stuck check, a reset's placement, a turn):
+                // refusing it makes the game think the Sim is stuck and reset it (boot claude-v18k), so it plans.
+                Sim follower = new ObjectGuid(sim).ObjectFromId<Sim>();
+                if (follower == null || follower.InteractionQueue == null || follower.InteractionQueue.GetCurrentInteraction() == null)
+                {
+                    return false;
+                }
+
+                RoutePlanResult refused = PlanResult;
+                refused.mType = RoutePlanResultType.FailedBecausePlannerAborted;
+                PlanResult = refused;
+                result = refused;
+                PlanCensus.Gated(entry);
+                PlanCensus.Why("gated@" + GameAsker(sim));
+                return true;
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
+
+                SwallowedErrors.Note();
+                return false;
+            }
+        }
+
+        // A native search just ran (PlanCensus, measurement M1 of the 2026-11-16 sync research): its length and its
+        // caller. A copy walk's route is the one Walks.NewCopyRoute made; it alone sets ExecutionFromNonSimTaskIsSafe.
+        // Every search counts for its Sim (RoutePlanCensus); a slow one (plan.census-slow-ms) is kept as a row with its
+        // start and destination places, route options, result, blocker and car state, and is noted in the motion watch
+        // when its Sim is watched (2026-11-18 route census). Counting only; never throws.
+        private void NoteSearch(long began, int entry, RoutePlanResult planned, bool hasStart, Vector3 start, bool cleared)
+        {
+            try
+            {
+                bool copyWalk = ExecutionFromNonSimTaskIsSafe;
+                bool succeeded = planned.Succeeded();
+                long ms = PlanCensus.End(began, entry, copyWalk, succeeded);
+                if (entry == RustRoutePlan.EntryReplan || entry == RustRoutePlan.EntryReplanFromPoint)
+                {
+                    PlanCensus.Replan(copyWalk, entry, MotionWatch.Callers(3));
+                }
+
+                ulong sim = SimFollower();
+                Sim follower = sim != 0uL ? new ObjectGuid(sim).ObjectFromId<Sim>() : null;
+                string why = "";
+                if (!copyWalk)
+                {
+                    why = "object";
+                    if (follower != null)
+                    {
+                        Sims3.Gameplay.Interactions.InteractionInstance head = follower.InteractionQueue != null ? follower.InteractionQueue.GetCurrentInteraction() : null;
+                        why = head == null ? "none@" + MotionWatch.Callers(4) : head.GetType().Name;
+                    }
+
+                    PlanCensus.Why(why);
+                }
+
+                bool slow = ms >= PlanCensus.SlowMs;
+                string fullName = follower != null && follower.FullName != null ? follower.FullName.Replace(' ', '_') : null;
+                PlanCensus.Census.Plan(sim, fullName, !succeeded, slow);
+                if (!slow)
+                {
+                    return;
+                }
+
+                string name = "object";
+                if (sim != 0uL)
+                {
+                    name = fullName ?? sim.ToString(CultureInfo.InvariantCulture);
+                }
+
+                if (why.Length > 0)
+                {
+                    name += "~" + why;
+                }
+
+                RoutePlanRow row = new RoutePlanRow();
+                row.AtTicks = DateTime.UtcNow.Ticks;
+                row.Ms = ms;
+                row.Entry = entry;
+                row.CopyWalk = copyWalk;
+                row.Sim = sim;
+                row.Name = name;
+                row.Result = planned.mType.ToString();
+                row.ObstacleCleared = cleared;
+                FillSlowRow(row, planned, follower, hasStart, start, cleared);
+                PlanCensus.Census.Slow(row);
+                if (sim != 0uL)
+                {
+                    MotionWatch.Note(sim, "plan-slow " + row.Format());
+                }
+            }
+            catch (Exception)
+            {
+                PlanCensus.Error();
+            }
+        }
+
+        // The route options a slow row names (RoutePlanRow.Options): EnablePlanningAsCar, BeginAsCar,
+        // ReplanToFindObstacleWhenPathPlanFails, MakeDynamicObjectAdjustments, BlockedByDynamicFootprints.
+        private static readonly RouteOption[] sRowOptions = new RouteOption[]
+        {
+            RouteOption.EnablePlanningAsCar, RouteOption.BeginAsCar, RouteOption.ReplanToFindObstacleWhenPathPlanFails,
+            RouteOption.MakeDynamicObjectAdjustments, RouteOption.BlockedByDynamicFootprints,
+        };
+
+        // The slow row's places, options, blocker and car state, read after the search. Each part stands alone: one
+        // that fails leaves its field "-".
+        private void FillSlowRow(RoutePlanRow row, RoutePlanResult planned, Sim follower, bool hasStart, Vector3 start, bool cleared)
+        {
+            try
+            {
+                if (hasStart || follower != null)
+                {
+                    row.From = PlaceOf(hasStart ? start : follower.Position);
+                }
+
+                Vector3 dest;
+                if (GetDestPoint(out dest))
+                {
+                    row.To = PlaceOf(dest);
+                }
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
+            }
+
+            try
+            {
+                long bits = 0L;
+                for (int i = 0; i < sRowOptions.Length; i++)
+                {
+                    if (GetOption(sRowOptions[i]))
+                    {
+                        bits |= (long)sRowOptions[i];
+                    }
+                }
+
+                // The switch cleared the obstacle replan for the search and put it back after: the row shows the
+                // options the game asked for, and obs=cleared says what the search ran with.
+                row.Options = cleared ? bits | ObstacleReplan.OptionBit : bits;
+                row.Blocker = planned.mBlockerType.ToString() + ":" + planned.mBlockerObjectId.ToString(CultureInfo.InvariantCulture);
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
+            }
+
+            try
+            {
+                if (follower != null)
+                {
+                    bool inVehicle = follower.Parent is Sims3.Gameplay.Objects.Vehicles.Vehicle;
+                    row.Car = (inVehicle ? "1:" : "0:") + (follower.Posture != null ? follower.Posture.GetType().Name : "none");
+                }
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
+            }
+        }
+
+        private static string PlaceOf(Vector3 point)
+        {
+            LotLocation location = LotLocation.Invalid;
+            ulong lot = World.GetLotLocation(point, ref location);
+            return RoutePlanCensus.Place(point.x, point.y, point.z, lot, location.mRoom, location.mLevel);
+        }
+
+        // The obstacle-replan switch (ObstacleReplan, route.server-obstacle-replan): on the server game, with the switch
+        // at 0, a Sim route that asks for ReplanToFindObstacleWhenPathPlanFails plans without it. True when it was
+        // cleared; RestoreObstacleReplan puts it back after the search. At the default (1) no engine call is made.
+        private bool ClearObstacleReplan()
+        {
+            try
+            {
+                bool server = ServerHostMain.IsServerRole;
+                bool copyWalk = ExecutionFromNonSimTaskIsSafe;
+                double value = PlanCensus.ObstacleSwitch;
+                if (!ObstacleReplan.Armed(server, copyWalk, value))
+                {
+                    return false;
+                }
+
+                bool simRoute = SimFollower() != 0uL;
+                bool optionSet = simRoute && GetOption(RouteOption.ReplanToFindObstacleWhenPathPlanFails);
+                if (!ObstacleReplan.Clears(server, copyWalk, value, simRoute, optionSet))
+                {
+                    return false;
+                }
+
+                SetOption(RouteOption.ReplanToFindObstacleWhenPathPlanFails, false);
+                PlanCensus.Census.NoteCleared();
+                return true;
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
+
+                SwallowedErrors.Note();
+                return false;
+            }
+        }
+
+        private void RestoreObstacleReplan(bool cleared)
+        {
+            if (!cleared)
+            {
+                return;
+            }
+
+            try
+            {
+                SetOption(RouteOption.ReplanToFindObstacleWhenPathPlanFails, true);
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
+
+                SwallowedErrors.Note();
+            }
         }
 
         // The G1b pattern (card 55 section I.1, scratch/InsertCustomRouteProbe.cs): the plan's points as one SimPath, replans off,
@@ -304,10 +684,100 @@ namespace SimsOnlineServerHost
             ulong id = mPrivateRequest; mPrivateRequest = 0;
             RustLiveSimNavBuilder.Cancel(id);
         }
+        public override void ClearDestinationList()
+        {
+            mHasDestFacing = false;
+            base.ClearDestinationList();
+        }
+
+        public override void AddDestination(RouteDestination destination)
+        {
+            try
+            {
+                Sims3.SimIFace.RouteDestinations.PointDestination point = destination as Sims3.SimIFace.RouteDestinations.PointDestination;
+                if (point != null && point.mFacingDirection.x * point.mFacingDirection.x + point.mFacingDirection.z * point.mFacingDirection.z > 0.01f)
+                {
+                    mDestFacing = point.mFacingDirection;
+                    mHasDestFacing = true;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            base.AddDestination(destination);
+        }
+
         public override void Dispose()
         {
-            try { RetirePrivatePlan(); }
+            try { sObjectPoses.Finish(this); RetirePrivatePlan(); }
             finally { base.Dispose(); }
+        }
+
+        // Routes can change followers at a vehicle/subpath boundary. Observe the current
+        // native owner, rather than the Sim that originally constructed the route.
+        public override IScriptProxy Follower
+        {
+            get { return base.Follower; }
+            set
+            {
+                sObjectPoses.Finish(this);
+                base.Follower = value;
+                WatchRoutedObject();
+            }
+        }
+
+        private static readonly RoutedObjectPoseCapture sObjectPoses = new RoutedObjectPoseCapture(128,
+            new RoutedObjectPoseCapture.PoseReader(ReadObjectPose), new RoutedObjectPoseCapture.PoseWriter(ObjectsRecorder.RecordObservedTransform));
+        private static bool sObjectPoseTask;
+
+        private static bool ReadObjectPose(object source, out ulong owner, out string pose, out bool active)
+        {
+            owner = 0uL; pose = null; active = false;
+            RouteRecorder route = source as RouteRecorder;
+            if (route == null || !ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled) return false;
+            IScriptProxy follower = route.Follower;
+            if (follower == null) return false;
+            ObjectGuid id = follower.ObjectId;
+            if (!id.IsValid || !Objects.IsValid(id) || id.ObjectFromId<Sim>() != null) return false;
+            owner = id.Value;
+            pose = BoundaryState.CurrentTransform(owner);
+            active = route.IsActive;
+            return true;
+        }
+
+        private void WatchRoutedObject()
+        {
+            try
+            {
+                if (!ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn || !IsActive) return;
+                IScriptProxy follower = Follower;
+                if (follower == null || !follower.ObjectId.IsValid || follower.ObjectId.ObjectFromId<Sim>() != null) return;
+                if (sObjectPoses.Watch(this) && !sObjectPoseTask)
+                {
+                    Simulator.AddObject((object)new ObjectPoseTask());
+                    sObjectPoseTask = true;
+                }
+            }
+            catch (Exception) { SwallowedErrors.Note(); }
+        }
+
+        // Runs in polling and SimLink modes, independently of push-on and push stride.
+        private sealed class ObjectPoseTask : Sims3.SimIFace.Task
+        {
+            public override void Simulate()
+            {
+                if (!ServerHostMain.IsServerRole || !SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn)
+                    sObjectPoses.Clear();
+                else
+                    sObjectPoses.Tick();
+                if (sObjectPoses.Count == 0)
+                {
+                    sObjectPoseTask = false;
+                    Simulator.DestroyObject(ObjectId);
+                }
+            }
         }
 
         // The walk's own events for the motion watch (scripts/motion_watch.py route_fields): a no-op unless a watch is on.
@@ -381,6 +851,56 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // A path the Sim covers on foot: a walk, or a portal it walks or animates through (a door, stairs).
+        private static bool FootPath(PathType type)
+        {
+            return type == PathType.SimPath || type == PathType.PortalPath || type == PathType.PortalTraversalPath;
+        }
+
+        // Where the walk this Start begins ends on foot. A route to another lot is a walk to a car, the ride, and a
+        // walk from where the car stops: its destination is on the far lot. A copy sent there planned its own walk
+        // across the world, left the server's path, ran about 10 m past the boarding point and was stopped and placed
+        // back (two-lots-travel-stability, 2026-11-15). The paths before the first one not covered on foot are this
+        // walk, and it ends where the last of them ends. A route on foot throughout keeps its destination.
+        private Vector3 FootGoal(Vector3 destination)
+        {
+            try
+            {
+                uint paths = GetNumPaths();
+                for (uint p = 0; p < paths; p++)
+                {
+                    if (FootPath(GetPathData(p).PathType))
+                    {
+                        continue;
+                    }
+
+                    if (p == 0)
+                    {
+                        break; // nothing on foot before it
+                    }
+
+                    Vector3 end = destination;
+                    GetPathEndPoint(p - 1, ref end);
+                    return end;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            return destination;
+        }
+
+        // Between two legs of one route (a Sim on stairs, or passing a door, between two walks) the native route reads
+        // inactive while its Sim still follows it: the walk is not over. Ending it there stopped the copy on the stairs
+        // and started the next leg as a new walk, in the wrong style on one client (two-lots-travel-stability,
+        // 2026-11-15). It is over when the Sim no longer routes, no path is left, or the next path is not on foot (a car).
+        private bool BetweenFootLegs(ulong sim)
+        {
+            return StillFollowing(sim) && GetNumPaths() > 0 && FootPath(GetPathData(0u).PathType);
+        }
+
         private void OnStart(RouteAnimationSpec animSpec, RouteStartFlags flags)
         {
             if (mPrivateRequest != 0) RustLiveSimNavBuilder.Started(mPrivateRequest);
@@ -402,9 +922,15 @@ namespace SimsOnlineServerHost
 
                 RoutePlanResult plan = PlanResult;
                 Sim follower = new ObjectGuid(sim).ObjectFromId<Sim>();
-                Vector3 goal = plan.mDestination;
-                if (!plan.Succeeded() || follower == null || (goal - follower.Position).Length() < RouteMinDistance)
+                Vector3 goal = FootGoal(plan.mDestination);
+                if (!plan.Succeeded() || follower == null)
                 {
+                    return;
+                }
+
+                if ((goal - follower.Position).Length() < RouteMinDistance)
+                {
+                    SendTurn(sim);
                     return;
                 }
 
@@ -429,7 +955,8 @@ namespace SimsOnlineServerHost
                 string line = "Rs|" + sim.ToString(c) + "|" + goal.x.ToString("F3", c) + "|" + goal.y.ToString("F3", c) + "|" + goal.z.ToString("F3", c)
                     + "|" + plan.mDestinationTag.ToString(c) + "|" + plan.mDestSlotNameHash.ToString(c) + "|" + destObj.ToString(c)
                     + "|" + ServerHostMain.RouteWaypointsForStream(this) + "|" + mStartMs.ToString(c)
-                    + "|" + Spec(animSpec) + "|" + ((uint)flags).ToString(c) + "|" + Handle.ToString(c);
+                    + "|" + Spec(animSpec) + "|" + ((uint)flags).ToString(c) + "|" + Handle.ToString(c)
+                    + "|" + ServerHostMain.RoutePathsForStream(this);
                 SacsRecorder.RingLine(line);
                 mLeg = RouteLegIndex.OnStart(mStartsOnRoute);
                 mStartsOnRoute++;
@@ -442,16 +969,46 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // A route that does not move the Sim but was planned with a facing is the Sim turning in place: a social's turn
+        // to face, the visit greeting's resident turning to the visitor. Sent as Rn, so the copy turns with it; without
+        // it the facing mirror turned the copy only after mirror.settle at rest, and not at all for a Sim just out of a
+        // social (ride 207, 2026-11-17: both copies ended the greeting facing away from the server's Sims).
+        private void SendTurn(ulong sim)
+        {
+            if (!mHasDestFacing)
+            {
+                return;
+            }
+
+            float length = (float)Math.Sqrt(mDestFacing.x * mDestFacing.x + mDestFacing.z * mDestFacing.z);
+            if (length < 0.0001f)
+            {
+                return;
+            }
+
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string fx = (mDestFacing.x / length).ToString("F4", c);
+            string fz = (mDestFacing.z / length).ToString("F4", c);
+            Turns++;
+            SacsRecorder.RingLine("Rn|" + sim.ToString(c) + "|" + fx + "|" + fz + "|"
+                + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(c) + "|" + Handle.ToString(c));
+            WatchNote("route turn fx=" + fx + " fz=" + fz);
+        }
+
         public override bool Start(RouteAnimationSpec animSpec, RouteStartFlags routeStartFlags)
         {
             OnStart(animSpec, routeStartFlags);
-            return base.Start(animSpec, routeStartFlags);
+            bool started = base.Start(animSpec, routeStartFlags);
+            if (started) WatchRoutedObject();
+            return started;
         }
 
         public override bool Start(RouteAnimationSpec animSpec, uint[] slaveAnimSpecsPacked, ulong[] slaveRoutingObjects, bool bSlavesRoute, RouteStartFlags routeStartFlags)
         {
             OnStart(animSpec, routeStartFlags);
-            return base.Start(animSpec, slaveAnimSpecsPacked, slaveRoutingObjects, bSlavesRoute, routeStartFlags);
+            bool started = base.Start(animSpec, slaveAnimSpecsPacked, slaveRoutingObjects, bSlavesRoute, routeStartFlags);
+            if (started) WatchRoutedObject();
+            return started;
         }
 
         public override void UpdateRouteAnimationSpec(ObjectGuid simObjId, RouteAnimationSpec rSpec)
@@ -675,7 +1232,10 @@ namespace SimsOnlineServerHost
                     }
                     else if (!route.IsActive)
                     {
-                        by = "inactive";
+                        if (!route.BetweenFootLegs(pair.Key))
+                        {
+                            by = "inactive";
+                        }
                     }
                     else if (!StillFollowing(pair.Key))
                     {

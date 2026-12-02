@@ -740,26 +740,47 @@ public sealed class AuthoritativeSession
     // loop touches these; the gather task writes its own result and counts.
     private sealed class JoinGather
     {
-        public JoinGather(List<int> players, int targets, long started, Task<List<string>> history, HistoryCounts counts)
+        public JoinGather(List<int> players, int targets, long started, Task<PresentationHistory> history, HistoryCounts counts)
         {
             Players = players;
             Targets = targets;
             Started = started;
             History = history;
             Counts = counts;
+            Deadline = new(started);
         }
 
         public List<int> Players { get; }
         public int Targets { get; }
         public long Started { get; }
-        public Task<List<string>> History { get; }
+        public Task<PresentationHistory> History { get; }
         public HistoryCounts Counts { get; }
+        public PresentationHistoryDeadline Deadline { get; }
         public bool Background { get; init; }
         public List<string> Held { get; } = new();
         public int HeldTicks { get; set; }
     }
 
     private readonly List<JoinGather> _joinGathers = new();
+
+    private sealed class FreshTargetGather
+    {
+        public FreshTargetGather(HashSet<uint> drivers, long started, Task<PresentationHistory> history)
+        {
+            Drivers = drivers;
+            Started = started;
+            History = history;
+            Deadline = new(started);
+        }
+
+        public HashSet<uint> Drivers { get; }
+        public long Started { get; }
+        public PresentationHistoryDeadline Deadline { get; }
+        public Task<PresentationHistory> History { get; }
+        public List<string> Held { get; } = new();
+    }
+
+    private readonly List<FreshTargetGather> _freshTargetGathers = new();
 
     // A gather still running after this is abandoned: its joiners take the held lines without history (logged),
     // rather than wait on a stalled bridge with the stream held.
@@ -770,6 +791,9 @@ public sealed class AuthoritativeSession
 
     /// <summary>whether a background history gather is still asking the recorder (tests wait on it).</summary>
     internal bool JoinGatherRunning => _joinGathers.Any(gather => !gather.History.IsCompleted);
+
+    /// <summary>whether a fresh target's history is still being gathered (tests wait on it).</summary>
+    internal bool FreshTargetGatherRunning => _freshTargetGathers.Any(gather => !gather.History.IsCompleted);
 
     /// <summary> G14: where a joiner's presentation-history trace block goes (tests capture it).</summary>
     internal Action<string> TraceLog { get; set; } = Console.WriteLine;
@@ -956,7 +980,18 @@ public sealed class AuthoritativeSession
         }
 
         List<ulong> fresh = (broadcastAll ? targets : targets.Where(t => !_presentationTargets.Contains(t))).OrderBy(t => t).ToList();
-        List<string> lines = await PresentationHistoryAsync(fresh, cancellationToken);
+        List<string> lines = new();
+        PresentationHistory? inlineHistory = null;
+        if (broadcastAll)
+        {
+            // No established presentation audience can be stalled; keep the first audience's history inline.
+            inlineHistory = await PresentationHistoryAsync(fresh, cancellationToken);
+        }
+        else if (fresh.Count > 0)
+        {
+            await StartFreshTargetGatherAsync(fresh, cancellationToken);
+        }
+
         int sent = 0;
         if (!broadcastAll && joiners.Count > 0 && enqueueToPlayerAsync != null)
         {
@@ -1039,7 +1074,31 @@ public sealed class AuthoritativeSession
             }
         }
 
-        // A finished background gather goes before this tick's lines: its joiners get history, held lines, then these.
+        if (inlineHistory != null)
+        {
+            if (inlineHistory.MaxCursor > _presentationSeq)
+                _freshTargetGathers.Add(new(inlineHistory.CoveredDrivers.ToHashSet(), JoinTrace.Now(), Task.FromResult(inlineHistory)));
+            else
+                lines = inlineHistory.FollowedBy(lines);
+        }
+
+        // A fresh target's history is broadcast to established players, but its live lines wait behind that history.
+        lines = HoldFreshTargetLines(lines);
+        sent += await DeliverFinishedFreshTargetGathersAsync(enqueueBatchAsync, enqueueBatchExceptAsync, cancellationToken);
+
+        // Include this tick before the cutover merge, even when the gather finishes now. These players are
+        // excluded from this tick's broadcast after their merged history is delivered.
+        HashSet<int> heldThisTick = new();
+        if (enqueueBatchExceptAsync != null)
+        {
+            foreach (JoinGather gather in _joinGathers)
+            {
+                if (gather.History.IsCompletedSuccessfully && !gather.History.Result.HasCoverage) continue;
+                gather.Held.AddRange(lines);
+                if (lines.Count > 0) gather.HeldTicks++;
+                heldThisTick.UnionWith(gather.Players);
+            }
+        }
         sent += await DeliverFinishedJoinGathersAsync(enqueueToPlayerAsync, cancellationToken);
         await MaybeRearmServerPushAsync(targetField, cancellationToken);
         if (lines.Count == 0)
@@ -1065,18 +1124,9 @@ public sealed class AuthoritativeSession
                     $"first_seq={span.First} last_seq={span.Last} lines={animation.Lines.Count}");
             }
         }
-        if (_joinGathers.Count > 0 && enqueueBatchExceptAsync != null)
+        if (heldThisTick.Count > 0 && enqueueBatchExceptAsync != null)
         {
-            // Joiners whose history is still being gathered get these lines after it.
-            HashSet<int> held = new();
-            foreach (JoinGather gather in _joinGathers)
-            {
-                gather.Held.AddRange(lines);
-                gather.HeldTicks++;
-                held.UnionWith(gather.Players);
-            }
-
-            return await enqueueBatchExceptAsync(outbound, held, cancellationToken) ? sent + lines.Count : sent;
+            return await enqueueBatchExceptAsync(outbound, heldThisTick, cancellationToken) ? sent + lines.Count : sent;
         }
 
         // Not delivered (no audience): the lines are gone; a later join resyncs every target.
@@ -1094,9 +1144,9 @@ public sealed class AuthoritativeSession
 
         _joinGathers.RemoveAll(pending => pending.Players.Count == 0);
         HistoryCounts counts = new();
-        async Task<List<string>> GatherAsync()
+        async Task<PresentationHistory> GatherAsync()
         {
-            List<string> history = await PresentationHistoryAsync(known, cancellationToken, counts);
+            PresentationHistory history = await PresentationHistoryAsync(known, cancellationToken, counts);
             counts.Finished = JoinTrace.Now();
             return history;
         }
@@ -1122,7 +1172,9 @@ public sealed class AuthoritativeSession
         int sent = 0;
         foreach (JoinGather gather in _joinGathers.ToList())
         {
-            if (!gather.History.IsCompleted && System.Diagnostics.Stopwatch.GetElapsedTime(gather.Started) < JoinGatherLimit)
+            if (gather.Deadline.Wait(gather.History.IsCompleted,
+                gather.History.IsCompletedSuccessfully && gather.History.Result.MaxCursor > _presentationSeq,
+                JoinTrace.Now(), JoinGatherLimit))
             {
                 continue;
             }
@@ -1144,8 +1196,11 @@ public sealed class AuthoritativeSession
         Func<int, IReadOnlyList<ServerEvent>, CancellationToken, Task<bool>> enqueueToPlayerAsync,
         CancellationToken cancellationToken)
     {
-        List<string>? history = gather.History.IsCompletedSuccessfully ? gather.History.Result : null;
+        PresentationHistory? history = gather.History.IsCompletedSuccessfully ? gather.History.Result : null;
+        bool catchingUp = history != null && history.MaxCursor > _presentationSeq;
+        if (catchingUp) history = null;
         string? failure = history != null ? null
+            : catchingUp ? "snapshot cutover not reached before gather deadline"
             : !gather.History.IsCompleted ? string.Create(CultureInfo.InvariantCulture, $"still running after {JoinGatherLimit.TotalSeconds:F0} s")
             : gather.History.Exception?.GetBaseException().Message ?? "cancelled";
         if (failure != null)
@@ -1153,7 +1208,7 @@ public sealed class AuthoritativeSession
             Console.WriteLine($"[presentation] join history for player(s) {string.Join(",", gather.Players)} not sent: {failure}; {gather.Held.Count} held line(s) go alone");
         }
 
-        List<string> lines = history == null ? gather.Held : history.Concat(gather.Held).ToList();
+        List<string> lines = history == null ? gather.Held : history.FollowedBy(gather.Held);
         long now = JoinTrace.Now();
         string gatherDetail = string.Create(CultureInfo.InvariantCulture,
             $"targets={gather.Targets} drivers={gather.Counts.Drivers} pages={gather.Counts.Pages} lines={history?.Count ?? 0}")
@@ -1203,49 +1258,230 @@ public sealed class AuthoritativeSession
         public long Finished; // JoinTrace.Now() when the gather ended (0 while it runs)
     }
 
-    private async Task<List<string>> PresentationHistoryAsync(
+    private async Task<PresentationHistory> PresentationHistoryAsync(
         IReadOnlyList<ulong> sims,
         CancellationToken cancellationToken,
         HistoryCounts? counts = null)
     {
-        List<string> lines = new();
+        PresentationHistory lines = new();
         if (sims.Count == 0)
         {
             return lines;
         }
 
-        // One gather at a time: the mod's snapshot keeps its targets (BoundaryState.LastTargets) for the pages after
-        // it, so a fresh target's gather between a joiner's snapshot and its pages would change what they read.
+        // The boundary-state pages use the snapshot's target set. Capture those under the gate, then release it
+        // before paging individual drivers, whose histories are independent of BoundaryState.LastTargets.
+        List<uint> handles;
+        int scopedHandleCount;
         await _historyGate.WaitAsync(cancellationToken);
         try
         {
             string? drivers = await _host.SacsRecorderAsync(new[] { "snapshot", SimsOnlineServerHost.SimScopeWire.Format(sims.ToList()) }, cancellationToken);
-            foreach (uint handle in PresentationStream.ParseSnapshotDrivers(drivers))
+            handles = PresentationStream.ParseSnapshotDrivers(drivers);
+            if (counts != null)
             {
-                int offset = 0;
-                if (counts != null)
-                {
-                    counts.Drivers++;
-                }
-                for (int page = 0; page < PresentationStream.MaxDumpPages && offset >= 0; page++)
-                {
-                    if (counts != null)
-                    {
-                        counts.Pages++;
-                    }
-                    string? report = await _host.SacsRecorderAsync(
-                        new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture) },
-                        cancellationToken);
-                    lines.AddRange(PresentationStream.ParseSnapshotDriver(report, out offset));
-                }
+                counts.Drivers += handles.Count;
             }
+            scopedHandleCount = HasBoundaryStateHandle(handles) ? 1 : handles.Count;
+            lines.Append(await PresentationDriverHistoryAsync(handles.Take(scopedHandleCount), cancellationToken, counts));
         }
         finally
         {
             _historyGate.Release();
         }
 
+        lines.Append(await PresentationDriverHistoryAsync(handles.Skip(scopedHandleCount), cancellationToken, counts));
         return lines;
+    }
+
+    private async Task<FreshTargetGather> StartFreshTargetGatherAsync(
+        IReadOnlyList<ulong> sims,
+        CancellationToken cancellationToken)
+    {
+        await _historyGate.WaitAsync(cancellationToken);
+        bool releaseHistoryGate = true;
+        try
+        {
+            string? drivers = await _host.SacsRecorderAsync(
+                new[] { "snapshot", SimsOnlineServerHost.SimScopeWire.Format(sims.ToList()) },
+                cancellationToken);
+            List<uint> handles = PresentationStream.ParseSnapshotDrivers(drivers);
+            bool hasBoundaryState = HasBoundaryStateHandle(handles);
+            PresentationHistory lines = new();
+            Task<PresentationHistory> history;
+            if (hasBoundaryState)
+            {
+                lines.Append(await PresentationDriverHistoryAsync(handles.Take(1), cancellationToken));
+                history = Task.Run(() => GatherAsync(handles.Skip(1).ToList(), lines));
+            }
+            else
+            {
+                history = Task.Run(() => GatherAndReleaseGateAsync(handles));
+                releaseHistoryGate = false;
+            }
+
+            FreshTargetGather gather = new(handles.ToHashSet(), JoinTrace.Now(), history);
+            _freshTargetGathers.Add(gather);
+            return gather;
+
+            async Task<PresentationHistory> GatherAsync(List<uint> driverHandles, PresentationHistory historyLines)
+            {
+                historyLines.Append(await PresentationDriverHistoryAsync(driverHandles, cancellationToken));
+                return historyLines;
+            }
+
+            async Task<PresentationHistory> GatherAndReleaseGateAsync(List<uint> driverHandles)
+            {
+                try
+                {
+                    return await PresentationDriverHistoryAsync(driverHandles, cancellationToken);
+                }
+                finally
+                {
+                    _historyGate.Release();
+                }
+            }
+        }
+        finally
+        {
+            if (releaseHistoryGate)
+            {
+                _historyGate.Release();
+            }
+        }
+    }
+
+    private static bool HasBoundaryStateHandle(IReadOnlyList<uint> handles) =>
+        handles.Count > 0 && handles[0] == PresentationStream.BoundaryStateDriverHandle;
+
+    private async Task<PresentationHistory> PresentationDriverHistoryAsync(
+        IEnumerable<uint> handles,
+        CancellationToken cancellationToken,
+        HistoryCounts? counts = null)
+    {
+        PresentationHistory lines = new();
+        foreach (uint handle in handles)
+        {
+            int offset = 0;
+            string snapshotId = Guid.NewGuid().ToString("N");
+            long captured = -1;
+            bool? frozen = null;
+            List<string> driverLines = new();
+            for (int page = 0; page < PresentationStream.MaxDumpPages && offset >= 0; page++)
+            {
+                if (counts != null) counts.Pages++;
+                string[] args = handle == PresentationStream.BoundaryStateDriverHandle
+                    ? new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture) }
+                    : new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), snapshotId };
+                string? report = await _host.SacsRecorderAsync(args, cancellationToken);
+                if (report == null || !report.StartsWith("lines=", StringComparison.Ordinal))
+                    throw new InvalidDataException("Driver history page failed.");
+                bool pageFrozen = PresentationStream.TrySnapshotCursor(report, snapshotId, out long cursor);
+                if ((frozen.HasValue && frozen.Value != pageFrozen) || (captured >= 0 && captured != cursor))
+                    throw new InvalidDataException("Driver history snapshot changed between pages.");
+                frozen = pageFrozen;
+                captured = cursor;
+                driverLines.AddRange(PresentationStream.ParseSnapshotDriver(report, out offset));
+            }
+            if (offset >= 0) throw new InvalidDataException("Driver history exceeded its page limit.");
+            lines.AddRange(driverLines);
+            if (frozen == true && handle != PresentationStream.BoundaryStateDriverHandle)
+                lines.Cover(handle, captured, driverLines);
+        }
+        return lines;
+    }
+
+    private List<string> HoldFreshTargetLines(List<string> lines)
+    {
+        if (_freshTargetGathers.Count == 0)
+        {
+            return lines;
+        }
+
+        List<string> ready = new();
+        foreach (string line in lines)
+        {
+            if (TryGetPresentationDriver(line, out uint driver)
+                && _freshTargetGathers.FirstOrDefault(gather => gather.Drivers.Contains(driver)) is FreshTargetGather gather)
+            {
+                gather.Held.Add(line);
+            }
+            else
+            {
+                ready.Add(line);
+            }
+        }
+
+        return ready;
+    }
+
+    private async Task<int> DeliverFinishedFreshTargetGathersAsync(
+        Func<IReadOnlyList<ServerEvent>, CancellationToken, Task<bool>> enqueueBatchAsync,
+        Func<IReadOnlyList<ServerEvent>, IReadOnlyCollection<int>, CancellationToken, Task<bool>>? enqueueBatchExceptAsync,
+        CancellationToken cancellationToken)
+    {
+        int sent = 0;
+        foreach (FreshTargetGather gather in _freshTargetGathers.ToList())
+        {
+            bool catchingUp = gather.History.IsCompletedSuccessfully && gather.History.Result.MaxCursor > _presentationSeq;
+            if (gather.Deadline.Wait(gather.History.IsCompleted, catchingUp, JoinTrace.Now(), JoinGatherLimit))
+            {
+                continue;
+            }
+
+            _freshTargetGathers.Remove(gather);
+            PresentationHistory? history = gather.History.IsCompletedSuccessfully ? gather.History.Result : null;
+            if (catchingUp) history = null;
+            string? failure = history != null ? null
+                : catchingUp ? "snapshot cutover not reached before gather deadline"
+                : !gather.History.IsCompleted ? string.Create(CultureInfo.InvariantCulture, $"still running after {JoinGatherLimit.TotalSeconds:F0} s")
+                : gather.History.Exception?.GetBaseException().Message ?? "cancelled";
+            if (failure != null)
+            {
+                Console.WriteLine($"[presentation] fresh-target history not sent: {failure}; {gather.Held.Count} held line(s) go alone");
+            }
+
+            List<string> lines = history == null ? gather.Held : history.FollowedBy(gather.Held);
+            if (lines.Count == 0)
+            {
+                continue;
+            }
+
+            HashSet<int> heldPlayers = new();
+            if (enqueueBatchExceptAsync != null)
+            {
+                foreach (JoinGather joinGather in _joinGathers)
+                {
+                    joinGather.Held.AddRange(lines);
+                    heldPlayers.UnionWith(joinGather.Players);
+                }
+            }
+
+            List<ServerEvent> outbound = PresentationEvents(lines);
+            bool delivered = heldPlayers.Count > 0
+                ? await enqueueBatchExceptAsync(outbound, heldPlayers, cancellationToken)
+                : await enqueueBatchAsync(outbound, cancellationToken);
+            if (delivered)
+            {
+                sent += lines.Count;
+            }
+        }
+
+        return sent;
+    }
+
+    private static bool TryGetPresentationDriver(string line, out uint driver)
+    {
+        driver = 0;
+        int first = line.IndexOf('|');
+        int second = first < 0 ? -1 : line.IndexOf('|', first + 1);
+        int third = second < 0 ? -1 : line.IndexOf('|', second + 1);
+        return second >= 0
+            && uint.TryParse(
+                line.AsSpan(second + 1, (third < 0 ? line.Length : third) - second - 1),
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out driver);
     }
 
     private readonly SemaphoreSlim _historyGate = new(1, 1);

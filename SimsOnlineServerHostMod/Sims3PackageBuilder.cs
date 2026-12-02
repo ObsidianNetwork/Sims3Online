@@ -139,11 +139,20 @@ internal static class Sims3PackageBuilder
     {
         // SIMSONLINE_METHOD_SWAP=1 on the build: the package carries kMethodSwap True (Initializer.cs, MethodSwap.cs).
         bool methodSwap = Environment.GetEnvironmentVariable("SIMSONLINE_METHOD_SWAP") == "1";
+        // kLoopIdleSwap True, the LoopIdle swap alone, unless SIMSONLINE_LOOPIDLE_SWAP=0 is set on the
+        // build. On by default since 2026-11-16: both swaps were installed in every ride of series g and h (16 passes
+        // of 16 valid two-lots-travel-stability rides on two boots).
+        bool loopIdleSwap = Environment.GetEnvironmentVariable("SIMSONLINE_LOOPIDLE_SWAP") != "0";
+        // kOutfitReasonSwap True, a client's own outfit changes skipped (MethodSwap.cs, ), unless
+        // SIMSONLINE_OUTFIT_SWAP=0 is set on the build.
+        bool outfitSwap = Environment.GetEnvironmentVariable("SIMSONLINE_OUTFIT_SWAP") != "0";
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
             "<base>\r\n" +
             "  <Current_Tuning>\r\n" +
             "    <kInstantiator value=\"True\" />\r\n" +
             (methodSwap ? "    <kMethodSwap value=\"True\" />\r\n" : "") +
+            (loopIdleSwap ? "    <kLoopIdleSwap value=\"True\" />\r\n" : "") +
+            (outfitSwap ? "    <kOutfitReasonSwap value=\"True\" />\r\n" : "") +
             "  </Current_Tuning>\r\n" +
             "</base>\r\n";
     }

@@ -121,6 +121,13 @@ namespace SimsOnlineServerHost
             get { return DateTime.UtcNow < sUntil; }
         }
 
+        // Whether Note keeps an event for this object now: for a note whose text costs (a stack walk, several fields),
+        // built only when it would be kept.
+        internal static bool Watching(ulong obj)
+        {
+            return Active && sWatched.ContainsKey(obj) && sSamples.Count < Capacity;
+        }
+
         internal static string Start(ulong[] objects, int seconds)
         {
             sSamples.Clear();

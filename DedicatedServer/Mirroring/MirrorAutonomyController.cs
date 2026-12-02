@@ -182,4 +182,7 @@ public sealed class MirrorAutonomyController
         _autonomyUnavailable.Add(simObjectId);
         _suppressed.Remove(simObjectId);
     }
+
+    /// <summary>A confirmed native spawn/existing instance lets the next snapshot retry first-sight suppression.</summary>
+    public void MarkAutonomyAvailable(ulong simObjectId) => _autonomyUnavailable.Remove(simObjectId);
 }

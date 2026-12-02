@@ -692,7 +692,14 @@ public sealed class MirrorEngine
             return;
         }
 
-        if (report != null && !report.Contains("result=spawned", StringComparison.Ordinal) && !report.Contains("result=existed", StringComparison.Ordinal))
+        string result = report?.Split(';', 2)[0].Trim() ?? string.Empty;
+        if (result is "result=spawned" or "result=existed")
+        {
+            // A previous snapshot may have reached the client before this instance existed.
+            // Clear only that failed-lookup marker; preserve successful suppression dedupe and ownership policy.
+            _autonomy.MarkAutonomyAvailable(spawn.SimObjectId);
+        }
+        else if (report != null)
         {
             _log?.Invoke($"MirrorEngine: SPAWN_SIM {spawn.SimObjectId} description={spawn.SimDescriptionId}: {report}");
         }

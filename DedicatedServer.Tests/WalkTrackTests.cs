@@ -1,0 +1,590 @@
+using SimsOnline.Presentation;
+
+namespace SimsOnline.DedicatedServer.Tests;
+
+// walk.track (SimsOnlineServerHostMod/Presentation/WalkTrack.cs): the buffer of the server's points, one update's move and
+// turn, and the walk's end. The TrackRun tests feed the tracker the stream as the server sends it: Pz once per 250 ms
+// observe cycle (PublishPositions), Rs before that batch's Pz (PublishRoutes runs first), with batch jitter, ticked at
+// 33 ms like the client's simulator, the way Walks.TrackStep applies the decision.
+internal static partial class Program
+{
+    private static WalkTrackBuffer TrackLine(long fromMs, long everyMs, int points, float x0, float z0, float dx, float dz)
+    {
+        WalkTrackBuffer buffer = new WalkTrackBuffer();
+        for (int i = 0; i < points; i++)
+        {
+            buffer.Add(fromMs + i * everyMs, x0 + i * dx, z0 + i * dz);
+        }
+
+        return buffer;
+    }
+
+    private static WalkTrackStep TrackDecide(double tunable, WalkTrackBuffer? buffer, long now, float copyX, float copyZ)
+    {
+        return WalkTrack.Decide(tunable, true, false, false, buffer!, now, 100f, copyX, copyZ, false, 0f, 0f, 0.18f, 3f);
+    }
+
+    [Test("WalkTrack.OffIsANoOp")]
+    private static void WalkTrackOffIsANoOp()
+    {
+        WalkTrackBuffer buffer = TrackLine(1000, 33, 10, 0f, 0f, 0.09f, 0f);
+        Assert(!WalkTrack.On(0.0) && !WalkTrack.On(0.5) && WalkTrack.On(1.0) && WalkTrack.On(2.0), "Only 1 and above is on.");
+        WalkTrackStep step = TrackDecide(0.0, buffer, 1300, 5f, 5f);
+        Assert(step.Action == WalkTrackAction.Off && step.Step == 0f && step.X == 0f && step.Z == 0f && step.Error == 0f,
+            "walk.track 0: no target, no move, no error, whatever the buffer and the copy say.");
+        step = WalkTrack.Decide(0.0, false, true, true, null!, 0, float.NaN, float.NaN, float.NaN, true, float.NaN, float.NaN, -1f, -1f);
+        Assert(step.Action == WalkTrackAction.Off, "Off is decided before anything else is read, even garbage.");
+    }
+
+    [Test("WalkTrack.NormalWalkFollowsTheDelayedTrack")]
+    private static void WalkTrackNormalWalkFollowsTheDelayedTrack()
+    {
+        // FastWalk: 9 cm a tick, a point every 33 ms along +x.
+        WalkTrackBuffer buffer = TrackLine(1000, 33, 30, 0f, 0f, 0.09f, 0f);
+        float tx, tz;
+        Assert(buffer.At(1000 + 33 * 5, out tx, out tz) && Math.Abs(tx - 0.45f) < 1e-4f && tz == 0f, "On a point: that point.");
+        Assert(buffer.At(1000 + 33 * 5 + 16, out tx, out tz) && tx > 0.45f && tx < 0.54f, "Between two points: on the line between them.");
+        Assert(buffer.At(0, out tx, out tz) && tx == 0f, "Before the oldest: the oldest.");
+        Assert(buffer.At(99999, out tx, out tz) && Math.Abs(tx - 29 * 0.09f) < 1e-4f, "After the newest: the newest (the server's Sim stands).");
+
+        // The copy 4 cm behind the server's place 100 ms ago: moved there in one tick.
+        long now = 1000 + 33 * 10 + 100;
+        buffer.At(now - 100, out tx, out tz);
+        WalkTrackStep step = TrackDecide(1.0, buffer, now, tx - 0.04f, 0f);
+        Assert(step.Action == WalkTrackAction.Move && Math.Abs(step.X - tx) < 1e-4f && Math.Abs(step.Error - 0.04f) < 1e-4f,
+            "A small error is closed in the tick.");
+        Assert(step.Step < WalkTrack.StepCeiling, "And the tick's step is under the scorer's teleport floor.");
+
+        // Within the dead zone: held.
+        step = TrackDecide(1.0, buffer, now, tx + 0.002f, 0f);
+        Assert(step.Action == WalkTrackAction.Hold && step.Step == 0f, "Under 5 mm the copy is not moved.");
+    }
+
+    [Test("WalkTrack.DefaultDelayCoversThePublishInterval")]
+    private static void WalkTrackDefaultDelayCoversThePublishInterval()
+    {
+        Assert(WalkTrack.PublishIntervalMs == 250f, "The server publishes Pz once per 250 ms observe cycle.");
+        Assert(WalkTrack.DefaultDelayMs >= WalkTrack.PublishIntervalMs + 2 * 30f + 33f,
+            "The default delay covers the interval, two batches' jitter and a tick: " + WalkTrack.DefaultDelayMs);
+        Assert(WalkTrack.DefaultTurnDps * (WalkTrack.TurnDtCapMs / 1000f) < 45f, "One update never turns 45 degrees.");
+    }
+
+    [Test("WalkTrack.PaceMismatchIsLockedToTheServersPace")]
+    private static void WalkTrackPaceMismatchIsLockedToTheServersPace()
+    {
+        // The server runs at 1.82 m/s, a point every 250 ms; the copy's own route would give it half that (182841: 0.94 m/s).
+        TrackRun run = RunTrack(new TrackScenario
+        {
+            Keys = Keys((0, 0f, 0f), (4000, 7.28f, 0f)),
+            NativeSpeed = 0.91f,
+            NativeDirX = 1f,
+        });
+        Assert(run.GiveUps == 0, "Tracked the whole walk.");
+        float pace = run.SpeedBetween(1500, 3500);
+        Assert(pace > 1.82f * 0.9f && pace < 1.82f * 1.1f, "The copy walks the server's pace (0.90x to 1.10x), not its own: " + pace);
+    }
+
+    [Test("WalkTrack.SmoothOn250msPzWithJitter")]
+    private static void WalkTrackSmoothOn250msPzWithJitter()
+    {
+        foreach (int jitter in new[] { 0, 30 })
+        {
+            TrackRun run = RunTrack(new TrackScenario { Keys = Keys((0, 0f, 0f), (4500, 8.1f, 0f)), JitterMs = jitter });
+            Assert(run.GiveUps == 0 && run.Drains == 1 && run.Timeouts == 0, "Tracked to the end and drained (jitter " + jitter + ").");
+            Assert(run.LongestStillTicks(500, 4300) <= 1, "No multi-tick stand mid-walk (underrun), jitter " + jitter + ": "
+                + run.LongestStillTicks(500, 4300) + " ticks.");
+            Assert(run.MaxStep <= WalkTrack.DefaultMaxStep + 1e-4f, "Every tick under the step bound.");
+            Assert(run.EndOff < 0.03f && !run.Snapped, "Ends at the server's end, no snap: " + run.EndOff);
+            float pace = run.SpeedBetween(1000, 4000);
+            Assert(pace > 1.8f * 0.9f && pace < 1.8f * 1.1f, "At the server's pace: " + pace);
+        }
+
+        // The b3e12add default (100 ms) on the same stream stands still for several ticks of every cycle.
+        TrackRun old = RunTrack(new TrackScenario { Keys = Keys((0, 0f, 0f), (4500, 8.1f, 0f)), DelayMs = 100f });
+        Assert(old.LongestStillTicks(500, 4300) >= 3, "100 ms underruns a 250 ms stream: " + old.LongestStillTicks(500, 4300));
+    }
+
+    [Test("WalkTrack.ShortWalk")]
+    private static void WalkTrackShortWalk()
+    {
+        TrackRun run = RunTrack(new TrackScenario { Keys = Keys((0, 0f, 0f), (450, 0.8f, 0f)), JitterMs = 30 });
+        Assert(run.GiveUps == 0 && run.Drains == 1 && run.EndOff < 0.03f && !run.Snapped, "A 0.8 m walk drains to its end: " + run.EndOff);
+    }
+
+    [Test("WalkTrack.PostTaxiExitBatchOrder")]
+    private static void WalkTrackPostTaxiExitBatchOrder()
+    {
+        // In the car seat (carried) at 1246.40,1202.96 with Pz there every cycle; the get-out puts the copy 6.87 m away at
+        // 1253.26,1203.50; in the next batch Rs comes before the Pz there, then a 250 ms walk along +x.
+        TrackRun run = RunTrack(new TrackScenario
+        {
+            PrePoints = new List<(long, float, float)> { (-1500, 1246.40f, 1202.96f), (-1250, 1246.40f, 1202.96f), (-1000, 1246.40f, 1202.96f), (-750, 1246.40f, 1202.96f), (-500, 1246.40f, 1202.96f), (-250, 1246.40f, 1202.96f) },
+            Keys = Keys((0, 1253.26f, 1203.50f), (3000, 1258.66f, 1203.50f)),
+            CopyX = 1253.26f,
+            CopyZ = 1203.50f,
+        });
+        Assert(run.Start == WalkTrackStart.Pruned, "The car-seat points are dropped at the walk's start: " + run.Start);
+        Assert(run.GiveUps == 0, "No give-up after the get-out.");
+        Assert(run.MinX >= 1253.26f - 0.005f, "Never pulled back toward the car: " + run.MinX);
+        Assert(run.Drains == 1 && run.EndOff < 0.03f && !run.Snapped, "Drained to the server's end.");
+
+        // The same batch with the copy still in the seat when Rs replays (the placement comes with the stream): the jump
+        // in the buffer clears the seat's points, and the copy (carried) is skipped, never dragged.
+        WalkTrackBuffer buffer = TrackLine(0, 250, 4, 1246.40f, 1202.96f, 0f, 0f);
+        Assert(buffer.StartWalk(1000, 350f, 1246.40f, 1202.96f) == WalkTrackStart.Kept, "Seat points next to a seated copy are kept.");
+        Assert(buffer.Add(1001, 1253.26f, 1203.50f) == WalkTrackAdd.Jumped && buffer.Count == 1, "A 6.87 m jump clears the older points.");
+        float x, z;
+        Assert(buffer.At(0, out x, out z) && x == 1253.26f, "No target on the line across the jump.");
+    }
+
+    [Test("WalkTrack.MidWalkRerouteKeepsTheTrackAndTurnsSmoothly")]
+    private static void WalkTrackMidWalkRerouteKeepsTheTrackAndTurnsSmoothly()
+    {
+        // 155347: the server walks +z, a new Rs 1 s in re-routes it round an obstacle (+x); the copy's own plan goes -z.
+        TrackRun run = RunTrack(new TrackScenario
+        {
+            Keys = Keys((0, 0f, 0f), (1000, 0f, 1.8f), (1600, 1.08f, 1.8f), (3000, 1.08f, 4.32f)),
+            RerouteMs = new long[] { 1000 },
+            NativeSpeed = 1.8f,
+            NativeDirZ = -1f,
+            JitterMs = 30,
+        });
+        Assert(run.Reroutes == 1 && run.RerouteStarts[0] == WalkTrackStart.Kept, "The re-route keeps the buffered points.");
+        Assert(run.LongestStillTicks(500, 2900) <= 1, "No freeze at the re-route: " + run.LongestStillTicks(500, 2900));
+        Assert(run.MaxTurnIn(100) < 45f, "No 45 degree turn within 100 ms: " + run.MaxTurnIn(100));
+        Assert(run.TurnReversals(1000) < 4, "No turn jitter: " + run.TurnReversals(1000));
+        Assert(run.HeadingErrorAt(2500) < 10f, "Faces the way it walks: " + run.HeadingErrorAt(2500));
+        Assert(run.GiveUps == 0 && run.Drains == 1 && !run.Snapped, "Tracked to the end.");
+
+        // A re-route far from the copy is not continuous: pruned.
+        WalkTrackBuffer buffer = TrackLine(0, 250, 4, 0f, 0f, 0f, 0.45f);
+        Assert(buffer.StartWalk(800, 350f, 0f, 0.5f) == WalkTrackStart.Kept && buffer.Count == 4, "Near the delayed target: kept.");
+        Assert(buffer.StartWalk(800, 350f, 5f, 5f) == WalkTrackStart.Pruned && buffer.Count == 1, "5 m away: pruned to the copy's place.");
+        buffer = TrackLine(0, 250, 4, 0f, 0f, 0f, 0.45f);
+        Assert(buffer.StartWalk(5000, 350f, 0f, 1.35f) == WalkTrackStart.Reseeded && buffer.Count == 1, "Old points (a stand): reseeded.");
+    }
+
+    [Test("WalkTrack.EarlyServerStopDrainsWithoutOvershoot")]
+    private static void WalkTrackEarlyServerStopDrainsWithoutOvershoot()
+    {
+        // 190512: the server's walk stopped by an obstacle at 3 m (Re with that batch's last Pz); the copy's own route
+        // would walk on 0.41 m to its stair slot.
+        TrackRun run = RunTrack(new TrackScenario
+        {
+            Keys = Keys((0, 0f, 0f), (1667, 3f, 0f)),
+            NativeSpeed = 1.8f,
+            NativeDirX = 1f,
+            JitterMs = 30,
+        });
+        Assert(run.Drains == 1 && run.Timeouts == 0, "Drained, not timed out.");
+        // The route's own step in the update its stop lands (6 cm here) is the most it goes past: not on to the slot.
+        Assert(run.MaxX <= 3f + 1.8f / 30f + 0.005f, "Never walks on past the server's stop: " + run.MaxX);
+        Assert(run.EndOff < 0.1f && !run.Snapped, "Ends at the stop, under walk.end-snap, no snap: " + run.EndOff);
+        Assert(run.RoutingAtEndOfTrajectory, "The route ran until the copy reached the end (no walk-less move).");
+        Assert(run.MovedWithoutRoute < 0.01f, "Nothing moved the copy after its route stopped: " + run.MovedWithoutRoute);
+    }
+
+    [Test("WalkTrack.TaxiAndPortalBoundariesAreLeftAlone")]
+    private static void WalkTrackTaxiAndPortalBoundariesAreLeftAlone()
+    {
+        WalkTrackBuffer buffer = TrackLine(0, 33, 10, 0f, 0f, 0.09f, 0f);
+        WalkTrackStep step = WalkTrack.Decide(1.0, false, false, false, buffer, 300, 100f, 1f, 1f, true, 1f, 1f, 0.18f, 3f);
+        Assert(step.Action == WalkTrackAction.Skip, "A copy with no route is never moved (the scorer's slide rule).");
+        step = WalkTrack.Decide(1.0, true, true, false, buffer, 300, 100f, 1f, 1f, true, 1f, 1f, 0.18f, 3f);
+        Assert(step.Action == WalkTrackAction.Skip, "A copy in a car seat or a slot is the vehicle's, not the tracker's.");
+        step = WalkTrack.Decide(1.0, true, false, true, buffer, 300, 100f, 1f, 1f, true, 1f, 1f, 0.18f, 3f);
+        Assert(step.Action == WalkTrackAction.Skip, "A copy in a stair climb is the climb animation's.");
+
+        // A copy still on the far side of a placement it did not get: further than the gap, given up for the walk.
+        WalkTrackBuffer taxi = new WalkTrackBuffer();
+        taxi.Add(0, 1253.26f, 1203.50f);
+        step = WalkTrack.Decide(1.0, true, false, false, taxi, 1000, 100f, 1246.40f, 1202.96f, false, 0f, 0f, 0.18f, 3f);
+        Assert(step.Action == WalkTrackAction.GiveUp && step.Error > 6f, "6.87 m away: left to the walk's end as today.");
+
+        // The copy's own route stepping it between two updates never trips the gap: measured from the tracker's place too.
+        WalkTrackBuffer one = new WalkTrackBuffer();
+        one.Add(0, 0f, 0f);
+        step = WalkTrack.Decide(1.0, true, false, false, one, 1000, 350f, 0.5f, 0f, true, 0f, 0f, 0.18f, 0.4f);
+        Assert(step.Action == WalkTrackAction.Hold || step.Action == WalkTrackAction.Move, "Drift past the gap with the tracker's place on target: still tracked.");
+    }
+
+    [Test("WalkTrack.StepSafetyBounds")]
+    private static void WalkTrackStepSafetyBounds()
+    {
+        WalkTrackBuffer buffer = new WalkTrackBuffer();
+        buffer.Add(0, 2f, 0f);
+        // 2 m behind, a max step above the ceiling asked for: never over 0.24 m.
+        WalkTrackStep step = WalkTrack.Decide(1.0, true, false, false, buffer, 500, 100f, 0f, 0f, false, 0f, 0f, 5f, 3f);
+        Assert(step.Action == WalkTrackAction.Move && step.Step <= WalkTrack.StepCeiling + 1e-5f && step.Step > 0.2f,
+            "A tick's move is clamped to 0.24 m whatever walk.track-max-step says: " + step.Step);
+        step = WalkTrack.Decide(1.0, true, false, false, buffer, 500, 100f, 0f, 0f, false, 0f, 0f, 0.18f, 3f);
+        Assert(Math.Abs(step.Step - 0.18f) < 1e-5f && Math.Abs(step.X - 0.18f) < 1e-5f, "And to walk.track-max-step under it.");
+
+        // The game's own step this tick counts too: the move is bounded around where the tracker put the copy last tick.
+        step = WalkTrack.Decide(1.0, true, false, false, buffer, 500, 100f, 0.15f, 0f, true, 0f, 0f, 0.18f, 3f);
+        Assert(Math.Abs(step.X - 0.18f) < 1e-5f && Math.Abs(step.Step - 0.18f) < 1e-5f,
+            "The copy's route moved it 0.15 m since the last tick: the tick's total is still 0.18 m.");
+
+        // A two-tick frame at the bound: 0.36 m in 67 ms is 5.4 m/s, under the scorer's 6 m/s teleport speed.
+        Assert(2 * WalkTrack.DefaultMaxStep / 0.0667f < 6f, "The default bound keeps a two-tick frame under 6 m/s.");
+        Assert(WalkTrack.StepCeiling < 0.25f, "The ceiling is under the scorer's 0.25 m teleport floor.");
+
+        // Defaults for unusable settings.
+        step = WalkTrack.Decide(1.0, true, false, false, buffer, 500, 100f, 0f, 0f, false, 0f, 0f, float.NaN, float.NaN);
+        Assert(Math.Abs(step.Step - WalkTrack.DefaultMaxStep) < 1e-5f, "A step setting that is not a number: the default.");
+        step = WalkTrack.Decide(1.0, true, false, false, buffer, 500, 100f, 0f, 0f, false, 0f, 0f, 0f, -1f);
+        Assert(Math.Abs(step.Step - WalkTrack.DefaultMaxStep) < 1e-5f && step.Action == WalkTrackAction.Move,
+            "0 or below: the defaults (2 m is inside the default 3 m gap).");
+        step = WalkTrack.Decide(1.0, true, false, false, buffer, 500, 100f, 0f, 0f, false, 0f, 0f, 0.18f, 1f);
+        Assert(step.Action == WalkTrackAction.GiveUp, "Over walk.track-max-gap: given up, not dragged.");
+    }
+
+    [Test("WalkTrack.TurnIsRateLimited")]
+    private static void WalkTrackTurnIsRateLimited()
+    {
+        float fx, fz;
+        Assert(WalkTrack.Turn(0f, 1f, 0f, -0.06f, 33f, 300f, out fx, out fz), "A move the other way turns.");
+        Assert(Math.Abs(WalkTrack.TurnDegrees(0f, 1f, fx, fz) - 9.9f) < 0.2f, "By 300 deg/s x 33 ms: " + WalkTrack.TurnDegrees(0f, 1f, fx, fz));
+        Assert(WalkTrack.Turn(0f, 1f, 1f, 0f, 1000f, 300f, out fx, out fz) && WalkTrack.TurnDegrees(0f, 1f, fx, fz) <= 30.01f,
+            "A long gap still turns at most a 100 ms share.");
+        Assert(!WalkTrack.Turn(0f, 1f, 0.005f, 0f, 33f, 300f, out fx, out fz) && fx == 0f && fz == 1f, "Under 1 cm: no turn.");
+        Assert(WalkTrack.Turn(0f, 1f, 0.02f, 1f, 33f, 300f, out fx, out fz) && WalkTrack.TurnDegrees(fx, fz, 0.02f, 1f) < 0.01f,
+            "A small turn is made in full.");
+        Assert(!WalkTrack.Turn(0f, 0f, 1f, 0f, 33f, 300f, out fx, out fz), "No facing to turn from: left alone.");
+    }
+
+    [Test("WalkTrack.MalformedAndMissingStreams")]
+    private static void WalkTrackMalformedAndMissingStreams()
+    {
+        WalkTrackStep step = TrackDecide(1.0, null, 1000, 0f, 0f);
+        Assert(step.Action == WalkTrackAction.NoData, "No buffer for this Sim: no data, no move.");
+        step = TrackDecide(1.0, new WalkTrackBuffer(), 1000, 0f, 0f);
+        Assert(step.Action == WalkTrackAction.NoData, "An empty buffer: no data.");
+
+        WalkTrackBuffer buffer = new WalkTrackBuffer();
+        Assert(buffer.Add(0, float.NaN, 1f) == WalkTrackAdd.Dropped && buffer.Add(10, 1f, float.PositiveInfinity) == WalkTrackAdd.Dropped
+            && buffer.Count == 0, "Points that are not numbers are dropped.");
+        buffer.Add(0, 0.5f, 0.5f);
+        buffer.Add(100, 1f, 1f);
+        Assert(buffer.Add(100, 1.2f, 1.2f) == WalkTrackAdd.Replaced && buffer.Add(50, 1.3f, 1.3f) == WalkTrackAdd.Replaced, "At or before the newest: replaced.");
+        float x, z;
+        Assert(buffer.Count == 2 && buffer.At(100, out x, out z) && x == 1.3f && z == 1.3f,
+            "A point at or before the newest time replaces the newest (one replay batch), never reorders.");
+        step = TrackDecide(1.0, buffer, 1000, float.NaN, 0f);
+        Assert(step.Action == WalkTrackAction.NoData, "A copy place that is not a number: no data.");
+
+        // A walk's seed and the same batch's Pz: the seed is moved back to the walk's pace, not a 1 ms line.
+        buffer = new WalkTrackBuffer();
+        Assert(buffer.StartWalk(1000, 350f, 0f, 0f) == WalkTrackStart.Seeded, "First point: seeded.");
+        Assert(buffer.Add(1001, 0.36f, 0f) == WalkTrackAdd.Restamped && buffer.Count == 2, "Seed restamped.");
+        Assert(buffer.At(1001 - 100, out x, out z) && x > 0.1f && x < 0.26f, "Walked at about 1.8 m/s from the seed: " + x);
+
+        // A stand (no point for over 750 ms), then a walk: a stand point first, so the walk starts at pace.
+        buffer = TrackLine(0, 250, 3, 0f, 0f, 0.45f, 0f);
+        Assert(buffer.Add(3000, 1.35f, 0f) == WalkTrackAdd.Stood && buffer.Count == 5, "Stand point put first.");
+        Assert(buffer.At(2000, out x, out z) && Math.Abs(x - 0.9f) < 1e-4f, "Stood at the last place until the walk.");
+
+        // A NaN delay counts as 0; a negative one too.
+        buffer = TrackLine(0, 100, 5, 0f, 0f, 0.1f, 0f);
+        WalkTrackStep a = WalkTrack.Decide(1.0, true, false, false, buffer, 250, float.NaN, 0f, 0f, false, 0f, 0f, 0.18f, 3f);
+        WalkTrackStep b = WalkTrack.Decide(1.0, true, false, false, buffer, 250, -50f, 0f, 0f, false, 0f, 0f, 0.18f, 3f);
+        Assert(a.Action == WalkTrackAction.Move && Math.Abs(a.Error - 0.25f) < 1e-4f && Math.Abs(b.Error - 0.25f) < 1e-4f,
+            "An unusable delay is no delay.");
+
+        // A long stream wraps the ring and keeps the newest Capacity points in order.
+        buffer = TrackLine(0, 10, WalkTrackBuffer.Capacity + 40, 0f, 0f, 0.01f, 0f);
+        Assert(buffer.Count == WalkTrackBuffer.Capacity && buffer.NewestMs == (WalkTrackBuffer.Capacity + 39) * 10L, "The ring keeps the newest points.");
+        Assert(buffer.At(0, out x, out z) && Math.Abs(x - 0.40f) < 1e-4f, "The oldest kept point is the 41st sent.");
+        Assert(buffer.At(405, out x, out z) && Math.Abs(x - 0.405f) < 1e-4f, "Interpolation works across the ring's wrap.");
+        buffer.Clear();
+        Assert(buffer.Count == 0 && buffer.NewestMs == 0L, "Cleared.");
+        buffer.KeepNewest();
+        Assert(buffer.Count == 0, "Keeping the newest of nothing is nothing.");
+        Assert(WalkTrack.Drained(null!, 0, 350f, 0f, 0f) && WalkTrack.DrainOverdue(1351, 350f, 1000f) && !WalkTrack.DrainOverdue(1350, 350f, 1000f),
+            "Nothing buffered is drained; the drain's bound is the delay plus the grace.");
+    }
+
+    // ---- The stream as the server sends it, ticked as the client runs it ----
+
+    internal sealed class TrackScenario
+    {
+        public List<(long Ms, float X, float Z)> Keys = new();
+        public List<(long, float, float)> PrePoints = new(); // Pz before the walk (a car seat), server ms
+        public long[] RerouteMs = Array.Empty<long>();       // a new Rs at these server ms (mid-walk re-routes)
+        public float? CopyX, CopyZ;                          // where the copy is when the walk starts (else the first key)
+        public int JitterMs;
+        public float DelayMs = WalkTrack.DefaultDelayMs;
+        public float NativeSpeed;                            // the copy's own route between two updates (its own plan)
+        public float NativeDirX, NativeDirZ;
+        public long LatencyMs = 40;
+        public long BatchPhaseMs;                            // where the walk's start falls in the 250 ms cycle
+        public int Seed = 7;
+    }
+
+    internal sealed class TrackRun
+    {
+        // (client ms, x, z, fx, fz, routing, tick) after each tick; the server's (server ms, x, z, fx, fz, walking, tick).
+        public readonly List<(long Ms, float X, float Z, float Fx, float Fz, bool Walking, long Tick)> Client = new();
+        public readonly List<(long Ms, float X, float Z, float Fx, float Fz, bool Walking, long Tick)> Server = new();
+        public int GiveUps, Drains, Timeouts, Reroutes;
+        public WalkTrackStart Start;
+        public readonly List<WalkTrackStart> RerouteStarts = new();
+        public float MaxStep, EndOff, MovedWithoutRoute;
+        public bool Snapped, RoutingAtEndOfTrajectory;
+        public float MinX = float.MaxValue, MaxX = float.MinValue;
+
+        public int LongestStillTicks(long fromMs, long toMs)
+        {
+            int worst = 0, run = 0;
+            for (int i = 1; i < Client.Count; i++)
+            {
+                var a = Client[i - 1];
+                var b = Client[i];
+                if (b.Ms < fromMs || b.Ms > toMs || !b.Walking) { run = 0; continue; }
+                bool still = Math.Abs(b.X - a.X) + Math.Abs(b.Z - a.Z) < 0.001f;
+                run = still ? run + 1 : 0;
+                worst = Math.Max(worst, run);
+            }
+
+            return worst;
+        }
+
+        public float SpeedBetween(long fromMs, long toMs)
+        {
+            var a = Client.First(s => s.Ms >= fromMs);
+            var b = Client.Last(s => s.Ms <= toMs);
+            return (float)Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Z - a.Z) * (b.Z - a.Z)) / ((b.Ms - a.Ms) / 1000f);
+        }
+
+        public float MaxTurnIn(long windowMs)
+        {
+            float worst = 0f;
+            for (int i = 0; i < Client.Count; i++)
+            {
+                for (int j = i + 1; j < Client.Count && Client[j].Ms - Client[i].Ms < windowMs; j++)
+                {
+                    worst = Math.Max(worst, WalkTrack.TurnDegrees(Client[i].Fx, Client[i].Fz, Client[j].Fx, Client[j].Fz));
+                }
+            }
+
+            return worst;
+        }
+
+        public int TurnReversals(long windowMs)
+        {
+            var turns = new List<(long Ms, double D)>();
+            for (int i = 1; i < Client.Count; i++)
+            {
+                double d = Math.Atan2(Client[i].Fx, Client[i].Fz) - Math.Atan2(Client[i - 1].Fx, Client[i - 1].Fz);
+                while (d > Math.PI) d -= 2 * Math.PI;
+                while (d < -Math.PI) d += 2 * Math.PI;
+                if (Math.Abs(d) * 180 / Math.PI > 2) turns.Add((Client[i].Ms, d));
+            }
+
+            var flips = new List<long>();
+            for (int i = 1; i < turns.Count; i++) if (turns[i].D * turns[i - 1].D < 0) flips.Add(turns[i].Ms);
+            int most = 0;
+            for (int i = 0; i < flips.Count; i++) most = Math.Max(most, flips.Count(f => f >= flips[i] && f - flips[i] <= windowMs));
+            return most;
+        }
+
+        public float HeadingErrorAt(long ms)
+        {
+            int i = Client.FindIndex(s => s.Ms >= ms);
+            var a = Client[i - 3];
+            var b = Client[i];
+            return WalkTrack.TurnDegrees(b.Fx, b.Fz, b.X - a.X, b.Z - a.Z);
+        }
+    }
+
+    internal static List<(long Ms, float X, float Z)> Keys(params (long, float, float)[] keys)
+    {
+        return keys.Select(k => (k.Item1, k.Item2, k.Item3)).ToList();
+    }
+
+    private static (float X, float Z) ServerAt(List<(long Ms, float X, float Z)> keys, double ms)
+    {
+        if (ms <= keys[0].Ms) return (keys[0].X, keys[0].Z);
+        for (int i = 1; i < keys.Count; i++)
+        {
+            if (ms <= keys[i].Ms)
+            {
+                double t = (ms - keys[i - 1].Ms) / (keys[i].Ms - keys[i - 1].Ms);
+                return ((float)(keys[i - 1].X + (keys[i].X - keys[i - 1].X) * t), (float)(keys[i - 1].Z + (keys[i].Z - keys[i - 1].Z) * t));
+            }
+        }
+
+        return (keys[^1].X, keys[^1].Z);
+    }
+
+    // One ride of the tracker as Walks.TrackStep runs it: replay batches (Rs first, then Pz, then Re), then each simulator
+    // tick the copy's own route step (NativeSpeed along its own plan) and the tracker's update, then the sample.
+    internal static TrackRun RunTrack(TrackScenario s)
+    {
+        var run = new TrackRun();
+        var rng = new Random(s.Seed);
+        long walkStart = s.Keys[0].Ms, walkEnd = s.Keys[^1].Ms;
+        var end = (s.Keys[^1].X, s.Keys[^1].Z);
+        // Batches: every 250 ms of server time, delivered after latency plus jitter (never out of order).
+        var batches = new List<(long Arrive, long ServerMs)>();
+        long lastArrive = long.MinValue;
+        long firstBatch = (s.PrePoints.Count > 0 ? s.PrePoints.Min(p => p.Item1) : walkStart - 250) + s.BatchPhaseMs;
+        for (long tb = firstBatch; tb <= walkEnd + 500; tb += 250)
+        {
+            long arrive = tb + s.LatencyMs + (s.JitterMs == 0 ? 0 : rng.Next(-s.JitterMs, s.JitterMs + 1));
+            arrive = Math.Max(arrive, lastArrive + 1);
+            lastArrive = arrive;
+            batches.Add((arrive, tb));
+        }
+
+        var buffer = new WalkTrackBuffer();
+        float cx = s.CopyX ?? s.Keys[0].X, cz = s.CopyZ ?? s.Keys[0].Z;
+        float fx = 0f, fz = 1f;
+        bool routing = false, hasPrev = false, hasFacing = false, ended = false, stopped = false, rsSent = false, reSent = false, gaveUp = false;
+        float px = 0f, pz = 0f, pfx = 0f, pfz = 1f;
+        long turnMs = 0, endedAt = 0, stopAt = -1;
+        var reroutes = new Queue<long>(s.RerouteMs);
+        (float X, float Z)? lastPz = null;
+        int next = 0;
+        long tick = 0;
+        float stoppedX = 0f, stoppedZ = 0f;
+        for (double t = firstBatch + s.LatencyMs; t < walkEnd + s.LatencyMs + s.DelayMs + 2500; t += 1000.0 / 30)
+        {
+            long now = (long)t;
+            tick++;
+            // The replay batches due by now.
+            while (next < batches.Count && batches[next].Arrive <= now)
+            {
+                long tb = batches[next].ServerMs;
+                long arrive = batches[next].Arrive;
+                next++;
+                if (!rsSent && tb >= walkStart)
+                {
+                    rsSent = true;
+                    routing = true;
+                    run.Start = buffer.StartWalk(arrive, s.DelayMs, cx, cz);
+                    hasPrev = false;
+                    hasFacing = false;
+                }
+                else if (reroutes.Count > 0 && tb >= reroutes.Peek())
+                {
+                    reroutes.Dequeue();
+                    run.Reroutes++;
+                    ended = false;
+                    run.RerouteStarts.Add(buffer.StartWalk(arrive, s.DelayMs, cx, cz));
+                    if (run.RerouteStarts[^1] != WalkTrackStart.Kept) { hasPrev = false; hasFacing = false; }
+                }
+
+                (float X, float Z) p;
+                if (tb < walkStart)
+                {
+                    var pre = s.PrePoints.Where(q => q.Item1 <= tb && q.Item1 > tb - 250).ToList();
+                    if (pre.Count == 0) continue;
+                    p = (pre[^1].Item2, pre[^1].Item3);
+                }
+                else
+                {
+                    p = ServerAt(s.Keys, Math.Min(tb, walkEnd));
+                }
+
+                if (lastPz == null || Math.Abs(p.X - lastPz.Value.X) + Math.Abs(p.Z - lastPz.Value.Z) > 0.001f)
+                {
+                    buffer.Add(arrive, p.X, p.Z);
+                    lastPz = p;
+                }
+
+                if (!reSent && tb >= walkEnd)
+                {
+                    reSent = true;
+                    ended = true;
+                    endedAt = arrive;
+                }
+            }
+
+            // The copy's own route between two updates.
+            if (routing && s.NativeSpeed > 0f)
+            {
+                cx += s.NativeDirX * s.NativeSpeed / 30f;
+                cz += s.NativeDirZ * s.NativeSpeed / 30f;
+                // and its own turn toward its plan (the game turns a walking Sim smoothly, about 360 deg/s)
+                float nfx, nfz;
+                if (WalkTrack.Turn(fx, fz, s.NativeDirX, s.NativeDirZ, 33f, 360f, out nfx, out nfz)) { fx = nfx; fz = nfz; }
+            }
+
+            if (stopAt >= 0 && now >= stopAt && routing)
+            {
+                routing = false; // the stop the tracker asked for ended the route
+                stoppedX = cx; stoppedZ = cz;
+                float off = WalkTrack.Distance(cx, cz, end.X, end.Z);
+                run.EndOff = off;
+                if (off > 0.1f) { run.Snapped = true; cx = end.X; cz = end.Z; }
+            }
+
+            // The tracker's update (Walks.TrackStep).
+            if (rsSent && routing && !gaveUp)
+            {
+                WalkTrackStep step = WalkTrack.Decide(1.0, true, false, false, buffer, now, s.DelayMs, cx, cz, hasPrev, px, pz, WalkTrack.DefaultMaxStep, WalkTrack.DefaultMaxGap);
+                float placedX = cx, placedZ = cz;
+                if (step.Action == WalkTrackAction.GiveUp) { run.GiveUps++; gaveUp = true; }
+                else if (step.Action == WalkTrackAction.Hold)
+                {
+                    hasPrev = true; px = cx; pz = cz; pfx = fx; pfz = fz; hasFacing = true; turnMs = now;
+                }
+                else if (step.Action == WalkTrackAction.Move)
+                {
+                    float fromX = hasPrev ? px : cx, fromZ = hasPrev ? pz : cz;
+                    float bx = hasFacing ? pfx : fx, bz = hasFacing ? pfz : fz;
+                    float ox, oz;
+                    bool turned = WalkTrack.Turn(bx, bz, step.X - fromX, step.Z - fromZ, hasFacing ? now - turnMs : 33f, WalkTrack.DefaultTurnDps, out ox, out oz);
+                    if (!turned) { ox = bx; oz = bz; }
+                    if (hasFacing || turned) { fx = ox; fz = oz; }
+                    run.MaxStep = Math.Max(run.MaxStep, step.Step);
+                    cx = step.X; cz = step.Z;
+                    placedX = cx; placedZ = cz;
+                    hasPrev = true; px = cx; pz = cz; pfx = fx; pfz = fz; hasFacing = true; turnMs = now;
+                }
+
+                if (ended && !stopped && step.Action != WalkTrackAction.GiveUp)
+                {
+                    bool drained = WalkTrack.Drained(buffer, now, s.DelayMs, placedX, placedZ);
+                    if (drained || WalkTrack.DrainOverdue(now - endedAt, s.DelayMs, WalkTrack.DefaultDrainGraceMs))
+                    {
+                        stopped = true;
+                        if (drained) run.Drains++; else run.Timeouts++;
+                        run.RoutingAtEndOfTrajectory = drained;
+                        stopAt = now + 1; // the route returns on the next update
+                    }
+                }
+            }
+
+            if (!routing && stopped)
+            {
+                // What moved the copy after its route returned (the walk's end snap is counted as Snapped instead).
+                if (run.Snapped) { stoppedX = end.X; stoppedZ = end.Z; }
+                run.MovedWithoutRoute = Math.Max(run.MovedWithoutRoute, WalkTrack.Distance(cx, cz, stoppedX, stoppedZ));
+            }
+
+            if (rsSent)
+            {
+                run.MinX = Math.Min(run.MinX, cx);
+                run.MaxX = Math.Max(run.MaxX, cx);
+            }
+
+            run.Client.Add((now, cx, cz, fx, fz, routing, tick));
+        }
+
+        // The server's own samples at 30 a second over the same span (server clock), walking between the walk's ends.
+        long serverTick = 0;
+        for (double t = walkStart - 500; t < walkEnd + 1500; t += 1000.0 / 30)
+        {
+            serverTick++;
+            var p = ServerAt(s.Keys, t);
+            var q = ServerAt(s.Keys, t + 33);
+            float dx = q.X - p.X, dz = q.Z - p.Z;
+            float len = (float)Math.Sqrt(dx * dx + dz * dz);
+            run.Server.Add(((long)t, p.X, p.Z, len > 1e-4f ? dx / len : 0f, len > 1e-4f ? dz / len : 1f, t >= walkStart && t <= walkEnd, serverTick));
+        }
+
+        return run;
+    }
+}

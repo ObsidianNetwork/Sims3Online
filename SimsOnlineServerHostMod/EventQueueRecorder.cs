@@ -33,7 +33,16 @@ namespace SimsOnlineServerHost
 
         // The persistent filters a replay driver's queue gets: what a yielding RequestState listens to, without heartbeats, and
         // script events (clip events: an outfit change, a sound, a prop).
-        private static readonly uint[] sReplayFilters = new uint[] { 3u, 11u, 10u, 8u, 9u, 5u, 1u, 6u };
+        private static readonly uint[] sReplayFilters = ReplayFilters();
+
+        private static uint[] ReplayFilters()
+        {
+            // Avoid compiler FieldRVA storage beside generated switch dictionaries (TS3 loader corruption).
+            uint[] filters = new uint[8];
+            filters[0] = 3u; filters[1] = 11u; filters[2] = 10u; filters[3] = 8u;
+            filters[4] = 9u; filters[5] = 5u; filters[6] = 1u; filters[7] = 6u;
+            return filters;
+        }
         private static readonly Dictionary<uint, EventQueueRecorder> sReplayQueues = new Dictionary<uint, EventQueueRecorder>();
 
         // The engine's constructor, put back when the watch ends.

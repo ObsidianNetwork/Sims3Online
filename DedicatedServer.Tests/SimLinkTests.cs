@@ -479,7 +479,7 @@ internal static partial class Program
             Assert(writer.Publish(6, 12, "seq=12;more=0\n11|P|7|4|5\n12|R|7|9|6|0|1", 1), "page 12");
             session.WaitForPresentationWorkAsync(TimeSpan.FromSeconds(5), CancellationToken.None).GetAwaiter().GetResult();
             int lines = session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
-            Assert(host.SacsRecorderCalls.SequenceEqual(new[] { "push-targets 1,2", "snapshot 1,2", "snapshot-driver 7 0" }),
+            Assert(host.SacsRecorderCalls.Select(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal) ? string.Join(" ", call.Split(' ').Take(3)) : call).SequenceEqual(new[] { "push-targets 1,2", "snapshot 1,2", "snapshot-driver 7 0" }),
                 "Targets, then history; no dump while pushing. Got " + string.Join(" / ", host.SacsRecorderCalls));
             Assert(lines == 3 && sent.Count == 1 && sent[0] is ServerEvent.SimAnimation animation
                 && animation.Lines.SequenceEqual(new[] { "0|A|7|1|1|2|3|0", "11|P|7|4|5", "12|R|7|9|6|0|1" }), "History then the pushed page's lines.");

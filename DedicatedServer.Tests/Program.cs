@@ -210,6 +210,8 @@ internal static partial class Program
 		/// <summary>SACS_RECORDER answers by args; null handler = no recorder channel.</summary>
 		public Func<IReadOnlyList<string>, string?>? SacsRecorderHandler { get; set; }
 
+		public Func<IReadOnlyList<string>, CancellationToken, Task<string?>>? SacsRecorderAsyncHandler { get; set; }
+
 		public List<string> SacsRecorderCalls { get; } = new List<string>();
 
 		public Task<string?> SacsRecorderAsync(IReadOnlyList<string> args, CancellationToken cancellationToken)
@@ -218,7 +220,9 @@ internal static partial class Program
 			{
 				SacsRecorderCalls.Add(string.Join(" ", args));
 			}
-			return Task.FromResult(SacsRecorderHandler?.Invoke(args));
+			return SacsRecorderAsyncHandler != null
+				? SacsRecorderAsyncHandler(args, cancellationToken)
+				: Task.FromResult(SacsRecorderHandler?.Invoke(args));
 		}
 
 		public Task<SimPresenceReport?> ProbeSimPresenceAsync(long sinceSeq, CancellationToken cancellationToken)
@@ -5928,7 +5932,9 @@ internal static partial class Program
 		dumps.Enqueue("seq=12;more=1\n11|P|7|4|5\n12|R|7|9|6|0|1");
 		dumps.Enqueue("seq=13;more=0\n13|X|7");
 		int lines = session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
-		Assert(host.SacsRecorderCalls.SequenceEqual(new[] { "snapshot 1,2", "snapshot-driver 7 0", "snapshot-driver 7 3", "dump 10 1,2", "dump 12 1,2" }), "New targets get history first, then the targeted dump pages. Got " + string.Join(" / ", host.SacsRecorderCalls));
+		Assert(host.SacsRecorderCalls.Select(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal) ? string.Join(" ", call.Split(' ').Take(3)) : call).SequenceEqual(new[] { "snapshot 1,2", "snapshot-driver 7 0", "snapshot-driver 7 3", "dump 10 1,2", "dump 12 1,2" }), "New targets get history first, then the targeted dump pages. Got " + string.Join(" / ", host.SacsRecorderCalls));
+		string[] historyCalls = host.SacsRecorderCalls.Where(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal)).Select(call => call.Split(' ').Last()).ToArray();
+		Assert(historyCalls[0].Length == 32 && historyCalls.Distinct().Count() == 1, "All pages reuse the same snapshot token.");
 		Assert(lines == 7 && sent.Count == 1 && sent[0] is ServerEvent.SimAnimation first && first.Lines.SequenceEqual(new[] { "0|Z|1", "0|A|7|1|1|2|3|0", "0|S|7|9|1", "0|R|7|9|5|0|1", "11|P|7|4|5", "12|R|7|9|6|0|1", "13|X|7" }), "Reset and history then live lines, in one SimAnimation.");
 		Assert(session.PresentationTargetCount == 2, "Two targets streamed.");
 		host.SacsRecorderCalls.Clear();
@@ -5990,6 +5996,10 @@ internal static partial class Program
 		session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1uL), CancellationToken.None).GetAwaiter().GetResult();
 		session.UpdateInterestLotIndex(index);
 		session.PublishPresentationAsync(enqueue, CancellationToken.None, enqueueToPlayer).GetAwaiter().GetResult();
+        Assert(SpinWait.SpinUntil(() => !session.FreshTargetGatherRunning, TimeSpan.FromSeconds(5)),
+            "The first targets' asynchronous history gather finishes.");
+        if (broadcast.Count == 0)
+            session.PublishPresentationAsync(enqueue, CancellationToken.None, enqueueToPlayer).GetAwaiter().GetResult();
 		Assert(broadcast.Count == 1 && toPlayer.Count == 0, "The first targets' history is broadcast (everyone needs it); alice's own join added nothing more.");
 		broadcast.Clear();
 		host.SacsRecorderCalls.Clear();
@@ -6003,6 +6013,208 @@ internal static partial class Program
 		toPlayer.Clear();
 		session.PublishPresentationAsync(enqueue, CancellationToken.None, enqueueToPlayer).GetAwaiter().GetResult();
 		Assert(toPlayer.Count == 0, "Only once per join.");
+	}
+
+	[Test("AuthoritativeSession.FreshTargetHistoryDoesNotBlockEstablishedTargetStream")]
+	private static void AuthoritativeSessionFreshTargetHistoryDoesNotBlockEstablishedTargetStream()
+	{
+		InMemoryAuthoritativeHost host = new InMemoryAuthoritativeHost();
+		AuthoritativeSession session = new AuthoritativeSession(host);
+		string fromNow = PresentationStream.FromNowCursor.ToString(CultureInfo.InvariantCulture);
+		TaskCompletionSource<bool> freshPageStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource<string?> freshPage = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+		Queue<string> dumps = new Queue<string>(new[]
+		{
+			"seq=10;more=0\n",
+			"seq=12;more=0\n11|R|7|9|5|0|1\n12|R|8|9|5|0|1\n",
+			"seq=12;more=0\n"
+		});
+		host.SacsRecorderHandler = args => args[0] switch
+		{
+			"ring-on" => "recorder=on;ring=on",
+			"dump" when args[1] == fromNow => "seq=10;more=0\n",
+			"dump" => dumps.Count > 0 ? dumps.Dequeue() : "seq=" + args[1] + ";more=0\n",
+			"snapshot" when args[1] == "1" => "drivers=4294967280,7",
+			"snapshot" when args[1] == "2" => "drivers=4294967280,8",
+			"snapshot-driver" when args[1] == "4294967280" => "lines=0;next=-1\n",
+			"snapshot-driver" when args[1] == "7" => "lines=1;next=-1\n0|A|7|1|1|2|3|0",
+			_ => null
+		};
+		host.SacsRecorderAsyncHandler = (args, _) =>
+		{
+			if (args[0] == "snapshot-driver" && args[1] == "8")
+			{
+				freshPageStarted.TrySetResult(true);
+				return freshPage.Task;
+			}
+
+			return Task.FromResult(host.SacsRecorderHandler?.Invoke(args));
+		};
+		List<List<string>> broadcasts = new List<List<string>>();
+		TaskCompletionSource<bool> establishedLineSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		Func<IReadOnlyList<ServerEvent>, CancellationToken, Task<bool>> enqueue = (events, _) =>
+		{
+			List<string> lines = events.OfType<ServerEvent.SimAnimation>().SelectMany(e => e.Lines).ToList();
+			broadcasts.Add(lines);
+			if (lines.Contains("11|R|7|9|5|0|1"))
+			{
+				establishedLineSent.TrySetResult(true);
+			}
+			return Task.FromResult(true);
+		};
+
+		session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 1, "alice"), CancellationToken.None).GetAwaiter().GetResult();
+		session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1uL), CancellationToken.None).GetAwaiter().GetResult();
+		session.UpdateInterestLotIndex(new SimulationSnapshot(5L, "W", "S", GameSpeed.Normal,
+			new List<SimSnapshot> { new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL) },
+			Array.Empty<ObjectSnapshot>()));
+		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+
+		session.UpdateInterestLotIndex(new SimulationSnapshot(6L, "W", "S", GameSpeed.Normal,
+			new List<SimSnapshot>
+			{
+				new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
+				new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL)
+			},
+			Array.Empty<ObjectSnapshot>()));
+		Task<int> publish = session.PublishPresentationAsync(enqueue, CancellationToken.None);
+		freshPageStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+		bool establishedStreamContinued = Task.WhenAny(establishedLineSent.Task, Task.Delay(TimeSpan.FromSeconds(2)))
+			.GetAwaiter().GetResult() == establishedLineSent.Task;
+		freshPage.TrySetResult("lines=1;next=-1\n0|A|8|2|1|2|3|0");
+		publish.GetAwaiter().GetResult();
+
+		Assert(establishedStreamContinued, "An established target's live line is broadcast before the fresh target's history pages finish.");
+		Assert(broadcasts.Count == 2 && broadcasts[1].SequenceEqual(new[] { "11|R|7|9|5|0|1" }),
+			"Only the established target's line is broadcast while the new target's history is pending.");
+		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+		Assert(SpinWait.SpinUntil(() => !session.FreshTargetGatherRunning, TimeSpan.FromSeconds(5)),
+			"The new target's history gather finishes.");
+		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+		Assert(broadcasts.Count == 3 && broadcasts[2].SequenceEqual(new[] { "0|A|8|2|1|2|3|0", "12|R|8|9|5|0|1" }),
+			"The new target gets its history before held live lines.");
+	}
+
+	[Test("AuthoritativeSession.SecondFreshTargetDoesNotBlockEstablishedTargetStream")]
+	private static void AuthoritativeSessionSecondFreshTargetDoesNotBlockEstablishedTargetStream()
+	{
+		InMemoryAuthoritativeHost host = new InMemoryAuthoritativeHost();
+		AuthoritativeSession session = new AuthoritativeSession(host);
+		string fromNow = PresentationStream.FromNowCursor.ToString(CultureInfo.InvariantCulture);
+		TaskCompletionSource<bool> firstHistoryStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource<string?> firstHistoryPage = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource<bool> secondEstablishedLineSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource<bool> secondTargetSnapshotStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource<bool> secondTargetDumpStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		int dumpCalls = 0;
+		Queue<string> dumps = new Queue<string>(new[]
+		{
+			"seq=10;more=0\n",
+			"seq=12;more=0\n11|R|7|9|5|0|1\n12|R|8|9|5|0|1\n",
+			"seq=13;more=0\n13|R|7|9|5|0|1\n",
+			"seq=14;more=0\n14|R|9|9|5|0|1\n"
+		});
+		host.SacsRecorderHandler = args => args[0] switch
+		{
+			"ring-on" => "recorder=on;ring=on",
+			"dump" when args[1] == fromNow => "seq=10;more=0\n",
+			"dump" => dumps.Count > 0 ? dumps.Dequeue() : "seq=" + args[1] + ";more=0\n",
+			"snapshot" when args[1] == "1" => "drivers=4294967280,7",
+			"snapshot" when args[1] == "2" => "drivers=4294967280,8",
+			"snapshot" when args[1] == "3" => "drivers=4294967280,9",
+			"snapshot-driver" when args[1] == "4294967280" => "lines=0;next=-1\n",
+			"snapshot-driver" when args[1] == "7" => "lines=1;next=-1\n0|A|7|1|1|2|3|0",
+			"snapshot-driver" when args[1] == "9" => "lines=1;next=-1\n0|A|9|3|1|2|3|0",
+			_ => null
+		};
+		host.SacsRecorderAsyncHandler = (args, _) =>
+		{
+			if (args[0] == "snapshot" && args[1] == "3")
+			{
+				secondTargetSnapshotStarted.TrySetResult(true);
+			}
+			if (args[0] == "dump" && args[1] != fromNow
+				&& Interlocked.Increment(ref dumpCalls) == 3)
+			{
+				secondTargetDumpStarted.TrySetResult(true);
+			}
+			if (args[0] == "snapshot-driver" && args[1] == "8")
+			{
+				firstHistoryStarted.TrySetResult(true);
+				return firstHistoryPage.Task;
+			}
+
+			return Task.FromResult(host.SacsRecorderHandler?.Invoke(args));
+		};
+		List<List<string>> broadcasts = new List<List<string>>();
+		Func<IReadOnlyList<ServerEvent>, CancellationToken, Task<bool>> enqueue = (events, _) =>
+		{
+			List<string> lines = events.OfType<ServerEvent.SimAnimation>().SelectMany(e => e.Lines).ToList();
+			broadcasts.Add(lines);
+			if (lines.Contains("13|R|7|9|5|0|1"))
+			{
+				secondEstablishedLineSent.TrySetResult(true);
+			}
+			return Task.FromResult(true);
+		};
+
+		session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 1, "alice"), CancellationToken.None).GetAwaiter().GetResult();
+		session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1uL), CancellationToken.None).GetAwaiter().GetResult();
+		session.UpdateInterestLotIndex(new SimulationSnapshot(5L, "W", "S", GameSpeed.Normal,
+			new List<SimSnapshot> { new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL) },
+			Array.Empty<ObjectSnapshot>()));
+		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+		Assert(SpinWait.SpinUntil(() => !session.FreshTargetGatherRunning, TimeSpan.FromSeconds(5)),
+			"The initial target's history gather finishes before the next target arrives.");
+
+		session.UpdateInterestLotIndex(new SimulationSnapshot(6L, "W", "S", GameSpeed.Normal,
+			new List<SimSnapshot>
+			{
+				new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
+				new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL)
+			},
+			Array.Empty<ObjectSnapshot>()));
+		Task<int> firstFreshPublish = session.PublishPresentationAsync(enqueue, CancellationToken.None);
+		firstHistoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+		firstFreshPublish.GetAwaiter().GetResult();
+
+		session.UpdateInterestLotIndex(new SimulationSnapshot(7L, "W", "S", GameSpeed.Normal,
+			new List<SimSnapshot>
+			{
+				new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
+				new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL),
+				new SimSnapshot(3uL, "New visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL)
+			},
+			Array.Empty<ObjectSnapshot>()));
+		Task<int> secondFreshPublish = session.PublishPresentationAsync(enqueue, CancellationToken.None);
+		Task secondTickReachedEstablishedLine = Task.WhenAll(
+			secondTargetSnapshotStarted.Task,
+			secondTargetDumpStarted.Task,
+			secondEstablishedLineSent.Task);
+		Task.WhenAny(secondTickReachedEstablishedLine, Task.Delay(TimeSpan.FromSeconds(1)))
+			.GetAwaiter().GetResult();
+		bool secondSnapshotStartedBeforeRelease = secondTargetSnapshotStarted.Task.IsCompleted;
+		bool secondDumpStartedBeforeRelease = secondTargetDumpStarted.Task.IsCompleted;
+		bool establishedLineSentBeforeRelease = secondEstablishedLineSent.Task.IsCompleted;
+		firstHistoryPage.TrySetResult("lines=1;next=-1\n0|A|8|2|1|2|3|0");
+		secondFreshPublish.GetAwaiter().GetResult();
+		Assert(SpinWait.SpinUntil(() => !session.FreshTargetGatherRunning, TimeSpan.FromSeconds(5)),
+			"Both fresh-target history gathers finish.");
+		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
+
+		Assert(secondSnapshotStartedBeforeRelease,
+			"The second target snapshot starts while the first target's driver-history page is pending.");
+		Assert(secondDumpStartedBeforeRelease,
+			"The second tick reaches the dump while the first target's driver-history page is pending.");
+		Assert(establishedLineSentBeforeRelease,
+			"The established target's live line is delivered while the first fresh-target history is pending.");
+		Assert(broadcasts.Any(lines => lines.SequenceEqual(new[] { "13|R|7|9|5|0|1" })),
+			"The established target's live line is delivered while the first fresh-target history is pending.");
+		List<string> delivered = broadcasts.SelectMany(lines => lines).ToList();
+		int thirdTargetHistory = delivered.IndexOf("0|A|9|3|1|2|3|0");
+		int thirdTargetLive = delivered.IndexOf("14|R|9|9|5|0|1");
+		Assert(thirdTargetHistory >= 0 && thirdTargetLive > thirdTargetHistory,
+			"The second fresh target's history is delivered before its later live lines.");
 	}
 
 	// SET_WORLD_TIME moves a game in week 3 to the server's minute within week 3 (SimClock.SetStartTime put it
@@ -6113,13 +6325,27 @@ internal static partial class Program
 
 		List<ulong> server = new List<ulong>();
 		List<ulong> local = new List<ulong>();
-		InventorySet.Pair(new List<ulong> { 100uL, 101uL, 102uL }, new List<string> { "BookGeneral", "?", "BookGeneral" },
+		InventorySet.Pair(new List<ulong> { 100uL, 101uL }, new List<string> { "BookGeneral", "?" },
 			new List<ulong> { 5uL, 6uL }, new List<string> { "PhoneSmart", "BookGeneral" }, server, local);
-		Assert(server.Count == 1 && server[0] == 100uL && local[0] == 6uL, "One book pairs with the client's one book; '?' and the phone pair with nothing.");
+		Assert(server.Count == 1 && server[0] == 100uL && local[0] == 6uL, "One missing book pairs with the client's one book; '?' and the phone pair with nothing.");
 		server.Clear();
 		local.Clear();
 		InventorySet.Pair(new List<ulong> { 100uL }, new List<string>(), new List<ulong> { 6uL }, new List<string> { "BookGeneral" }, server, local);
 		Assert(server.Count == 0, "Without types nothing pairs.");
+		server.Clear();
+		local.Clear();
+		InventorySet.Pair(new List<ulong> { 110uL, 111uL }, new List<string> { "BookGeneral", "BookGeneral" },
+			new List<ulong> { 8uL, 9uL }, new List<string> { "BookGeneral", "BookGeneral" }, server, local);
+		Assert(server.Count == 0 && local.Count == 0, "Duplicate same-type items remain unpaired rather than receiving arbitrary identities.");
+	}
+
+	[Test("InventorySet.SortsNestedOwnersBeforeTheirMembers")]
+	private static void InventorySetSortsNestedOwnersBeforeTheirMembers()
+	{
+		List<ulong> owners = new List<ulong> { 30uL, 20uL, 10uL };
+		Dictionary<ulong, int> depths = new Dictionary<ulong, int> { { 10uL, 0 }, { 20uL, 1 }, { 30uL, 1 } };
+		InventorySet.SortOwnersByDepth(owners, depths);
+		Assert(owners.SequenceEqual(new ulong[] { 10uL, 20uL, 30uL }), "Parents precede nested owners; equal-depth owners have stable order.");
 	}
 
 	// part A step 3: the server's refusal of a player's pick, and its clear once the test passes, as ring lines.
@@ -12938,7 +13164,7 @@ internal static partial class Program
 	/// </summary>
 	private static ProcessStartInfo NewClientProcessStartInfo(string repoRoot, string arguments)
 	{
-		string baseDir = Path.Combine(repoRoot, "SimsOnline.Client", "bin", "Debug", "net8.0");
+		string baseDir = ClientSubprocessDirectory(repoRoot);
 		ProcessStartInfo psi = new ProcessStartInfo
 		{
 			UseShellExecute = false,
@@ -12964,10 +13190,18 @@ internal static partial class Program
 	/// <summary>The client artifact whose existence gates the subprocess tests (.dll on Linux, .exe on Windows).</summary>
 	private static string ClientSubprocessArtifact(string repoRoot)
 	{
-		string baseDir = Path.Combine(repoRoot, "SimsOnline.Client", "bin", "Debug", "net8.0");
+		string baseDir = ClientSubprocessDirectory(repoRoot);
 		return OperatingSystem.IsWindows()
 			? Path.Combine(baseDir, "SimsOnline.Client.exe")
 			: Path.Combine(baseDir, "SimsOnline.Client.dll");
+	}
+
+	private static string ClientSubprocessDirectory(string repoRoot)
+	{
+		string? configured = Environment.GetEnvironmentVariable("SIMSONLINE_TEST_CLIENT_DIR");
+		return string.IsNullOrWhiteSpace(configured)
+			? Path.Combine(repoRoot, "SimsOnline.Client", "bin", "Debug", "net8.0")
+			: Path.GetFullPath(configured);
 	}
 
 	[Test("BridgeShared.ProcessMemoryBridgeAcceptsBulkMarkerWithStompedHeader")]

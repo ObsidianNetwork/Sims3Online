@@ -10,6 +10,10 @@ namespace SimsOnlineServerHost
     // A stream line handler in a presentation module: fields of one line (seq|kind|...); true when applied.
     public delegate bool PresentationLineHandler(string[] fields);
 
+    // A converted handler (internal documentation, piece 3): what the line did, Applied, Deferred(dependency),
+    // Rejected(reason) or Faulted, in place of a bool the drain counted as applied. A kind registered both ways uses this.
+    public delegate ApplyResult PresentationApplyHandler(string[] fields);
+
     // A module's teardown (what it built for the last session goes) and its counters for SACS_REPLAY 00.
     public delegate void PresentationReset();
     public delegate string PresentationReport();
@@ -21,6 +25,10 @@ namespace SimsOnlineServerHost
     // the copy's animation and posture lines wait for it), WalkHoldsPlace (the position mirrors leave the copy alone),
     // WalkMoving (it is moving on the server's path now: placements wait).
     public delegate int PresentationWalkState(ulong localSim);
+
+    // A module's attachment-side hold cause for this client's copy of a Sim (local object id): the pending attachment
+    // fence's id while the copy's lines wait behind it with no client walk run, else null (CopyRecovery clocks it).
+    public delegate string PresentationHoldFence(ulong localSim);
 
     // The client presentation's reloadable part (scripts/presentation_reload.py, internal documentation). A module is a
     // script assembly with a public static class SimsOnline.Presentation.Module whose Start() registers line handlers by
@@ -36,10 +44,12 @@ namespace SimsOnlineServerHost
         public const string PackagedAssemblyName = "SimsOnlinePresentation";
 
         private static readonly Dictionary<string, PresentationLineHandler> sHandlers = new Dictionary<string, PresentationLineHandler>();
+        private static readonly Dictionary<string, PresentationApplyHandler> sResultHandlers = new Dictionary<string, PresentationApplyHandler>();
         private static PresentationReset sReset;
         private static PresentationReport sReport;
         private static PresentationTick sTick;
         private static PresentationWalkState sWalkState;
+        private static PresentationHoldFence sHoldFence;
         private static string sModule = "-";
         private static int sLoads;
         private static string sLastError = "-";
@@ -49,6 +59,14 @@ namespace SimsOnlineServerHost
             if (kind != null && handler != null)
             {
                 sHandlers[kind] = handler;
+            }
+        }
+
+        public static void RegisterResult(string kind, PresentationApplyHandler handler)
+        {
+            if (kind != null && handler != null)
+            {
+                sResultHandlers[kind] = handler;
             }
         }
 
@@ -70,6 +88,25 @@ namespace SimsOnlineServerHost
         public static void OnWalkState(PresentationWalkState walkState)
         {
             sWalkState = walkState;
+        }
+
+        public static void OnHoldFence(PresentationHoldFence holdFence)
+        {
+            sHoldFence = holdFence;
+        }
+
+        // null when no module says so (a module from before the fence clock, or no fence holds the copy).
+        internal static string HoldFence(ulong localSim)
+        {
+            try
+            {
+                return sHoldFence == null ? null : sHoldFence(localSim);
+            }
+            catch (Exception ex)
+            {
+                sLastError = "holdFence:" + ex.GetType().Name;
+                return null;
+            }
         }
 
         public const int WalkRunning = 1;
@@ -113,6 +150,12 @@ namespace SimsOnlineServerHost
         {
             PresentationLineHandler handler;
             return sHandlers.Count > 0 && sHandlers.TryGetValue(kind, out handler) ? handler : null;
+        }
+
+        internal static PresentationApplyHandler ResultHandlerFor(string kind)
+        {
+            PresentationApplyHandler handler;
+            return sResultHandlers.Count > 0 && sResultHandlers.TryGetValue(kind, out handler) ? handler : null;
         }
 
         // Not a stream kind: the shell's own call after it applied a server placement of an object (an Ob line:
@@ -204,15 +247,19 @@ namespace SimsOnlineServerHost
             // The old module's state goes with it; the shell's presentation is reset by the caller (a rejoin follows).
             ResetModule();
             Dictionary<string, PresentationLineHandler> previous = new Dictionary<string, PresentationLineHandler>(sHandlers);
+            Dictionary<string, PresentationApplyHandler> previousResults = new Dictionary<string, PresentationApplyHandler>(sResultHandlers);
             PresentationReset previousReset = sReset;
             PresentationReport previousReport = sReport;
             PresentationTick previousTick = sTick;
             PresentationWalkState previousWalkState = sWalkState;
+            PresentationHoldFence previousHoldFence = sHoldFence;
             sHandlers.Clear();
+            sResultHandlers.Clear();
             sReset = null;
             sReport = null;
             sTick = null;
             sWalkState = null;
+            sHoldFence = null;
             try
             {
                 start.Invoke(null, null);
@@ -225,10 +272,17 @@ namespace SimsOnlineServerHost
                     sHandlers[entry.Key] = entry.Value; // a module that fails to start leaves the last one in place
                 }
 
+                sResultHandlers.Clear();
+                foreach (KeyValuePair<string, PresentationApplyHandler> entry in previousResults)
+                {
+                    sResultHandlers[entry.Key] = entry.Value;
+                }
+
                 sReset = previousReset;
                 sReport = previousReport;
                 sTick = previousTick;
                 sWalkState = previousWalkState;
+                sHoldFence = previousHoldFence;
 
                 Exception inner = ex.InnerException ?? ex;
                 sLastError = "start:" + inner.GetType().Name + ":" + inner.Message;
@@ -238,6 +292,14 @@ namespace SimsOnlineServerHost
             sModule = assembly.GetName().Name;
             sLoads++;
             List<string> kinds = new List<string>(sHandlers.Keys);
+            foreach (string resultKind in sResultHandlers.Keys)
+            {
+                if (!sHandlers.ContainsKey(resultKind))
+                {
+                    kinds.Add(resultKind);
+                }
+            }
+
             kinds.Sort(StringComparer.Ordinal);
             return "module=" + sModule + ";kinds=" + string.Join(",", kinds.ToArray());
         }
@@ -257,14 +319,42 @@ namespace SimsOnlineServerHost
                 report = "report-error:" + ex.GetType().Name;
             }
 
-            return "module=" + sModule + "/loads:" + sLoads.ToString(CultureInfo.InvariantCulture) + "/kinds:" + sHandlers.Count.ToString(CultureInfo.InvariantCulture)
+            return "module=" + sModule + "/loads:" + sLoads.ToString(CultureInfo.InvariantCulture) + "/kinds:" + CountKinds().ToString(CultureInfo.InvariantCulture)
                 + "/lastError:" + sLastError.Replace(';', ',').Replace('|', '/') + "/" + report;
+        }
+
+        private static int CountKinds()
+        {
+            int count = sHandlers.Count;
+            foreach (string key in sResultHandlers.Keys)
+            {
+                if (!sHandlers.ContainsKey(key))
+                {
+                    count++;
+                }
+            }
+
+            return count;
         }
     }
 
     // What a presentation module may use of the shell. Grows as kinds move into the module; keep it small and stable.
     public static class PresentationApi
     {
+        // Truthful apply results (sync-rework piece 3, lane B): a line a module answered Deferred has now landed, so its
+        // entity's applied watermark on that channel moves up to stamp (the line's seq, field 0; the entity is the server
+        // id, field 2). Newer than the oldest shell a module may be reloaded into: a module calls it only behind a guard.
+        public static void AppliedLater(string channel, ulong serverId, long stamp)
+        {
+            ServerHostMain.NoteAppliedLater(channel, serverId, stamp);
+        }
+
+        // The step a module is in, for the task watchdog's report when a batch apply does not return.
+        public static void Stage(string stage)
+        {
+            ServerHostMain.SetReplayStage(stage);
+        }
+
         // This client's object for a server object id (its copy, or the same object under the same id).
         public static ObjectGuid ReplayObject(ulong serverId)
         {
@@ -323,6 +413,66 @@ namespace SimsOnlineServerHost
             ServerHostMain.ReleaseHeldLines(localSim);
         }
 
+        // Bounded native-task recovery (internal documentation, piece 2; the shell's CopyRecoveryHost). The module's
+        // walks report each run's native task and its return; the shell holds the lifecycle and the held lines.
+        // A client walk's runner task was registered (its simulator task id, the id RouteTaskCensus reads).
+        public static void RecoveryWalkStarted(ulong localSim, ulong taskId)
+        {
+            ServerHostMain.RecoveryWalkStarted(localSim, taskId);
+        }
+
+        // The runner's finally, inside the native task: lastRun when no other run of this copy is out. Releases the
+        // copy's held lines then (collapsed when the return confirmed a stopped walk), in place of ReleaseHeldLines.
+        public static void RecoveryRunnerReturned(ulong localSim, ulong taskId, bool lastRun)
+        {
+            ServerHostMain.RecoveryRunnerReturned(localSim, taskId, lastRun);
+        }
+
+        // The server's Sim ended the walk this copy is walking (Rte / Rx).
+        public static void RecoveryServerWalkEnded(ulong localSim)
+        {
+            ServerHostMain.RecoveryServerWalkEnded(localSim);
+        }
+
+        // A route attachment fault was set on this copy (RouteAttachmentOrder.Fault): a rebaseline is owed.
+        public static void RecoveryOwnerFaulted(ulong localSim)
+        {
+            ServerHostMain.RecoveryOwnerFaulted(localSim);
+        }
+
+        // The copies with a recovery record; Update each one once per update.
+        public static ulong[] RecoverySims()
+        {
+            return ServerHostMain.RecoverySims();
+        }
+
+        public const int RecoveryNone = 0;
+        public const int RecoveryStop = 1;       // ask the copy's walk to stop, through the module's one stop path
+        public const int RecoveryRebaseline = 2; // RecoveryRelease, place the copy, then RecoveryRebaselined
+
+        public static int RecoveryUpdate(ulong localSim)
+        {
+            return ServerHostMain.RecoveryUpdate(localSim);
+        }
+
+        // The rebaseline's release: the copy's held lines collapsed, then released in their kept order.
+        public static void RecoveryRelease(ulong localSim)
+        {
+            ServerHostMain.ReleaseHeldLinesCollapsed(localSim);
+        }
+
+        // The rebaseline is applied. True when the copy's route attachment fault may be cleared now.
+        public static bool RecoveryRebaselined(ulong localSim)
+        {
+            return ServerHostMain.RecoveryRebaselined(localSim);
+        }
+
+        // recovery=...;faulted=... for the module's walk report.
+        public static string RecoveryReport()
+        {
+            return ServerHostMain.RecoveryReport();
+        }
+
         // The server's Sim (by this client's copy) as its posture lines (Po) last said.
         public static bool ServerSimOnObject(ulong localSim)
         {
@@ -375,6 +525,274 @@ namespace SimsOnlineServerHost
         public static void Note(ulong obj, string what)
         {
             MotionWatch.Note(obj, what);
+        }
+
+        // Whether Note keeps an event for this object now: a costly note is built only then.
+        public static bool Watching(ulong obj)
+        {
+            return MotionWatch.Watching(obj);
+        }
+
+        // The copy's recovery record for a note: state, fence id or "-", cause, and whether the fence clock is on.
+        public static string RecoveryState(ulong localSim)
+        {
+            return ServerHostMain.RecoveryState(localSim);
+        }
+
+        // Per-copy reconciliation (internal documentation, piece 4; the shell's CopyReconcileHost). Newer than the
+        // oldest shell a module may be reloaded into: the module calls these only through Presentation/Reconcile.cs's
+        // Shell class, so an older shell turns the probe off instead of failing the walk stage.
+        // The step code ReconcileObserve returns: rung (low 4 bits), field (next 4 bits), place (bit 8). 0: none.
+        public const int ReconcileRungReapply = 1;
+        public const int ReconcileRungResync = 2;
+        public const int ReconcileRungRebaseline = 3;
+        public const int ReconcileRungFenceRelease = 4;
+        public const int ReconcileRungFenceApply = 5;
+        public const int ReconcileFieldRoute = 0;
+        public const int ReconcileFieldRouteBehind = 1;
+        public const int ReconcileFieldPosition = 2;
+        public const int ReconcileFieldParent = 3;
+        public const int ReconcileFieldPosture = 4;
+        public const int ReconcileFieldFacing = 5;
+        public const int ReconcileFieldOutfit = 6;
+        public const int ReconcilePlace = 1 << 8;
+
+        // Copies other than player Sims the probe may read this tick (reconcile.budget); -1: the reconciler is off.
+        public static int ReconcileBudget()
+        {
+            return ServerHostMain.ReconcileBudget();
+        }
+
+        // One read of a copy against the server's view of it at presentation time; the step to run now (0: none).
+        public static int ReconcileObserve(ulong localSim, ulong serverId, long tick, bool exists, float x, float z, float forwardX,
+            float forwardZ, string posture, ulong parentLocal, string slot, bool clientWalk, bool routing, bool seated, bool onObject,
+            bool postureClip, bool attachmentRuns, string fenceId, float placedM, string placeContext, long portalLegMs, int outfit)
+        {
+            return ServerHostMain.ReconcileObserve(localSim, serverId, tick, exists, x, z, forwardX, forwardZ, posture, parentLocal, slot,
+                clientWalk, routing, seated, onObject, postureClip, attachmentRuns, fenceId, placedM, placeContext, portalLegMs, outfit);
+        }
+
+        // The module ran the step ReconcileObserve gave (done) or could not; a failed route walk makes the next a placement.
+        public static void ReconcileRepaired(ulong serverId, bool done)
+        {
+            ServerHostMain.ReconcileRepaired(serverId, done);
+        }
+
+        // The server's place and facing at presentation time for this Sim; false when none is known.
+        public static bool ReconcileTarget(ulong serverId, out float x, out float z, out float forwardX, out float forwardZ)
+        {
+            return ServerHostMain.ReconcileTarget(serverId, out x, out z, out forwardX, out forwardZ);
+        }
+
+        public static bool ReconcileServerWalking(ulong serverId)
+        {
+            return ServerHostMain.ReconcileServerWalking(serverId);
+        }
+
+        // The server's newest T, Tx, B or U line for this Sim ("|"-joined), or null: the fence rule's FenceApply.
+        public static string ReconcileSlotLine(ulong serverId)
+        {
+            return ServerHostMain.ReconcileSlotLine(serverId);
+        }
+
+        // A held line the fence rule superseded (the skip record, site 7963).
+        public static void ReconcileSuperseded(string line)
+        {
+            ServerHostMain.ReconcileSuperseded(line);
+        }
+
+        // The shell's part of the pending step (posture or outfit reapply, rung 2's driver rebuild, rung 3's stop).
+        public static bool ReconcileRunShell(ulong localSim, ulong serverId)
+        {
+            return ServerHostMain.ReconcileRunShell(localSim, serverId);
+        }
+
+        // reconcile=...;reconcileDiverged=...;... for the walk report, or "" when off.
+        public static string ReconcileReport()
+        {
+            return ServerHostMain.ReconcileReport();
+        }
+
+        // ---- Piece 5 (internal documentation, "streamed-set entry, faulted-copy rebuild and attachment holds") ----
+        // Newer than the oldest shell a module may be reloaded into: the module calls these only through a guarded Shell
+        // class (as Presentation/Recovery.cs and Presentation/Reconcile.cs do), so an older shell keeps piece 4's rules.
+
+        // The hold rule's rung in the ReconcileObserve step code (piece 5 part 3): apply only the server's newest T or U
+        // for a parented copy with no fence (RouteSlotCoordinator.SettleParent), nothing held is dropped.
+        public const int ReconcileRungParentSettle = 6;
+
+        // A server id's class in this client's streamed set (StreamedSet): Bound (ReplayObject resolves it), Awaiting
+        // (unbound for less than streamed.bind-settle), Absent (unbound past the settle, never bound this session), Lost
+        // (unbound now, bound earlier this session). Unknown: the set has no entry for it (no Sim-kind line named it).
+        public const int StreamedUnknown = -1;
+        public const int StreamedBound = 0;
+        public const int StreamedAwaiting = 1;
+        public const int StreamedAbsent = 2;
+        public const int StreamedLost = 3;
+
+        public static int StreamedClass(ulong serverId)
+        {
+            return ServerHostMain.StreamedClassForModules(serverId);
+        }
+
+        // The server's parent of a Sim at presentation time T (CopyReconcileHost.ServerParent), for the `parented` why.
+        // Returns ParentNone (the server's Sim has no parent at T), ParentBound (parentLocal is this client's object for
+        // it), ParentAbsent (the streamed set says the parent can never bind), ParentUnbound (not bound yet: awaiting,
+        // lost, or not a streamed Sim and not resolved) or ParentUnknown (the view has no slot line for this Sim).
+        // parentServer: the server's parent id (0 when none); slot: the server's slot name (null when none).
+        public const int ParentUnknown = -1;
+        public const int ParentNone = 0;
+        public const int ParentBound = 1;
+        public const int ParentAbsent = 2;
+        public const int ParentUnbound = 3;
+
+        public static int ServerParent(ulong serverId, out ulong parentServer, out ulong parentLocal, out string slot)
+        {
+            return ServerHostMain.ServerParentForModules(serverId, out parentServer, out parentLocal, out slot);
+        }
+
+        // A held or superseded slot line the module drops for a piece 5 reason (skip site 7964): why is "parent-absent"
+        // (an absent-parent fence released, its older slot lines superseded) or "rebuild" (an old instance's held lines).
+        public static void ReconcileSkipped(string line, string why)
+        {
+            ServerHostMain.ReconcileSkipped(line, why);
+        }
+
+        // The old instance of a rebuilt copy (piece 5 part 2): hidden in place until its task returns. The module's probe,
+        // walks and recovery loop leave it alone; it is no server id's copy any more.
+        public static bool RebuildRetired(ulong localSim)
+        {
+            return ServerHostMain.RebuildRetiredForModules(localSim);
+        }
+
+        // ---- Piece 6 (internal documentation, "the client authority boundary") ----
+        // Newer than the oldest shell a module may be reloaded into: the module calls these only through a guarded Shell
+        // class (as Presentation/Recovery.cs does), so in an older shell the arm reads off and the trace and the
+        // authority report are absent, and the walk code around them runs as before.
+
+        // The arm: walk.own-search 0 on this client (the copy never searches for its own route). Default 1: today's order.
+        // The shell's CopyAuthority reads it, walk.lay-path and the bound (walk.authority-fallback-pct,
+        // walk.authority-searches-over-slots) at each use.
+        public static bool AuthorityArm()
+        {
+            return ServerHostMain.AuthorityArm();
+        }
+
+        // The plans CopyAuthority gives (CopyPlan's values): what a copy walk does next.
+        public const int AuthorityPlanNone = (int)CopyPlan.None;     // nothing: the copy stands
+        public const int AuthorityPlanTurn = (int)CopyPlan.Turn;     // a turn in place to the server's facing
+        public const int AuthorityPlanLay = (int)CopyPlan.Lay;      // the server's waypoints (Rs field 9) laid as one custom path
+        public const int AuthorityPlanTyped = (int)CopyPlan.Typed;    // the typed paths (Rs field 17, RouteLegs) laid path by path
+        public const int AuthorityPlanSlot = (int)CopyPlan.Slot;     // a slot plan to the server's destination object (the one counted search)
+        public const int AuthorityPlanCorner = (int)CopyPlan.Corner;   // arm off: a plan to the first waypoint, the rest appended
+        public const int AuthorityPlanOwn = (int)CopyPlan.Own;      // arm off: the copy's own plan to the goal
+        public const int AuthorityPlanStraight = (int)CopyPlan.Straight; // a laid straight line to the mirror's target
+        public const int AuthorityPlanRails = (int)CopyPlan.Rails;    // no native walk: each Pz places the copy until the walk's Rx
+        public const int AuthorityPlanPlace = (int)CopyPlan.Place;    // one placement at the mirror's target
+
+        // A new copy walk: its first plan (CopyAuthority.Choose). handle is Rs field 16 (a newer one replaces the copy's
+        // walk, a rails walk too); noPathWhy the server's reason no path was sent, when known, else null.
+        public static int AuthorityChoose(ulong localSim, ulong handle, bool turnOnly, bool mirror, bool hasWaypoints, bool waypointsOnGoal,
+            bool hasTypedPaths, bool slotTarget, string noPathWhy)
+        {
+            return ServerHostMain.AuthorityChoose(localSim, handle, turnOnly, mirror, hasWaypoints, waypointsOnGoal, hasTypedPaths,
+                slotTarget, noPathWhy);
+        }
+
+        // The current plan was refused (why: the refusal as the walk code names it): the next plan, or the fallback.
+        public static int AuthorityRefused(ulong localSim, string why)
+        {
+            return ServerHostMain.AuthorityRefused(localSim, why);
+        }
+
+        // The current plan took: the copy walks it.
+        public static void AuthorityTook(ulong localSim)
+        {
+            ServerHostMain.AuthorityTook(localSim);
+        }
+
+        // The plan the copy's current walk is on (AuthorityPlanNone when none).
+        public static int AuthorityCurrent(ulong localSim)
+        {
+            return ServerHostMain.AuthorityCurrent(localSim);
+        }
+
+        // The copy's walk failed within one tick (exit: its exit reason): true when it goes on rails for the rest of the
+        // walk (the arm, once per walk), false when it waits for the walk end as today.
+        public static bool AuthorityFastFail(ulong localSim, string exit)
+        {
+            return ServerHostMain.AuthorityFastFail(localSim, exit);
+        }
+
+        // Whether each Pz places the copy now (its walk is on rails).
+        public static bool AuthorityOnRails(ulong localSim)
+        {
+            return ServerHostMain.AuthorityOnRails(localSim);
+        }
+
+        // The walk with handle ended (its Rx); endOffM: how far the copy was from the Rx end. True when it was a rails
+        // walk: the caller places the copy at the Rx end.
+        public static bool AuthorityEnded(ulong localSim, ulong handle, float endOffM)
+        {
+            return ServerHostMain.AuthorityEnded(localSim, handle, endOffM);
+        }
+
+        // A rails placement's hold (CopyAuthority.RailsHold): null to place, else the attachment hold's why.
+        public static string AuthorityRailsHold(bool fence, bool fault, bool runs, bool parented)
+        {
+            return CopyAuthority.RailsHold(fence, fault, runs, parented);
+        }
+
+        // The copy reacted to an obstacle on its own (the route interrupt: ObstacleEncountered, StandAndWait): counted.
+        // Tails, portal steps and the snaps by placement context are counted by the shell's CopyReconcile, not here.
+        public static void AuthorityReaction(ulong localSim)
+        {
+            ServerHostMain.AuthorityReaction(localSim);
+        }
+
+        // authority=arm:../walks:../... for the walk report (CopyAuthority.Report).
+        public static string AuthorityReport()
+        {
+            return ServerHostMain.AuthorityReport();
+        }
+
+        // PlanCensus's copy-walk caller: plan entries other than replans (searches; the arm predicts 0) and replans.
+        public static long CopySearches()
+        {
+            return PlanCensus.CopySearches();
+        }
+
+        public static long CopyReplans()
+        {
+            return PlanCensus.CopyReplans();
+        }
+
+        // The follower trace (FollowTrace, shared with card 55's E3/E4; memory only, never written to a file).
+        // A copy walk began: serverHandle is Rs field 16, pathField the laid path field as received (field 17 when
+        // typedField, else field 9; the shell hashes it, FNV-1a, and reads the legs from a typed field), fallback the
+        // named fallback or null.
+        public static void TraceWalk(ulong localSim, ulong serverHandle, string pathField, bool typedField, string fallback)
+        {
+            ServerHostMain.TraceWalk(localSim, serverHandle, pathField, typedField, fallback);
+        }
+
+        // The copy's current walk fell back after it began (a fast fail to rails, a refused lay).
+        public static void TraceFallback(ulong localSim, string fallback)
+        {
+            ServerHostMain.TraceFallback(localSim, fallback);
+        }
+
+        // One step of the copy's current walk: the game tick, the copy's position, the leg it is on, and the server's
+        // position at presentation time T (ReconcileTarget).
+        public static void TraceStep(ulong localSim, long tick, float x, float z, int leg, float serverX, float serverZ)
+        {
+            ServerHostMain.TraceStep(localSim, tick, x, z, leg, serverX, serverZ);
+        }
+
+        // The copy's kept walks as the walk-trace verb prints them; positions only when asked. "" when none.
+        public static string TraceRead(ulong localSim, bool positions)
+        {
+            return ServerHostMain.TraceRead(localSim, positions);
         }
     }
 }

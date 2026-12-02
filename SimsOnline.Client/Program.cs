@@ -680,6 +680,31 @@ internal static class Program
         // until a server write hit its 5 s broadcast timeout (bad-join-20261020).
         Guid joinId = Guid.NewGuid();
         ReceiveQueue dispatchQueue = new();
+        using ClientLifecycleDispatch lifecycleDispatch = new(s_ringHoldGate, TrackBridgeAnimation);
+
+        bool EnqueueReceived(string received, bool observeShadow)
+        {
+            string Observe(string line, bool lifecyclePending) =>
+                observeShadow && sSimLinkShadowRequested && line.Contains("\"sim_animation\"", StringComparison.Ordinal)
+                    ? SimLinkClientShadowObserve(line, lifecyclePending) : line;
+            if (!sSimLinkClientRing) return dispatchQueue.TryWrite(Observe(received, false));
+            return lifecycleDispatch.Enqueue(received, TakeRingHoldForBridge, Observe, dispatchQueue.TryWrite,
+                line => { CompleteBridgeAnimation(line); }, routeAtReceipt: observeShadow);
+        }
+
+        Task<bool> DispatchOrderedAsync(MirrorEngine? engine, string line, bool json, CancellationToken token,
+            Func<ClientCommand, Task>? send) => lifecycleDispatch.DispatchAsync(line,
+                () => TryMirrorDispatchAsync(engine, line, json, token, send));
+
+        void FinishBridgeLine(string line)
+        {
+            if (CompleteBridgeAnimation(line)
+                && FlushRingHold(lifecycleDispatch.Pending > 0 || lifecycleDispatch.Stopping) is string flushed)
+            {
+                if (!dispatchQueue.TryWrite(flushed)) CompleteBridgeAnimation(flushed);
+            }
+        }
+
         // P5.6: build coordinator from parsed knobs (or defaults). It exists before the join: a read-book flush timer
         // posts its work into the queue, and the join drain (ReadLineOrEofAsync) runs it as the drain loop would.
         MirrorCoordinator coordinator = new MirrorCoordinator(new CoordinatorConfig(
@@ -706,7 +731,8 @@ internal static class Program
                     {
                         joinReplies.Observe(received);
                         LogReceived(jsonStdout, received);
-                        dispatchQueue.TryWrite(received);
+                        if (!EnqueueReceived(received, observeShadow: false))
+                            throw new IOException("Receive dispatch queue closed during join.");
                         continue;
                     }
 
@@ -736,13 +762,9 @@ internal static class Program
                     }
                     // Logged as received: in ring mode the dispatched copy of a routed or held event is empty.
                     string logged = received;
-                    if (sSimLinkShadowRequested &&
-                        received.Contains("\"sim_animation\"", StringComparison.Ordinal))
-                    {
-                        received = SimLinkClientShadowObserve(received);
-                    }
                     LogReceived(jsonStdout, logged);
-                    dispatchQueue.TryWrite(received);
+                    if (!EnqueueReceived(received, observeShadow: true))
+                        throw new IOException("Receive dispatch queue closed.");
                 }
 
                 dispatchQueue.TryComplete();
@@ -760,6 +782,11 @@ internal static class Program
 
         async Task StopReceivingAsync()
         {
+            lock (s_ringHoldGate)
+            {
+                lifecycleDispatch.Dispose();
+                s_ringHold.Clear();
+            }
             receiveCts.Cancel();
             try { await receiveTask; } catch { }
             await receiveWatch;
@@ -864,7 +891,8 @@ internal static class Program
             while (!joinReplies.Complete)
             {
                 string line = await ReadLineOrEofAsync();
-                _ = await TryMirrorDispatchAsync(mirrorEngine, line, jsonStdout, shutdown.Token, SendCommandAsync);
+                try { _ = await DispatchOrderedAsync(mirrorEngine, line, jsonStdout, shutdown.Token, SendCommandAsync); }
+                finally { FinishBridgeLine(line); }
                 joinReplies.Observe(line);
             }
             telemetry.AddBreadcrumb("client.session_joined");
@@ -918,20 +946,7 @@ internal static class Program
             async Task<bool> AfterLineAsync(string line, int count)
             {
                 eventCount = count;
-                if (s_bridgeAnimationLines.TryGetValue(line, out _))
-                {
-                    s_bridgeAnimationLines.Remove(line);
-                    long inFlight = Interlocked.Decrement(ref s_bridgeAnimationsInFlight);
-                    if (s_clientShadow is { } shadowSession)
-                    {
-                        Interlocked.Exchange(ref shadowSession.BridgeInFlight, inFlight);
-                    }
-
-                    if (inFlight == 0 && FlushRingHold() is string flushed)
-                    {
-                        dispatchQueue.TryWrite(flushed);
-                    }
-                }
+                FinishBridgeLine(line);
 
                 // M4 P4.2.7: subprocess integration test trigger.
                 if (exitAfterClaim && line.Contains("\"sim_autonomy_changed\"", StringComparison.Ordinal))
@@ -1002,7 +1017,7 @@ internal static class Program
                 jsonStdout,
                 shutdown.Token,
                 SendCommandAsync,
-                TryMirrorDispatchAsync,
+                DispatchOrderedAsync,
                 AfterLineAsync,
                 TryMirrorDispatchInteractionBatchAsync,
                 TryMirrorDispatchInteractionReplayBatchAsync);
@@ -3164,7 +3179,7 @@ internal static class Program
     // route the whole event through the ring and hand the dispatcher an empty SimAnimation instead (MirrorEngine still
     // sees one, and has nothing to send over the bridge). Returns what the reader enqueues. A failed start retries
     // after 30 s.
-    private static string SimLinkClientShadowObserve(string received)
+    private static string SimLinkClientShadowObserve(string received, bool lifecyclePending)
     {
         try
         {
@@ -3213,6 +3228,9 @@ internal static class Program
 
                 lock (s_ringHoldGate)
                 {
+                    // Lifecycle controls are queued ahead of this event. Keep it in that same queue;
+                    // holding until all controls finish could let a later despawn overtake it.
+                    if (lifecyclePending) return TrackBridgeAnimation(received);
                     // Bridge-routed animations still being dispatched go first. A newer event waits in the hold rather
                     // than joining them on the bridge (which kept a busy stream on the bridge for good, minutes behind).
                     if (s_ringHold.Count > 0 || Interlocked.Read(ref s_bridgeAnimationsInFlight) > 0)
@@ -3252,11 +3270,11 @@ internal static class Program
     // Ring mode, once no bridge-routed animation is in flight: the held lines go into the ring, in order. When the ring
     // cannot take them (stuck, or no room) they come back as one bridge event for the dispatch queue. Null when nothing
     // was held or the ring took it.
-    private static string? FlushRingHold()
+    private static string? FlushRingHold(bool lifecycleBlocked)
     {
         lock (s_ringHoldGate)
         {
-            if (s_ringHold.Count == 0 || Interlocked.Read(ref s_bridgeAnimationsInFlight) > 0)
+            if (lifecycleBlocked || s_ringHold.Count == 0 || Interlocked.Read(ref s_bridgeAnimationsInFlight) > 0)
             {
                 return null;
             }
@@ -3269,6 +3287,31 @@ internal static class Program
             }
 
             return TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(lines)));
+        }
+    }
+
+    // A control is about to join the dispatch queue: its earlier held prefix must join first.
+    private static string? TakeRingHoldForBridge()
+    {
+        lock (s_ringHoldGate)
+        {
+            if (s_ringHold.Count == 0) return null;
+            string line = TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(s_ringHold.ToArray())));
+            s_ringHold.Clear();
+            return line;
+        }
+    }
+
+    private static bool CompleteBridgeAnimation(string line)
+    {
+        lock (s_ringHoldGate)
+        {
+            if (!s_bridgeAnimationLines.TryGetValue(line, out _)) return false;
+            s_bridgeAnimationLines.Remove(line);
+            long inFlight = Interlocked.Decrement(ref s_bridgeAnimationsInFlight);
+            if (s_clientShadow is { } shadowSession)
+                Interlocked.Exchange(ref shadowSession.BridgeInFlight, inFlight);
+            return inFlight == 0;
         }
     }
 

@@ -21,6 +21,26 @@ namespace SimsOnlineServerHost
             get { return kMethodSwap; }
         }
 
+        // The LoopIdle swap's own switch (MethodSwap.cs, ): the package builder writes it True unless
+        // SIMSONLINE_LOOPIDLE_SWAP=0 is set on the build (on by default since 2026-11-16).
+        [Tunable]
+        protected static bool kLoopIdleSwap = false;
+
+        public static bool LoopIdleSwapWanted
+        {
+            get { return kLoopIdleSwap; }
+        }
+
+        // The outfit swap's own switch (MethodSwap.cs): the package builder writes it True unless
+        // SIMSONLINE_OUTFIT_SWAP=0 is set on the build (on by default since 2026-11-16).
+        [Tunable]
+        protected static bool kOutfitReasonSwap = false;
+
+        public static bool OutfitReasonSwapWanted
+        {
+            get { return kOutfitReasonSwap; }
+        }
+
         private static bool sInitialized;
 
         static Initializer()
