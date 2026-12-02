@@ -23,13 +23,15 @@ const MAX_HELD_PRIVATE_DELIVERIES: usize =
     sim96_kernel_cleanroom::private_navigation::MAX_OUTSTANDING * 2 + 2;
 
 /// One class per registered ClientCommand; checked against C# at run time.
-pub const PUBLIC_VERBS: [(&str, char); 18] = [
+pub const PUBLIC_VERBS: [(&str, char); 19] = [
     ("JoinSession", 'F'), ("LeaveSession", 'F'), ("ClaimSim", 'K'),
     ("ReleaseSim", 'F'), ("SetActiveSim", 'B'), ("QueueInteraction", 'K'),
     ("CancelInteraction", 'B'), ("LeaveConversation", 'B'), ("AnswerDialog", 'K'),
     ("RequestSimDescription", 'B'), ("RequestWorld", 'K'), ("SetGameSpeed", 'B'),
     ("SetWorldTime", 'B'), ("RequestSnapshot", 'B'), ("SetClientRole", 'K'),
     ("SaveGame", 'B'), ("AckSnapshot", 'F'), ("SubmitLotExport", 'R'),
+    // Public protocol v2; serve.rs answers it from the stream before the driver sees it.
+    ("RequestEntityBaseline", 'F'),
 ];
 
 /// The typed bridge seam allows authority tests without opening any process.

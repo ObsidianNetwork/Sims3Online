@@ -39,6 +39,8 @@ public sealed class MirrorCoordinator
     // Drift / resync state.
     private long _lastContiguousTick = -1;   // last raw-delta tick seen (for tick-contiguity LP-4)
     private DateTime _lastRequestSnapshotAt = DateTime.MinValue;
+    // Public wire v2: per-entity debounce for RequestEntityBaseline, separate from the RequestSnapshot cooldown.
+    private readonly Dictionary<ulong, DateTime> _lastEntityBaselineAt = new();
     private bool _serverForceFullInFlight;    // suppresses client requests when ForceFull arrived (LP-6)
 
     public MirrorCoordinator(CoordinatorConfig config)
@@ -693,6 +695,27 @@ public sealed class MirrorCoordinator
         catch { /* best-effort -- never abort the drain loop for a failed resync request */ }
     }
 
+    /// <summary>
+    /// Public wire v2: ask the server for one entity's baseline, at most once per entity per
+    /// <see cref="CoordinatorConfig.EffectiveEntityBaselineCooldown"/>. Returns false when the cooldown suppressed it.
+    /// No caller yet; the sync-rework pieces decide when to ask.
+    /// </summary>
+    public async Task<bool> RequestEntityBaselineAsync(
+        ulong entity,
+        Func<ClientCommand, Task> sendCommandAsync)
+    {
+        DateTime now = DateTime.UtcNow;
+        lock (_lastEntityBaselineAt)
+        {
+            if (_lastEntityBaselineAt.TryGetValue(entity, out DateTime last)
+                && now - last < _config.EffectiveEntityBaselineCooldown)
+                return false;
+            _lastEntityBaselineAt[entity] = now;
+        }
+        await sendCommandAsync(new ClientCommand.RequestEntityBaseline(Guid.NewGuid(), _config.SelfPlayerId, entity));
+        return true;
+    }
+
     private static void PostedWorkFailedLog(bool jsonStdout, string error)
     {
         if (jsonStdout)
@@ -767,4 +790,9 @@ public sealed record CoordinatorConfig(
     int SelfPlayerId,
     int MaxFoldPerCycle,
     TimeSpan ResyncCooldown,
-    TimeSpan? InteractionBatchReadAhead = null);
+    TimeSpan? InteractionBatchReadAhead = null,
+    TimeSpan? EntityBaselineCooldown = null)
+{
+    /// <summary>Per-entity RequestEntityBaseline debounce; defaults to two seconds.</summary>
+    public TimeSpan EffectiveEntityBaselineCooldown => EntityBaselineCooldown ?? TimeSpan.FromSeconds(2);
+}

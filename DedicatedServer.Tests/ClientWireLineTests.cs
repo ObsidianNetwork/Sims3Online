@@ -39,17 +39,17 @@ internal static partial class Program
         }
         async Task<ServerEvent> Next(StreamReader source) => PublicProtocolCodec.DecodeEvent(
             await (Task<string>)read.Invoke(wire, [source, deadline.Token])!);
-        Assert(!(await Connect("WELCOME|1|9|\n")).Warm && Property<uint?>("Epoch") == 9, "Cold handshake retains epoch.");
+        Assert(!(await Connect("WELCOME|2|9|\n")).Warm && Property<uint?>("Epoch") == 9, "Cold handshake retains epoch.");
         Guid joinId = Guid.NewGuid();
         encode.Invoke(wire, [new ClientCommand.JoinSession(joinId, 7, "token")]);
-        string token = "0123456789abcdef0123456789abcdef";
+        string resumeLease = "0123456789abcdef0123456789abcdef";
         using StreamReader initial = new(new MemoryStream(Encoding.UTF8.GetBytes(
-            $"ACK|1|JoinSession|ok|resume_token={token}|b1\nBULK|1|0|1|b2s=\n"
+            $"ACK|1|JoinSession|ok|resume_token={resumeLease}|b1\nBULK|1|0|1|b2s=\n"
             + "EV|2|0|0|GameSpeedChanged|Normal\nEV|4|0|0|SimAnimation|b2\n"
             + "EV|5|0|0|GameSpeedChanged|Pause\nBULK|2|0|2|Ww==\nBULK|2|1|2|MzFd\n")));
         Assert(await Next(initial) is ServerEvent.CommandAccepted { CommandId: var command } && command == joinId,
             "Trailing token and ACK bulk preserve acceptance.");
-        Assert(Property<string>("ResumeToken") == token && Property<ulong>("LastDeliveredSeq") == 0,
+        Assert(Property<string>("ResumeToken") == resumeLease && Property<ulong>("LastDeliveredSeq") == 0,
             "ACK never advances EV cursor.");
         Assert(await Next(initial) is ServerEvent.GameSpeedChanged && Property<ulong>("LastDeliveredSeq") == 2,
             "Delivered event advances cursor.");
@@ -57,8 +57,8 @@ internal static partial class Program
             "Bulk event advances only on completion; queued seq 5 is not delivered yet.");
         ClientCommand claim = new ClientCommand.ClaimSim(Guid.NewGuid(), 7, 55);
         string before = (string)encode.Invoke(wire, [claim])!;
-        var warm = await Connect("WELCOME|1|9|\nRESUME_OK|9|5|1\n");
-        Assert(warm.Warm && warm.Hello.Contains($",resume=9.4,resume_token={token}", StringComparison.Ordinal),
+        var warm = await Connect("WELCOME|2|9|\nRESUME_OK|9|5|1\n");
+        Assert(warm.Warm && warm.Hello.Contains($",resume=9.4,resume_token={resumeLease}", StringComparison.Ordinal),
             "Warm hello carries exact epoch, delivered cursor and private credential.");
         Assert((string)encode.Invoke(wire, [claim])! == before, "Warm handshake preserves command and correlation identity.");
         using StreamReader replay = new(new MemoryStream(Encoding.UTF8.GetBytes(
@@ -66,7 +66,7 @@ internal static partial class Program
         Assert(await Next(replay) is ServerEvent.GameSpeedChanged { Speed: GameSpeed.Pause }, "Queued event is replayed once.");
         Assert(await Next(replay) is ServerEvent.SimAnimation && Property<ulong>("LastDeliveredSeq") == 6,
             "Bulk progression survives warm reconnect.");
-        var fresh = await Connect("WELCOME|1|10|\nRESUME_FRESH|10\n");
+        var fresh = await Connect("WELCOME|2|10|\nRESUME_FRESH|10\n");
         Assert(!fresh.Warm && Property<uint?>("Epoch") == 10 && type.GetProperty("ResumeToken")!.GetValue(wire) == null
             && Property<ulong>("LastDeliveredSeq") == 0, "Fresh clears old lease and cursor.");
         Assert((string)encode.Invoke(wire, [claim])! == "CMD|1|ClaimSim|1|7|55", "Fresh resets command identity namespace.");
@@ -174,7 +174,7 @@ internal static partial class Program
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
             string hello = await reader.ReadLineAsync(deadline.Token) ?? "";
-            Assert(hello.StartsWith("HELLO|1|ring=1,wfs=1,role=client", StringComparison.Ordinal), "Line client must hello first: " + hello);
+            Assert(hello.StartsWith("HELLO|2|ring=1,wfs=1,role=client", StringComparison.Ordinal), "Line client must hello first: " + hello);
             await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(42));
             string command = await reader.ReadLineAsync(deadline.Token) ?? "";
             PublicLineCodecV1.CommandFrame join = PublicLineCodecV1.DecodeCommand(command);
@@ -239,7 +239,7 @@ internal static partial class Program
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
             string hello = (await reader.ReadLineAsync(deadline.Token))!;
-            Assert(hello.StartsWith("HELLO|1|", StringComparison.Ordinal)
+            Assert(hello.StartsWith("HELLO|2|", StringComparison.Ordinal)
                 && !hello.Contains("resume", StringComparison.Ordinal), "Unjoined world fetch must never send a player credential.");
             await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(4));
             PublicLineCodecV1.CommandFrame request = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
@@ -327,7 +327,7 @@ internal static partial class Program
             using NetworkStream stream = client.GetStream();
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-            Assert((await reader.ReadLineAsync(deadline.Token))!.StartsWith("HELLO|1|", StringComparison.Ordinal), "TestClient must hello first.");
+            Assert((await reader.ReadLineAsync(deadline.Token))!.StartsWith("HELLO|2|", StringComparison.Ordinal), "TestClient must hello first.");
             await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(1));
             PublicLineCodecV1.CommandFrame join = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
             Assert(join.Verb == "JoinSession", "TestClient joins.");

@@ -90,6 +90,7 @@ _COMMAND_FIELDS = {
     "SetGameSpeed": "speed:enum", "SetWorldTime": "time:WorldTime",
     "RequestSnapshot": "sinceTick:int?", "SetClientRole": "role:enum", "SaveGame": "saveName:str",
     "AckSnapshot": "tick:int", "SubmitLotExport": "bundle:LotExportBundle clientLastReconciledVersion:int",
+    "RequestEntityBaseline": "entityObjectId:int",
 }
 _EVENT_FIELDS = {
     "SessionJoined": "playerId:int displayName:str notice:str? capabilities:str[]?",

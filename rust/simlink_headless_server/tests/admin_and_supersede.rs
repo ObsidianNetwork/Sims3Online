@@ -16,7 +16,7 @@ fn public_loopback_has_no_admin_bypass_and_supersede_ends_claims() {
         assert_eq!(reply, format!("ERR|{}|NotJoined|{}|", i + 1, verb.0));
         rows.push(format!("unjoined_loopback\t{request}\t{reply}"));
     }
-    assert_eq!(rows.len(), 14);
+    assert_eq!(rows.len(), 15);
     assert!(first.exchange("CMD|50|JoinSession|50|7|61|~").starts_with("ACK|50|JoinSession|resume_token="));
     assert!(first.exchange("CMD|51|ClaimSim|51|7|9007199254740993").starts_with("ACK|51|ClaimSim|9007199254740993"));
     let mut other = common::Peer::connect(&server);

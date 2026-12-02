@@ -2818,6 +2818,10 @@ public sealed class AuthoritativeSession
                 return CommandResult.Accepted(result.CommandId, events);
             }
 
+            case ClientCommand.RequestEntityBaseline baseline:
+                // Public wire v2 verb served only by the Rust front door; never forward it to the host.
+                return CommandResult.Rejected(baseline.CommandId, "entity_baseline_unsupported");
+
             default:
                 return await _host.ApplyCommandAsync(command, cancellationToken);
         }
