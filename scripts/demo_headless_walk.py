@@ -15,6 +15,7 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CARGO_MANIFEST = REPO_ROOT / "rust" / "simlink_headless_server" / "Cargo.toml"
+DEFAULT_PUBLIC_PORT = 34019
 DEFAULT_ADMIN_ENDPOINT = ("127.0.0.1", 34029)
 DEFAULT_ACTOR_ALICE = 1001
 DEFAULT_ACTOR_BOB = 1002
@@ -390,8 +391,12 @@ def _verify_client_sessions(
         if (waypoints2[-1]["x_cm"], waypoints2[-1]["z_cm"]) != (100, 100):
             raise AssertionError(f"walk 2 did not reach cell 0: {waypoints2[-1]}")
 
-        refused = c1.exchange("CMD|7|QueueInteraction|7|1|(1001;476f48657265;~;~;[])")
-        if refused != "ERR|7|StaticBootstrapUnsupported|QueueInteraction|":
+        pose_ack = c1.exchange(f"CMD|7|QuerySimPose|7|1|{DEFAULT_ACTOR_ALICE}")
+        if pose_ack != f"ACK|7|QuerySimPose|{DEFAULT_ACTOR_ALICE}|1000|0|1000|100|0|0|active=0":
+            raise AssertionError(f"unexpected QuerySimPose after walk 2: {pose_ack!r}")
+
+        refused = c1.exchange("CMD|8|QueueInteraction|8|1|(1001;476f48657265;~;~;[])")
+        if refused != "ERR|8|StaticBootstrapUnsupported|QueueInteraction|":
             raise AssertionError(f"unexpected refusal for TS3W verb: {refused!r}")
 
         return {
@@ -402,6 +407,7 @@ def _verify_client_sessions(
             "walk2_rt": lines2_c1[0].removeprefix("0|"),
             "walk2_first_cm": [waypoints2[0]["x_cm"], waypoints2[0]["y_cm"], waypoints2[0]["z_cm"]],
             "walk2_last_cm": [waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]],
+            "walk2_pose_ack": pose_ack,
             "unsupported_refusal": refused,
         }
     finally:
@@ -432,30 +438,47 @@ def run_demo(
     if not is_loopback_host(admin_host):
         raise CliInputError("--admin must bind a loopback address")
 
-    # Remote attach mode: --connect-host host:port with no local --public server requested.
+    # Remote attach mode: --connect-host host[:port] with no local --public server requested.
     if public is None and connect_host is not None:
         try:
             remote_host, remote_port = parse_connect_target(connect_host)
         except ValueError as err:
             raise CliInputError(str(err)) from err
-        if remote_port is not None:
-            if clients == 0:
-                raise CliInputError("--clients 0 requires hosting a local server (pass --public)")
-            connect_ep = (remote_host, remote_port)
-            walk = _verify_client_sessions(connect_ep, clients, timeout)
-            summary: dict[str, object] = {
-                "passed": True,
-                "mode": "static-bootstrap-remote",
-                "ts3w_processes": 0,
-                "clients": clients,
-                "connect_endpoint": f"{connect_ep[0]}:{connect_ep[1]}",
-                "lan_join_hints": format_lan_join_hints(connect_ep),
-                **walk,
-            }
-            if include_status:
-                adm_h, adm_p = parse_host_port(admin or f"{DEFAULT_ADMIN_ENDPOINT[0]}:{DEFAULT_ADMIN_ENDPOINT[1]}", allow_zero_port=False)
-                summary["status_report"] = query_status(adm_h, adm_p, timeout=timeout)
-            return summary
+        if clients == 0:
+            raise CliInputError("--clients 0 requires hosting a local server (pass --public)")
+        connect_ep = (remote_host, remote_port if remote_port is not None else DEFAULT_PUBLIC_PORT)
+        walk = _verify_client_sessions(connect_ep, clients, timeout)
+        summary: dict[str, object] = {
+            "passed": True,
+            "mode": "static-bootstrap-remote",
+            "ts3w_processes": 0,
+            "simnav_files_written": 0,
+            "clients": clients,
+            "connect_endpoint": f"{connect_ep[0]}:{connect_ep[1]}",
+            "lan_join_hints": format_lan_join_hints(connect_ep),
+            **walk,
+        }
+        if include_status:
+            adm_h, adm_p = parse_host_port(
+                admin or f"{DEFAULT_ADMIN_ENDPOINT[0]}:{DEFAULT_ADMIN_ENDPOINT[1]}",
+                allow_zero_port=False,
+            )
+            status_report = query_status(adm_h, adm_p, timeout=timeout)
+            if not status_report.get("passed"):
+                raise AssertionError(f"admin query failed: {status_report!r}")
+            metrics = status_report["metrics"]
+            if metrics.get("tick_drops_during_join") != "0" or metrics.get("native_oracle_owned") != "0":
+                raise AssertionError(f"unexpected metrics: {metrics!r}")
+            summary.update(
+                {
+                    "join_drops": _parse_int_or_raw(metrics.get("tick_drops_during_join", "0")),
+                    "joins_completed": int(metrics.get("joins_completed", "0")),
+                    "navigate_requests": int(metrics.get("navigate_requests", "0")),
+                    "plans_served": int(metrics.get("plans_served", "0")),
+                    "status_report": status_report,
+                }
+            )
+        return summary
 
     public_bind = public or "127.0.0.1:0"
     try:
@@ -495,12 +518,10 @@ def run_demo(
                 line = line.strip()
                 if "public listener bound to " in line:
                     ep = line.split("public listener bound to ", 1)[1].split()[0]
-                    host, port_s = ep.rsplit(":", 1)
-                    public_ep = (host, int(port_s))
+                    public_ep = parse_host_port(ep, allow_zero_port=False)
                 elif "admin listener bound to " in line:
                     ep = line.split("admin listener bound to ", 1)[1].split()[0]
-                    host, port_s = ep.rsplit(":", 1)
-                    admin_ep = (host, int(port_s))
+                    admin_ep = parse_host_port(ep, allow_zero_port=False)
                 elif ": serving " in line:
                     break
             if public_ep is None or admin_ep is None:

@@ -251,6 +251,9 @@ namespace SimsOnline.Presentation
             }
 
             sIgnoringObstacles.Clear();
+            sFollowIds.Clear();
+            sTrackIds.Clear();
+            sPaceHooks.Clear();
             sTrackBuffers.Clear();
             sTrackGeneration++;
         }
@@ -279,14 +282,15 @@ namespace SimsOnline.Presentation
                 + ",lagMaxAt:" + sRouteLagMaxAt
                 + ",pathFails:" + (sRouteFailDetails.Length == 0 ? "-" : sRouteFailDetails.Replace(',', '/'))
                 + ",done:" + sRoutesDone.ToString(c) + ",failed:" + sRoutesFailed.ToString(c) + ",exceptions:" + sRoutesExceptions.ToString(c)
-                + ",held:" + sRoutesHeldApplies.ToString(c) + ",snaps:" + sRoutesSnaps.ToString(c) + ",snapsDeferred:" + sSnapsDeferred.ToString(c) + ",snapsDropped:" + sSnapsDropped.ToString(c) + ",lastSnap:" + sLastSnap + ",toSlot:" + sRoutesFacings.ToString(c) + ",slotOffGoal:" + sRoutesSlotOffGoal.ToString(c) + ",stopped:" + sRoutesStopped.ToString(c)
+                + ",held:" + sRoutesHeldApplies.ToString(c) + ",snaps:" + sRoutesSnaps.ToString(c) + ",snapsDeferred:" + sSnapsDeferred.ToString(c) + ",snapsDropped:" + sSnapsDropped.ToString(c) + ",snapsPostureSkipped:" + sWalkEndPostureSkips.ToString(c) + ",reconcileGuarded:" + sReconcilePlaceGuarded.ToString(c) + ",lastSnap:" + sLastSnap + ",toSlot:" + sRoutesFacings.ToString(c) + ",slotOffGoal:" + sRoutesSlotOffGoal.ToString(c) + ",stopped:" + sRoutesStopped.ToString(c)
                 + ",overruns:" + sRoutesOverrun.ToString(c) + ",halts:" + sRoutesHalts.ToString(c) + "/" + sRoutesHaltsReceived.ToString(c)
                 + ",haltsTimed:" + sRoutesHaltsTimed.ToString(c) + ",haltsHeld:" + sRoutesHaltsHeld.ToString(c) + ",phaseSplits:" + sRoutesPhaseSplits.ToString(c)
                 + ",haltLate:" + (sRoutesHaltsTimed == 0 ? "-" : sHaltLateMin.ToString(c) + "/" + sHaltLateMax.ToString(c)) + (HaltClockTicks ? "t" : "ms")
-                + ",lead:" + StartLeadMs.ToString(c) + "ms/" + sRoutesLeadWaits.ToString(c) + ",wedged:" + sRoutesWedged.ToString(c) + ",stuck:" + sWalkStuck.ToString(c) + ",lateReturns:" + sRoutesLateReturns.ToString(c) + ",cancelledUnstarted:" + sRoutesCancelledUnstarted.ToString(c)
+                + ",lead:" + StartLeadMs.ToString(c) + "ms/" + sRoutesLeadWaits.ToString(c) + ",pendingCaps:" + sRoutesPendingCaps.ToString(c) + ",wedged:" + sRoutesWedged.ToString(c) + ",stuck:" + sWalkStuck.ToString(c) + ",lateReturns:" + sRoutesLateReturns.ToString(c) + ",cancelledUnstarted:" + sRoutesCancelledUnstarted.ToString(c)
                 + RecoveryReport()
                 + ",stairLegs:" + sStairLegs.ToString(c) + ",stairStalls:" + sStairStalls.ToString(c) + ",stairRecoveries:" + sStairRecoveries.ToString(c)
                 + ",stairStopsHeld:" + sStairStopsHeld.ToString(c) + ",stairStopsSent:" + sStairStopsSent.ToString(c)
+                + ",stairStopTimeouts:" + sStairStopsTimedOut.ToString(c) + ",stairStopErrors:" + sStairStopErrors.ToString(c)
                 + ",stairLinesHeld:" + ClimbLines.HeldTotal.ToString(c) + ",stairLinesReleased:" + sStairLinesReleased.ToString(c)
                 + ",stairPosesDropped:" + ClimbLines.PosesDropped.ToString(c) + "/late:" + ClimbLines.LatePosesDropped.ToString(c)
                 + ",walkLines:" + ClimbLines.WalkLinesReport() + ",copyLag:" + CopyLag.Report() + ",walkErr:" + WalkErrorReport() + ",follow:" + FollowReport() + ",track:" + TrackReport()
@@ -629,11 +633,18 @@ namespace SimsOnline.Presentation
 
             PresentationApi.MarkStreamPositioned(simId.Value);
             Vector3 target = new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c));
-            if (!VehicleTravel.IsOutOfWorldPosition(target.x, target.y, target.z))
+            if (!WalkTrack.IsFiniteNumber(target.x) || !WalkTrack.IsFiniteNumber(target.y) || !WalkTrack.IsFiniteNumber(target.z))
             {
-                Vehicles.EscapeStrandedForSim(simId,
-                    PresentationApi.ServerSimStanding(simId.Value) || !PresentationApi.ServerSimOnObject(simId.Value));
+                return ApplyAnswer.Rejected(ApplyWhy.Malformed);
             }
+
+            if (VehicleTravel.IsOutOfWorldPosition(target.x, target.y, target.z))
+            {
+                return ApplyAnswer.Applied(); // Out-of-world sentinel during lot/car transition: never move pending or copy there.
+            }
+
+            Vehicles.EscapeStrandedForSim(simId,
+                PresentationApi.ServerSimStanding(simId.Value) || !PresentationApi.ServerSimOnObject(simId.Value));
             // How far this copy is from the server's Sim at this point of the timeline, for every copy (CopyLag).
             Vector3 off = sim.Position - target;
             off.y = 0f;
@@ -719,15 +730,20 @@ namespace SimsOnline.Presentation
                     }
 
                     string railContext = PresentationApi.LocalContext;
-                    PresentationApi.LocalContext = "rails";
-                    Reconcile.NotePlaced(simId.Value, railStep, "rails");
-                    sim.SetPosition(target);
-                    if (pending.HasForward)
+                    try
                     {
-                        sim.SetForward(pending.Forward);
+                        PresentationApi.LocalContext = "rails";
+                        Reconcile.NotePlaced(simId.Value, railStep, "rails");
+                        sim.SetPosition(target);
+                        if (pending.HasForward)
+                        {
+                            sim.SetForward(pending.Forward);
+                        }
                     }
-
-                    PresentationApi.LocalContext = railContext;
+                    finally
+                    {
+                        PresentationApi.LocalContext = railContext;
+                    }
                     sRailsPlaced++;
                     return ApplyAnswer.Applied();
                 }
@@ -762,18 +778,23 @@ namespace SimsOnline.Presentation
                 }
 
                 string postureContext = PresentationApi.LocalContext;
-                PresentationApi.LocalContext = "mirror posture snap";
-                Reconcile.NotePlaced(simId.Value, (sim.Position - target).Length(), "mirror posture snap");
-                sim.SetPosition(target);
-                // The facing too: a late joiner's history replays the get-in clip from the pose the join already placed
-                // (sleep-bed, client 2, 2026-10-21: one 2.43 m snap, the copy's root left facing the other way; the body in
-                // bed looked right, the root shows when the Sim gets up).
-                if (pending.HasForward)
+                try
                 {
-                    sim.SetForward(pending.Forward);
+                    PresentationApi.LocalContext = "mirror posture snap";
+                    Reconcile.NotePlaced(simId.Value, (sim.Position - target).Length(), "mirror posture snap");
+                    sim.SetPosition(target);
+                    // The facing too: a late joiner's history replays the get-in clip from the pose the join already placed
+                    // (sleep-bed, client 2, 2026-10-21: one 2.43 m snap, the copy's root left facing the other way; the body in
+                    // bed looked right, the root shows when the Sim gets up).
+                    if (pending.HasForward)
+                    {
+                        sim.SetForward(pending.Forward);
+                    }
                 }
-
-                PresentationApi.LocalContext = postureContext;
+                finally
+                {
+                    PresentationApi.LocalContext = postureContext;
+                }
                 sStreamPositionPostureSnaps++;
                 sLastPostureSnap = (sim.FullName ?? "?").Replace(' ', '_') + ":" + distance.ToString("F2", c) + "m";
                 return ApplyAnswer.Applied();
@@ -1441,6 +1462,11 @@ namespace SimsOnline.Presentation
 
         private static void TrackRecord(ulong id, long ms, Vector3 place)
         {
+            if (!WalkTrack.IsValidWorldPoint(place.x, place.y, place.z))
+            {
+                return;
+            }
+
             WalkTrackBuffer buffer;
             if (!sTrackBuffers.TryGetValue(id, out buffer))
             {
@@ -1644,13 +1670,15 @@ namespace SimsOnline.Presentation
                 }
 
                 TrackEpoch();
-                bool routing = sim.IsRouting;
-                bool carried = sim.Parent != null || !RootPlacementAllowed(id, sim);
-                bool climbing = entry.ClimbLinesOn || entry.StopHeld;
-                WalkTrackBuffer buffer;
-                sTrackBuffers.TryGetValue(id, out buffer);
                 Vector3 here = sim.Position;
                 Vector3 facing = sim.ForwardVector;
+                bool routing = sim.IsRouting;
+                bool carried = sim.Parent != null || !sim.InWorld || !WalkTrack.IsValidWorldPoint(here.x, here.y, here.z)
+                    || !RootPlacementAllowed(id, sim);
+                bool climbing = entry.ClimbLinesOn || entry.StopHeld || entry.StairObject != null
+                    || (FollowedLeg(sim) is PortalAction);
+                WalkTrackBuffer buffer;
+                sTrackBuffers.TryGetValue(id, out buffer);
                 float delay = TrackDelayMs;
                 // Native drift: what moved or turned the copy since the tracker placed it (its own route, between two
                 // updates). Measured before the tracker places it again.
@@ -1718,6 +1746,13 @@ namespace SimsOnline.Presentation
                         break;
                     default:
                         return;
+                }
+
+                if (!WalkTrack.IsValidWorldPoint(step.X, here.y, step.Z))
+                {
+                    entry.TrackHasPrev = false;
+                    entry.TrackHasFacing = false;
+                    return;
                 }
 
                 float fromX = entry.TrackHasPrev ? entry.TrackPrevX : here.x;
@@ -2145,8 +2180,13 @@ namespace SimsOnline.Presentation
                         continue;
                     }
 
-                    ApplyPlacementAndFacing(pair.Key, sim, pending, placeOff, facingOff);
-                    ReportSettled(sim, pending);
+                    bool move = placeOff && !WalkTrack.ShouldSkipSettlePlace(off, PostureSnapDistance, onObject, false,
+                        PresentationApi.ServerSimRecentlyPostured(pair.Key), serverStanding, standingCopy);
+                    if (move || facingOff)
+                    {
+                        ApplyPlacementAndFacing(pair.Key, sim, pending, move, facingOff);
+                        ReportSettled(sim, pending);
+                    }
                 }
                 catch (Exception)
                 {
@@ -2661,8 +2701,8 @@ namespace SimsOnline.Presentation
         // so the wait itself is not yet shown in a ride).
         private static double StopSnapDeferMs { get { return Tunables.Get("walk.stop-snap-defer-ms", 150.0); } }
         private const float StopSnapDeferMost = 1.5f;
-        private static long sSnapsDeferred, sSnapsDropped;
-        private static long sRoutesStopped;
+        private static long sSnapsDeferred, sSnapsDropped, sWalkEndPostureSkips, sReconcilePlaceGuarded;
+        private static long sRoutesStopped, sRoutesPendingCaps;
 
         private static long sRoutesReceived;
         private static long sRoutesStarted;
@@ -3284,10 +3324,19 @@ namespace SimsOnline.Presentation
             }
 
             int generation = run.Generation;
+            int pendingPass = 0;
             try
             {
                 while (entry.Pending && !run.Cancelled && !Attachments.Order.IsFenced(id) && entry.Generation == generation)
                 {
+                    if (pendingPass >= WalkTrack.MaxPendingRoutePasses)
+                    {
+                        sRoutesPendingCaps++;
+                        Note(id, "walk runner capped after " + pendingPass.ToString(CultureInfo.InvariantCulture) + " pending passes");
+                        break;
+                    }
+
+                    pendingPass++;
                     entry.Pending = false;
                     entry.StartedUtc = DateTime.UtcNow;
                     entry.CopyStartMs = 0L;
@@ -3304,15 +3353,15 @@ namespace SimsOnline.Presentation
                         break;
                     }
 
-                    // A puppet the server has stood up walks; its Po may still be on the way.
-                    if (sim.Posture != null && sim.Posture != sim.Standing && PresentationApi.PresenterOn())
-                    {
-                        PresentationApi.StandPuppet(id);
-                    }
-
-                    PresentationApi.RepairOwnMachines(sim.ObjectId);
                     try
                     {
+                        // A puppet the server has stood up walks; its Po may still be on the way.
+                        if (sim.Posture != null && sim.Posture != sim.Standing && PresentationApi.PresenterOn())
+                        {
+                            PresentationApi.StandPuppet(id);
+                        }
+
+                        PresentationApi.RepairOwnMachines(sim.ObjectId);
                         Route route = NewCopyRoute(sim);
                         bool planned = false;
                         string tried = "";
@@ -3565,9 +3614,17 @@ namespace SimsOnline.Presentation
                         if (!entry.TurnOnly && entry.ReceivedMs > 0L && StartLeadMs > 0L)
                         {
                             long waitedFrom = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-                            while (!run.Cancelled && !entry.Pending && entry.Generation == generation
-                                && WalkHaltTiming.LeadLeft(DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond - entry.ReceivedMs, StartLeadMs) > 0L)
+                            int leadLoops = 0;
+                            while (!run.Cancelled && !entry.Pending && entry.Generation == generation && !sim.HasBeenDestroyed && sim.InWorld)
                             {
+                                long nowLeadMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                                long left = WalkHaltTiming.LeadLeft(nowLeadMs - entry.ReceivedMs, StartLeadMs);
+                                if (left <= 0L || !WalkTrack.ShouldContinueLeadWait(nowLeadMs - entry.ReceivedMs, StartLeadMs, nowLeadMs - waitedFrom, leadLoops))
+                                {
+                                    break;
+                                }
+
+                                leadLoops++;
                                 Simulator.Sleep(0);
                             }
 
@@ -4896,6 +4953,8 @@ namespace SimsOnline.Presentation
         private static long sStairStopsHeld;
         private static long sStairLinesReleased; // animation lines held for a climb's end and applied then (ClimbLines)
         private static long sStairStopsSent;
+        private static long sStairStopsTimedOut;
+        private static long sStairStopErrors;
 
         private static Sims3.Gameplay.Core.Stairs StairsInWait(Sim sim, ClientRoute entry)
         {
@@ -4944,15 +5003,21 @@ namespace SimsOnline.Presentation
             }
         }
 
-        // Every replay batch while a stop is held: once the copy has left the stair wait, the stop goes on.
+        // Every replay batch while a stop is held: once the copy has left the stair wait (or timed out), the stop goes on.
         private static void SendHeldStop(ulong id, ClientRoute entry, DateTime now)
         {
             try
             {
                 Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
-                if (sim != null && StairsInWait(sim, entry) != null)
+                bool expired = sim == null || sim.HasBeenDestroyed || (now - entry.StopHeldUtc) > ClientRouteMaxHold;
+                if (!expired && StairsInWait(sim, entry) != null)
                 {
                     return; // still in the climb; the stall note says when a climb does not end
+                }
+
+                if (expired)
+                {
+                    sStairStopsTimedOut++;
                 }
 
                 bool attachment = entry.StopHeldForAttachment;
@@ -4960,19 +5025,23 @@ namespace SimsOnline.Presentation
                 entry.StopHeld = false;
                 entry.StopHeldForAttachment = false;
                 sStairStopsSent++;
-                Note(id, "walk stop: the stop held for the stair climb goes on now, " + (now - entry.StopHeldUtc).TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s later");
+                Note(id, "walk stop: the stop held for the stair climb goes on now, " + (now - entry.StopHeldUtc).TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s later" + (expired ? " (timed out)" : ""));
                 if (attachment)
                 {
                     StopAttachmentRuns(id);
                 }
                 else if (entry.Current != null)
                 {
-                    StopClientRoute(id, entry, mode, "the held stop");
+                    StopClientRoute(id, entry, mode, expired ? "the held stop timeout" : "the held stop");
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // The walk's own end still releases what waits for it.
+                // Release StopHeld on error so a failed stair check never wedges ExpireClientRoutes permanently.
+                entry.StopHeld = false;
+                entry.StopHeldForAttachment = false;
+                sStairStopErrors++;
+                sRoutesLastError = "stairStop:" + ex.GetType().Name;
             }
         }
 
@@ -5658,15 +5727,28 @@ namespace SimsOnline.Presentation
         // The same at target (the position rung's: the server's walk end when that is where its Sim stands).
         private static bool ReconcilePlace(ulong id, Sim sim, MirrorTarget pending, Vector3 target, string label)
         {
-            if (!RootPlacementAllowed(id, sim) || IsWalking(id) || Attachments.Order.HasRuns(id) || sOnRails.ContainsKey(id))
+            if (sim == null || sim.HasBeenDestroyed || !WalkTrack.IsValidWorldPoint(target.x, target.y, target.z)
+                || !RootPlacementAllowed(id, sim) || IsWalking(id) || Attachments.Order.HasRuns(id) || sOnRails.ContainsKey(id))
             {
+                return false;
+            }
+
+            float off = (sim.Position - target).Length();
+            bool onObject = PresentationApi.ServerSimOnObject(id);
+            bool postureClip = DateTime.UtcNow - PresentationApi.StreamAnimatedUtc(id) < MirrorAnimHold;
+            bool recentlyPostured = PresentationApi.ServerSimRecentlyPostured(id);
+            bool serverStanding = PresentationApi.ServerSimStanding(id);
+            bool copyStanding = sim.Posture == null || sim.Posture == sim.Standing;
+            if (WalkTrack.ShouldSkipReconcilePlace(off, StreamPositionDeadband, PostureSnapDistance,
+                onObject, postureClip, recentlyPostured, serverStanding, copyStanding))
+            {
+                sReconcilePlaceGuarded++;
                 return false;
             }
 
             string context = PresentationApi.LocalContext;
             try
             {
-                float off = (sim.Position - target).Length();
                 PresentationApi.RepairOrphanedSocializingPosture(sim);
                 PresentationApi.LocalContext = label;
                 Reconcile.NotePlaced(id, off, label);
@@ -5814,43 +5896,71 @@ namespace SimsOnline.Presentation
             try
             {
                 Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
+                if (sim == null || sim.HasBeenDestroyed)
+                {
+                    return RouteEndPath.PlaceFailed;
+                }
+
                 if (!RootPlacementAllowed(id, sim))
                 {
                     sAttachedPlacementsLeft++;
                     return RouteEndPath.AttachmentOwnsRoot;
                 }
 
-                float off = sim != null ? (sim.Position - target).Length() : 0f;
-                if (TrackOn && sim != null && entry.TrackEligible)
+                float off = (sim.Position - target).Length();
+                if (TrackOn && entry.TrackEligible)
                 {
                     TrackNoteEnd(off, off > ClientRouteSnapDistance);
                 }
 
-                if (sim != null && off > ClientRouteSnapDistance)
+                if (off > ClientRouteSnapDistance)
                 {
-                    double defer = StopSnapDeferMs;
-                    if (!due && defer > 0.0 && entry.ServerEndBy == "stop" && off <= StopSnapDeferMost)
+                    bool hasDestSlot = !entry.Mirror && !entry.TurnOnly && entry.DestSlot != 0u && entry.DestObject != 0uL;
+                    bool onObject = PresentationApi.ServerSimOnObject(id);
+                    bool postureClip = DateTime.UtcNow - PresentationApi.StreamAnimatedUtc(id) < MirrorAnimHold;
+                    bool recentlyPostured = PresentationApi.ServerSimRecentlyPostured(id);
+                    bool serverStanding = PresentationApi.ServerSimStanding(id);
+                    bool copyStanding = sim.Posture == null || sim.Posture == sim.Standing;
+                    if (!WalkTrack.IsValidWorldPoint(target.x, target.y, target.z)
+                        || WalkTrack.ShouldSkipWalkEndSnap(off, ClientRouteSnapDistance, StreamPositionDeadband, PostureSnapDistance,
+                            hasDestSlot, onObject, postureClip, recentlyPostured, serverStanding, copyStanding))
                     {
-                        if (entry.SnapDueMs == 0L)
+                        entry.SnapDueMs = 0L;
+                        sWalkEndPostureSkips++;
+                    }
+                    else
+                    {
+                        double defer = StopSnapDeferMs;
+                        if (!due && defer > 0.0 && entry.ServerEndBy == "stop" && off <= StopSnapDeferMost)
                         {
-                            entry.SnapDueMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + (long)defer;
-                            sSnapsDeferred++;
-                            Note(id, "walk end snap waits " + ((long)defer).ToString(CultureInfo.InvariantCulture) + " ms: the server's walk was stopped "
-                                + off.ToString("F2", CultureInfo.InvariantCulture) + " m from the copy; a walk that follows starts from here");
+                            if (entry.SnapDueMs == 0L)
+                            {
+                                entry.SnapDueMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + (long)defer;
+                                sSnapsDeferred++;
+                                Note(id, "walk end snap waits " + ((long)defer).ToString(CultureInfo.InvariantCulture) + " ms: the server's walk was stopped "
+                                    + off.ToString("F2", CultureInfo.InvariantCulture) + " m from the copy; a walk that follows starts from here");
+                            }
+
+                            return RouteEndPath.SnapWaits;
                         }
 
-                        return RouteEndPath.SnapWaits;
-                    }
+                        entry.SnapDueMs = 0L;
+                        string snapContext = PresentationApi.LocalContext;
+                        try
+                        {
+                            PresentationApi.LocalContext = "walk end snap";
+                            Reconcile.NotePlaced(id, off, "walk end snap");
+                            sim.SetPosition(target);
+                        }
+                        finally
+                        {
+                            PresentationApi.LocalContext = snapContext;
+                        }
 
-                    entry.SnapDueMs = 0L;
-                    string snapContext = PresentationApi.LocalContext;
-                    PresentationApi.LocalContext = "walk end snap";
-                    Reconcile.NotePlaced(id, off, "walk end snap");
-                    sim.SetPosition(target);
-                    PresentationApi.LocalContext = snapContext;
-                    sRoutesSnaps++;
-                    CultureInfo ic = CultureInfo.InvariantCulture;
-                    sLastSnap = DateTime.UtcNow.ToString("HH:mm:ss", ic) + "/" + id.ToString(ic) + "/" + off.ToString("0.00", ic) + "m";
+                        sRoutesSnaps++;
+                        CultureInfo ic = CultureInfo.InvariantCulture;
+                        sLastSnap = DateTime.UtcNow.ToString("HH:mm:ss", ic) + "/" + id.ToString(ic) + "/" + off.ToString("0.00", ic) + "m";
+                    }
                 }
 
                 MirrorTarget pending;

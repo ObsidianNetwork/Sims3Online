@@ -592,4 +592,29 @@ internal static partial class Program
 
         return run;
     }
+
+    [Test("WalkTrack.InfinityInputsNeverHangOrPropagateNaN")]
+    private static void WalkTrackInfinityInputsNeverHangOrPropagateNaN()
+    {
+        WalkTrackBuffer buffer = TrackLine(1000, 33, 10, 0f, 0f, 0.09f, 0f);
+
+        WalkTrackStep infPos = WalkTrack.Decide(1.0, true, false, false, buffer, 1200, 100f,
+            float.PositiveInfinity, 0f, false, 0f, 0f, 0.18f, 3f);
+        Assert(infPos.Action == WalkTrackAction.NoData, "Infinity copy position produces NoData instead of NaN math.");
+
+        WalkTrackStep infLimits = WalkTrack.Decide(1.0, true, false, false, buffer, 1200, 100f,
+            0.30f, 0f, true, 0.20f, 0f, float.PositiveInfinity, float.PositiveInfinity);
+        Assert(infLimits.Action == WalkTrackAction.Move
+            && WalkTrack.IsFiniteNumber(infLimits.X) && WalkTrack.IsFiniteNumber(infLimits.Z)
+            && infLimits.Step <= WalkTrack.StepCeiling + 1e-4f,
+            "Infinity maxStep/maxGap falls back to finite bounded step.");
+
+        float ox;
+        float oz;
+        Assert(!WalkTrack.Turn(0f, 1f, float.PositiveInfinity, 0f, 33f, WalkTrack.DefaultTurnDps, out ox, out oz),
+            "Turn rejects Infinity move vector without emitting NaN.");
+        Assert(WalkTrack.TurnDegrees(float.NaN, 1f, 0f, 1f) == 0f
+            && WalkTrack.TurnDegrees(0f, 1f, float.PositiveInfinity, 1f) == 0f,
+            "TurnDegrees returns 0 on NaN or Infinity inputs.");
+    }
 }

@@ -6,17 +6,17 @@
     2
   ],
   "steps": [
-    "probe:server:scratch/ShelfBooksProbe.cs",
+    "probe:server:scenarios/probes/ShelfBooksProbe.cs",
     "sleep:2",
     "cpick:1:id:7787005372684539968 ReadSomething",
     "until:server:Jennifer:Read:45",
     "sleep:3",
-    "probe:server:scratch/ShelfNoGeneralProbe.cs",
-    "probe:2:scratch/ShelfNoGeneralProbe.cs",
+    "probe:server:scenarios/probes/ShelfNoGeneralProbe.cs",
+    "probe:2:scenarios/probes/ShelfNoGeneralProbe.cs",
     "menudiff:2:Pablo:type:Bookshelf:only=Read Something",
-    "probe:server:scratch/CancelAllProbe.cs",
+    "probe:server:scenarios/probes/CancelAllProbe.cs",
     "sleep:10",
-    "probe:server:scratch/ShelfBooksBackProbe.cs"
+    "probe:server:scenarios/probes/ShelfBooksBackProbe.cs"
   ],
   "watch": {
     "sims": [

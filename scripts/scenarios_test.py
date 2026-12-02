@@ -3720,7 +3720,7 @@ class ResetGate(unittest.TestCase):
     on another Sim, a trip still running, a bystander conversation nobody ended, a queue the reset never cleared), and
     the scenario was judged for it. One check now names it, the steps never run, and the reason is the reset's."""
 
-    NAMES = ["Gunther", "Iliana", "Jennifer", "Pablo"]  # what scratch/ConversationProbe.cs reads
+    NAMES = ["Gunther", "Iliana", "Jennifer", "Pablo"]  # what scenarios/probes/ConversationProbe.cs reads
     C1, C2 = sc.compare_client.CLIENT1, sc.compare_client.client2()
 
     @staticmethod
@@ -3733,7 +3733,7 @@ class ResetGate(unittest.TestCase):
 
     @classmethod
     def conversations(cls, held: dict[str, str]) -> str:
-        """scratch/ConversationProbe.cs's reply: Sim -> the members of the conversation it holds, none for a Sim that
+        """scenarios/probes/ConversationProbe.cs's reply: Sim -> the members of the conversation it holds, none for a Sim that
         holds nothing."""
         return cls.probe({"ok": "true", "stale": "0", "streamBuilt": "0",
                           "convs": ",".join(f"{n}:{held.get(n, 'none')}" for n in cls.NAMES)})
@@ -4054,7 +4054,7 @@ class StepVariables(unittest.TestCase):
     """A probe's var_<name>= reply field sets {name} for the later steps and checks (two-paper-refused's {paper})."""
 
     def test_reads_what_a_probe_step_printed(self):
-        text = ("[   0.4s] probe server scratch/PaperPlaceProbe.cs: ok=true;var_paper=11539349195621275120;made=True\n"
+        text = ("[   0.4s] probe server scenarios/probes/PaperPlaceProbe.cs: ok=true;var_paper=11539349195621275120;made=True\n"
                 "[   0.4s] var paper=11539349195621275120\n[   0.4s] done\n")
         self.assertEqual(sc.step_vars(text), {"paper": "11539349195621275120"})
         self.assertEqual(sc.step_vars("[   0.3s] done\n"), {})
@@ -6149,6 +6149,31 @@ class ScenarioCatalogIntegrityTests(unittest.TestCase):
         self.assertEqual(park_walk.get("start"), "langeraks")
         resolved = sc.start_spots(park_walk["start"], park_walk["household"])
         self.assertEqual(resolved["Iliana"], [1257.3, 1206.0, 0.0, 1.0])
+
+    def test_all_referenced_scenario_probes_exist_on_disk(self) -> None:
+        referenced: set[str] = {sc.CONV_PROBE, sc.CONV_END}
+        for spec_path in sorted(sc.SCENARIOS.glob("*.json")):
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            for bucket in ("steps", "after"):
+                for step in spec.get(bucket, []):
+                    if step.startswith("probe:"):
+                        parts = step.split(":", 2)
+                        self.assertEqual(len(parts), 3, f"{spec_path.name}: malformed probe step {step!r}")
+                        referenced.add(parts[2])
+                    elif step.startswith("assert:"):
+                        parts = step.split(":", 3)
+                        if len(parts) >= 3 and parts[2].startswith("probe "):
+                            tokens = parts[2].split()
+                            self.assertGreaterEqual(len(tokens), 2, f"{spec_path.name}: malformed assert probe {step!r}")
+                            referenced.add(tokens[1])
+                    for match in re.findall(r"[\w./-]+\.cs\b", step):
+                        referenced.add(match)
+
+        self.assertGreaterEqual(len(referenced), 32)
+        for rel in sorted(referenced):
+            self.assertFalse(rel.startswith("scratch/"), f"stale untracked scratch probe reference: {rel}")
+            probe_path = sc.ROOT / rel
+            self.assertTrue(probe_path.is_file(), f"referenced scenario probe does not exist on disk: {rel}")
 
 
 if __name__ == "__main__":

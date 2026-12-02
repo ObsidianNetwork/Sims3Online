@@ -331,6 +331,7 @@ namespace SimsOnlineServerHost
             catch (Exception)
             {
                 sErrors++;
+                SwallowedErrors.Note();
                 return false;
             }
         }
@@ -382,6 +383,7 @@ namespace SimsOnlineServerHost
             catch (Exception)
             {
                 sErrors++;
+                SwallowedErrors.Note();
                 return false;
             }
         }
@@ -540,9 +542,12 @@ namespace SimsOnlineServerHost
             catch (Exception)
             {
                 sErrors++;
+                SwallowedErrors.Note();
             }
-
-            sApplyingDeferred = before;
+            finally
+            {
+                sApplyingDeferred = before;
+            }
         }
 
         private static bool StillRides(string line, Track track)
@@ -555,7 +560,8 @@ namespace SimsOnlineServerHost
             catch (Exception)
             {
                 sErrors++;
-                return true;
+                SwallowedErrors.Note();
+                return false;
             }
         }
 
@@ -591,7 +597,20 @@ namespace SimsOnlineServerHost
             {
                 sScheduled = true;
                 sLastUpdateMs = NowMs;
-                Simulator.AddObject(new PlayoutTask());
+                try
+                {
+                    if (!Simulator.AddObject(new PlayoutTask()).IsValid)
+                    {
+                        sScheduled = false;
+                        sErrors++;
+                    }
+                }
+                catch (Exception)
+                {
+                    sScheduled = false;
+                    sErrors++;
+                    SwallowedErrors.Note();
+                }
             }
         }
 
@@ -757,6 +776,11 @@ namespace SimsOnlineServerHost
 
         private static void Place(ObjectGuid obj, Matrix44 transform)
         {
+            if (!Sims3.SimIFace.Objects.IsValid(obj) || !PlayoutClock.IsValidTransformPos(transform.pos.x, transform.pos.y, transform.pos.z))
+            {
+                return;
+            }
+
             BoundaryReplay.Target target = BoundaryReplay.Objects;
             if (target.Instance == null && target.Holder != null)
             {
@@ -779,9 +803,12 @@ namespace SimsOnlineServerHost
             catch (Exception)
             {
                 sErrors++;
+                SwallowedErrors.Note();
             }
-
-            SacsRecorder.LocalContext = context;
+            finally
+            {
+                SacsRecorder.LocalContext = context;
+            }
         }
 
         private static bool ParseTransform(string text, out Matrix44 transform)
@@ -856,27 +883,28 @@ namespace SimsOnlineServerHost
                 catch (Exception)
                 {
                     sErrors++;
+                    SwallowedErrors.Note();
                     keep = false;
                     try
                     {
-                        sScratch.Clear();
-                        sScratch.AddRange(sTracks.Keys);
-                        for (int i = 0; i < sScratch.Count; i++)
+                        List<Track> snapshot = new List<Track>(sTracks.Values);
+                        sTracks.Clear();
+                        for (int i = 0; i < snapshot.Count; i++)
                         {
-                            Track track;
-                            if (sTracks.TryGetValue(sScratch[i], out track))
-                            {
-                                Finish(track);
-                            }
+                            Finish(snapshot[i]);
                         }
                     }
                     catch (Exception)
                     {
-                        // Best-effort track cleanup during Simulate exception teardown before sTracks.Clear().
+                        // Best-effort track cleanup during Simulate exception teardown before dropping remaining tracks.
                         SwallowedErrors.Note();
+                        sTracks.Clear();
                     }
 
-                    sTracks.Clear();
+                    if (sTracks.Count > 0)
+                    {
+                        keep = true;
+                    }
                 }
                 finally
                 {

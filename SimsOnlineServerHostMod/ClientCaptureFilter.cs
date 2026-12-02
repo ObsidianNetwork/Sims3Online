@@ -304,11 +304,39 @@ namespace SimsOnlineServerHost
             "Singer",
             "SocialWorkerAdoption",
             "SocialWorkerChildProtection",
+            "SocialWorkerPetAdoption",
+            "SocialWorkerPetPutUp",
+            "PetAdoption",
+            "Papergirl",
             "PizzaDelivery",
             "ResortMaintenance",
             "ResortMaintenanceLow",
             "ResortMaintenanceHigh",
+            "ScienceGeek",
+            "TimeTraveler",
+            "UniversityMascot",
         };
+
+        private static string ExtractLeafTypeName(string typeName)
+        {
+            if (typeName == null || typeName.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            string clean = typeName;
+            int comma = clean.IndexOf(',');
+            if (comma >= 0)
+            {
+                clean = clean.Substring(0, comma);
+            }
+
+            clean = clean.Trim();
+            int dot = clean.LastIndexOf('.');
+            int plus = clean.LastIndexOf('+');
+            int sep = dot > plus ? dot : plus;
+            return sep >= 0 ? clean.Substring(sep + 1) : clean;
+        }
 
         /// <summary>
         /// True when <paramref name="serviceTypeName"/> is a Sims 3 world service that spawns NPCs or
@@ -321,20 +349,32 @@ namespace SimsOnlineServerHost
                 return false;
             }
 
-            if (serviceTypeName == "Sims3.Gameplay.Services.Services"
-                || serviceTypeName == "Sims3.Gameplay.Services.Service")
+            string trimmed = serviceTypeName;
+            int comma = trimmed.IndexOf(',');
+            if (comma >= 0)
+            {
+                trimmed = trimmed.Substring(0, comma);
+            }
+
+            trimmed = trimmed.Trim();
+            if (trimmed.Length == 0
+                || trimmed == "Sims3.Gameplay.Services.Services"
+                || trimmed == "Sims3.Gameplay.Services.Service"
+                || trimmed == "Services"
+                || trimmed == "Service")
             {
                 return false;
             }
 
-            if (serviceTypeName.StartsWith("Sims3.Gameplay.Services.", StringComparison.Ordinal))
+            if (trimmed.StartsWith("Sims3.Gameplay.Services.", StringComparison.Ordinal))
             {
                 return true;
             }
 
+            string leaf = ExtractLeafTypeName(trimmed);
             for (int i = 0; i < KnownServiceLeafNames.Length; i++)
             {
-                if (serviceTypeName == KnownServiceLeafNames[i])
+                if (trimmed == KnownServiceLeafNames[i] || leaf == KnownServiceLeafNames[i])
                 {
                     return true;
                 }
@@ -372,8 +412,7 @@ namespace SimsOnlineServerHost
                 return false;
             }
 
-            if (objectTypeName == "Newspaper"
-                || objectTypeName == "Sims3.Gameplay.Objects.Miscellaneous.Newspaper")
+            if (ExtractLeafTypeName(objectTypeName) == "Newspaper")
             {
                 return false;
             }

@@ -1148,7 +1148,7 @@ namespace SimsOnlineServerHost
                     return (server.OutfitRevision < 0 || server.OutfitRevision == copy.OutfitRevision)
                         && (server.AgeRevision < 0 || server.AgeRevision == copy.AgeRevision) ? 1 : 2;
                 case ReconcileField.Position:
-                    if (server.Walking || copyWalks || parented || copy.OnObject)
+                    if (server.Walking || copyWalks || parented || copy.OnObject || copy.PostureClip || copy.Seated)
                     {
                         return 0;
                     }
@@ -1166,7 +1166,7 @@ namespace SimsOnlineServerHost
                     value = F2(behind);
                     return behind <= mLimits.RouteBehindToleranceM ? 1 : 2;
                 case ReconcileField.Facing:
-                    if (server.Walking || copyWalks || parented || copy.Seated)
+                    if (server.Walking || copyWalks || parented || copy.Seated || copy.PostureClip)
                     {
                         return 0;
                     }

@@ -136,5 +136,16 @@ namespace SimsOnlineServerHost
 
             return shown;
         }
+
+        internal const float OutOfWorldCoordFloor = -10000f;
+
+        // True when a transform position is finite and inside the playable world (not the -20000 lot-transition/hidden sentinel).
+        internal static bool IsValidTransformPos(float x, float y, float z)
+        {
+            return !float.IsNaN(x) && !float.IsInfinity(x)
+                && !float.IsNaN(y) && !float.IsInfinity(y)
+                && !float.IsNaN(z) && !float.IsInfinity(z)
+                && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
+        }
     }
 }

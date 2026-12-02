@@ -12,13 +12,13 @@
   ],
   "start": "park",
   "steps": [
-    "probe:server:scratch/ConvPairProbe.cs",
+    "probe:server:scenarios/probes/ConvPairProbe.cs",
     "sleep:4",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:1:scratch/ConvHudCancelProbe.cs",
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:1:scenarios/probes/ConvHudCancelProbe.cs",
     "sleep:2",
-    "probe:1:scratch/ConversationProbe.cs",
-    "probe:server:scratch/ConversationProbe.cs"
+    "probe:1:scenarios/probes/ConversationProbe.cs",
+    "probe:server:scenarios/probes/ConversationProbe.cs"
   ],
   "watch": {
     "sims": [
@@ -28,9 +28,9 @@
     "seconds": 60
   },
   "after": [
-    "assert:client:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:Iliana[+]Jennifer,Jennifer:Iliana[+]Jennifer,",
-    "assert:server:probe scratch/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:Iliana[+]Jennifer,Jennifer:Iliana[+]Jennifer,",
-    "assert:server:probe scratch/ConvEndProbe.cs:ok\\s*=\\s*true"
+    "assert:client:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:Iliana[+]Jennifer,Jennifer:Iliana[+]Jennifer,",
+    "assert:server:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:Iliana[+]Jennifer,Jennifer:Iliana[+]Jennifer,",
+    "assert:server:probe scenarios/probes/ConvEndProbe.cs:ok\\s*=\\s*true"
   ],
   "expect": "pass"
 }

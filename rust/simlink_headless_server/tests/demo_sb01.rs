@@ -551,3 +551,90 @@ fn static_bootstrap_stepped_mode_advances_two_sims_on_pump_ticks() {
     );
     server.shutdown().unwrap();
 }
+
+#[test]
+fn static_bootstrap_public_wildcard_bind_prints_warning_and_accepts_client() {
+    let temp = TempDir::new("demo-sb01-wildcard");
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_simlink_headless_server"))
+            .current_dir(&temp.0)
+            .args([
+                "--public", "0.0.0.0:0",
+                "--admin", "127.0.0.1:0",
+                "--serve",
+                "--static-bootstrap",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(Some(line.unwrap())).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(None);
+    });
+
+    let mut saw_warning = false;
+    let mut public_addr = None;
+    let mut admin_addr = None;
+    loop {
+        let line = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("startup output")
+            .expect("binary exited before serving");
+        if line.contains("WARNING: the public client listener accepts connections from other machines") {
+            saw_warning = true;
+        }
+        if let Some(rest) = line.strip_prefix("simlink_headless_server: public listener bound to ") {
+            public_addr = Some(rest.split_whitespace().next().unwrap().to_owned());
+        }
+        if let Some(rest) = line.strip_prefix("simlink_headless_server: admin listener bound to ") {
+            admin_addr = Some(rest.split_whitespace().next().unwrap().to_owned());
+        }
+        if line.contains(": serving ") {
+            break;
+        }
+    }
+    assert!(saw_warning, "missing exposure warning for 0.0.0.0 bind");
+    let bound_public: std::net::SocketAddr = public_addr.expect("public addr").parse().unwrap();
+    assert!(bound_public.ip().is_unspecified(), "expected 0.0.0.0 bind, got {bound_public}");
+    let dial_public = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        bound_public.port(),
+    );
+    let bound_admin: std::net::SocketAddr = admin_addr.expect("admin addr").parse().unwrap();
+    assert!(bound_admin.ip().is_loopback(), "admin must remain loopback: {bound_admin}");
+
+    let mut peer = common::Peer::connect_to(dial_public);
+    assert_eq!(peer.exchange("CMD|1|RequestWorld|1|7"), "ACK|1|RequestWorld");
+    assert!(peer.exchange("CMD|2|JoinSession|2|7|616c696365|~").starts_with("ACK|2|JoinSession|"));
+    assert_eq!(
+        peer.exchange(&format!("CMD|3|ClaimSim|3|7|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|3|ClaimSim|{DEFAULT_ACTOR_ALICE}")
+    );
+    let walk = peer.exchange(&format!("CMD|4|NavigateAStar|4|7|{DEFAULT_ACTOR_ALICE}|5|0"));
+    assert!(walk.starts_with("ACK|4|NavigateAStar|legs=10|"), "{walk}");
+    let state = admin_query(bound_admin, "FRONT_DOOR_STATE");
+    assert!(state.contains("joins_completed=1"), "{state}");
+    assert!(state.contains("plans_served=1"), "{state}");
+    assert!(state.contains("tick_drops_during_join=0"), "{state}");
+    assert!(state.contains("native_oracle_owned=0"), "{state}");
+
+    child.0.stdin.take().unwrap().write_all(b"QUIT\n").unwrap();
+    while rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("stdout EOF after QUIT")
+        .is_some()
+    {}
+    reader.join().unwrap();
+    assert!(child.0.wait().unwrap().success());
+    assert_eq!(count_simnav_files(&temp.0), 0);
+}

@@ -81,14 +81,19 @@ namespace SimsOnline.Presentation
                     }
 
                     string fullName = service.GetType().FullName;
-                    if (!ClientWorldServicePolicy.ShouldSuppressWorldService(true, true, fullName))
+                    string typeName = (fullName != null && fullName.Length > 0) ? fullName : service.GetType().Name;
+                    if (!ClientWorldServicePolicy.ShouldSuppressWorldService(true, true, typeName))
                     {
                         continue;
                     }
 
                     try
                     {
-                        AlarmManager.Global.OnDispose(service);
+                        if (AlarmManager.Global != null)
+                        {
+                            AlarmManager.Global.OnDispose(service);
+                        }
+
                         Services.Remove(service);
                         suppressedHere++;
                         sSuppressedCount++;

@@ -317,6 +317,109 @@ namespace SimsOnline.Presentation
         // anyway (the walk's end places what is left).
         public const float EndTolerance = 0.02f;
         public const float DefaultDrainGraceMs = 1000f;
+        public const float OutOfWorldCoordFloor = -10000f;
+        public const long MaxStartLeadMs = 5000L;
+        public const int MaxStartLeadLoops = 300;
+        public const int MaxPendingRoutePasses = 32;
+
+        public static bool IsFiniteNumber(float value)
+        {
+            return !float.IsNaN(value) && !float.IsInfinity(value);
+        }
+
+        public static bool IsValidWorldPoint(float x, float y, float z)
+        {
+            return IsFiniteNumber(x) && IsFiniteNumber(y) && IsFiniteNumber(z)
+                && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
+        }
+
+        // True when a walk-end snap would disturb a chair/object posture transition or emit a sub-deadband slot jump.
+        public static bool ShouldSkipWalkEndSnap(float off, float snapDistance, float deadband, float postureSnapDistance,
+            bool hasDestSlot, bool onObject, bool postureClip, bool recentlyPostured, bool serverStanding, bool copyStanding)
+        {
+            if (!IsFiniteNumber(off) || off <= snapDistance)
+            {
+                return true;
+            }
+
+            if (onObject && off <= postureSnapDistance)
+            {
+                return true;
+            }
+
+            if (postureClip || (!serverStanding && recentlyPostured))
+            {
+                return true;
+            }
+
+            if (!copyStanding && off <= postureSnapDistance)
+            {
+                return true;
+            }
+
+            return hasDestSlot && off <= deadband;
+        }
+
+        // True when a non-walk reconcile placement would emit a sub-deadband jump or snap mid-posture/chair clip.
+        public static bool ShouldSkipReconcilePlace(float off, float deadband, float postureSnapDistance,
+            bool onObject, bool postureClip, bool recentlyPostured, bool serverStanding, bool copyStanding)
+        {
+            if (!IsFiniteNumber(off) || off <= deadband)
+            {
+                return true;
+            }
+
+            if (onObject && off <= postureSnapDistance)
+            {
+                return true;
+            }
+
+            if (postureClip || (!serverStanding && recentlyPostured))
+            {
+                return true;
+            }
+
+            return !copyStanding && off <= postureSnapDistance;
+        }
+
+        // True when SettleMirror should not snap root position (e.g. copy still seated/postured within postureSnapDistance).
+        public static bool ShouldSkipSettlePlace(float off, float postureSnapDistance,
+            bool onObject, bool postureClip, bool recentlyPostured, bool serverStanding, bool copyStanding)
+        {
+            if (!IsFiniteNumber(off))
+            {
+                return true;
+            }
+
+            if (onObject && off <= postureSnapDistance)
+            {
+                return true;
+            }
+
+            if (postureClip || (!serverStanding && recentlyPostured))
+            {
+                return true;
+            }
+
+            return !copyStanding && off <= postureSnapDistance;
+        }
+
+        // Bounds the start-lead sleep loop on the simulator thread so clock skew or huge tunables cannot spin unboundedly.
+        public static bool ShouldContinueLeadWait(long elapsedSinceReceivedMs, long startLeadMs, long waitedMs, int loops)
+        {
+            if (startLeadMs <= 0L || loops >= MaxStartLeadLoops)
+            {
+                return false;
+            }
+
+            long cap = startLeadMs > MaxStartLeadMs ? MaxStartLeadMs : startLeadMs;
+            if (waitedMs < 0L || waitedMs >= cap)
+            {
+                return false;
+            }
+
+            return elapsedSinceReceivedMs >= 0L && elapsedSinceReceivedMs < cap;
+        }
 
         public static bool On(double tunable)
         {
@@ -383,7 +486,7 @@ namespace SimsOnline.Presentation
             result.X = tx;
             result.Z = tz;
             result.Error = error;
-            float gap = float.IsNaN(maxGap) || maxGap <= 0f ? DefaultMaxGap : maxGap;
+            float gap = float.IsNaN(maxGap) || float.IsInfinity(maxGap) || maxGap <= 0f ? DefaultMaxGap : maxGap;
             if (Math.Min(error, Distance(tx, tz, fromX, fromZ)) > gap)
             {
                 result.Action = WalkTrackAction.GiveUp;
@@ -396,7 +499,7 @@ namespace SimsOnline.Presentation
                 return result;
             }
 
-            float limit = float.IsNaN(maxStep) || maxStep <= 0f ? DefaultMaxStep : Math.Min(maxStep, StepCeiling);
+            float limit = float.IsNaN(maxStep) || float.IsInfinity(maxStep) || maxStep <= 0f ? DefaultMaxStep : Math.Min(maxStep, StepCeiling);
             float wx = tx - fromX;
             float wz = tz - fromZ;
             float want = (float)Math.Sqrt(wx * wx + wz * wz);
@@ -425,7 +528,7 @@ namespace SimsOnline.Presentation
             outZ = fz;
             float move = (float)Math.Sqrt(moveX * moveX + moveZ * moveZ);
             float len = (float)Math.Sqrt(fx * fx + fz * fz);
-            if (float.IsNaN(move) || move < TurnFloor || float.IsNaN(len) || len < 0.1f)
+            if (!IsFiniteNumber(move) || move < TurnFloor || !IsFiniteNumber(len) || len < 0.1f)
             {
                 return false;
             }
@@ -454,6 +557,11 @@ namespace SimsOnline.Presentation
         // The degrees between two facings (0..180).
         public static float TurnDegrees(float ax, float az, float bx, float bz)
         {
+            if (!IsFiniteNumber(ax) || !IsFiniteNumber(az) || !IsFiniteNumber(bx) || !IsFiniteNumber(bz))
+            {
+                return 0f;
+            }
+
             double d = Math.Atan2(bx, bz) - Math.Atan2(ax, az);
             while (d > Math.PI) d -= 2.0 * Math.PI;
             while (d < -Math.PI) d += 2.0 * Math.PI;

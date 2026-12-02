@@ -313,7 +313,7 @@ def step_vars(text: str) -> dict[str, str]:
 
 def expand(step: str, variables: dict[str, str]) -> str:
     """A step or check with {name} replaced by a variable an earlier step set; an unknown {name} stays as written.
-    For an id that changes per boot: probe:server:scratch/PaperPlaceProbe.cs prints var paper=..., then id:{paper}."""
+    For an id that changes per boot: probe:server:scenarios/probes/PaperPlaceProbe.cs prints var paper=..., then id:{paper}."""
     return re.sub(r"\{(\w+)\}", lambda m: variables.get(m[1], m[0]), step)
 
 
@@ -591,7 +591,7 @@ def select_server_sim(name: str = SERVER_SELECTED) -> str:
     return f"server selected: {name} ({lines[-1] if lines else 'exit ' + str(code)})"
 
 
-CONV_PROBE, CONV_END = "scratch/ConversationProbe.cs", "scratch/ConvEndProbe.cs"
+CONV_PROBE, CONV_END = "scenarios/probes/ConversationProbe.cs", "scenarios/probes/ConvEndProbe.cs"
 CONV_WAIT_S = 3.0  # how long the gate waits for a client's copy to leave when the server's Sim does
 STAND_TRIES = 2  # times the gate asks a Sim off its seat, bed or car, waiting for each ask
 # A Sim still on a trip, by the name of the interaction or posture that keeps it there: the trip outlives the scenario
@@ -600,7 +600,7 @@ TRIP = re.compile(r"(?:vehicle|carnpc|\bcar\b|driv|taxi)", re.IGNORECASE)
 
 
 def probe_reply(endpoint: str, path: str, timeout: int = 90) -> dict[str, str]:
-    """One scratch probe's reply as fields: bridgectl probe prints the probe's own ';'-delimited header one
+    """One probe's reply as fields: bridgectl probe prints the probe's own ';'-delimited header one
     '  key = value' line after 'loaded='; {} when the game does not answer."""
     _, text = python("scripts/bridgectl.py", "--timeout", str(timeout), "--endpoint", endpoint, "probe", path,
                      timeout=timeout + 30)
@@ -678,7 +678,7 @@ def left_behind(name: str, fields: dict[str, str]) -> str:
 
 
 def conversations_on(endpoint: str) -> dict[str, str]:
-    """Who holds what conversation on that game (scratch/ConversationProbe.cs): Sim first name -> its conversation's
+    """Who holds what conversation on that game (scenarios/probes/ConversationProbe.cs): Sim first name -> its conversation's
     members joined with +, or none; {} when the game does not answer. The probe reads four Sims (Gunther, Iliana,
     Jennifer, Pablo), today every Sim a scenario's household or players names."""
     out: dict[str, str] = {}
@@ -695,7 +695,7 @@ def held_conversations(convs: dict[str, str]) -> dict[str, str]:
 
 
 def end_conversations() -> str:
-    """Everyone of the four leaves any conversation (scratch/ConvEndProbe.cs, the server-side driver the conversation
+    """Everyone of the four leaves any conversation (scenarios/probes/ConvEndProbe.cs, the server-side driver the conversation
     scenarios use); the clients' copies follow when the server's Sims do. Its reply as one log line: it wants all four
     Sims in the world, so an err there is said, not a failure of this check."""
     reply = probe_reply(SERVER, CONV_END, timeout=60)

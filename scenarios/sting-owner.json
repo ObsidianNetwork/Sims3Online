@@ -1,12 +1,12 @@
 {
   "name": "sting-owner",
-  "summary": "A career sting for Jennifer through the game's own Sim.ShowTNSAndPlayStingIfSelectable (scratch/StingProbe.cs): only her player (client 1) plays it, as a remote dialog of kind Sting; player 2 does not",
+  "summary": "A career sting for Jennifer through the game's own Sim.ShowTNSAndPlayStingIfSelectable (scenarios/probes/StingProbe.cs): only her player (client 1) plays it, as a remote dialog of kind Sting; player 2 does not",
   "clients": [
     1,
     2
   ],
   "steps": [
-    "probe:server:scratch/StingProbe.cs",
+    "probe:server:scenarios/probes/StingProbe.cs",
     "sleep:4"
   ],
   "after": [

@@ -265,6 +265,7 @@ namespace SimsOnlineServerHost
             }
             catch (Exception)
             {
+                SwallowedErrors.Note();
                 return 0L;
             }
         }
@@ -375,6 +376,7 @@ namespace SimsOnlineServerHost
             }
             catch (Exception)
             {
+                SwallowedErrors.Note();
                 gcCount = -1;
             }
 

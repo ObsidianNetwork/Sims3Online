@@ -109,8 +109,54 @@ internal static partial class Program
             && modFile.Contains("Services.Remove(service);", StringComparison.Ordinal),
             "WorldServiceSuppression.cs must suppress Services.AllServices via AlarmManager.Global.OnDispose + Services.Remove.");
 
+        Assert(modFile.Contains("if (AlarmManager.Global != null)", StringComparison.Ordinal),
+            "WorldServiceSuppression.cs must guard AlarmManager.Global before OnDispose so Services.Remove still runs during teardown.");
+
         Assert(!modFile.Contains("EndService", StringComparison.Ordinal)
             && !modFile.Contains("Service.Destroy", StringComparison.Ordinal),
             "WorldServiceSuppression.cs must not call EndService or Service.Destroy (would tear down streamed server NPCs).");
+    }
+
+    [Test("WorldServiceSuppression.ParkAndQualifiedServiceNamesMatchPolicy")]
+    private static void WorldServiceSuppressionParkAndQualifiedServiceNamesMatchPolicy()
+    {
+        string[] parkAndQualifiedServices =
+        {
+            "Sims3.Gameplay.Services.FakeMetaAutonomy",
+            "Sims3.Gameplay.Services.BartenderService",
+            "Sims3.Gameplay.Services.DJ",
+            "Sims3.Gameplay.Services.PerformanceArtist",
+            "Sims3.Gameplay.Services.Magician",
+            "Sims3.Gameplay.Services.Singer",
+            "Sims3.Gameplay.Services.NewspaperDelivery, Sims3GameplaySystems",
+            "Sims3.Gameplay.Roles.BartenderService",
+            "OuterContainer+NewspaperDelivery",
+        };
+
+        foreach (string svc in parkAndQualifiedServices)
+        {
+            Assert(ClientWorldServicePolicy.ShouldSuppressWorldService(true, true, svc),
+                $"Client presenter session must suppress park/qualified world service {svc}.");
+            Assert(!ClientWorldServicePolicy.ShouldSuppressWorldService(false, false, svc),
+                $"Server session must keep park/qualified world service {svc} enabled.");
+        }
+
+        Assert(!ClientWorldServicePolicy.IsSuppressibleWorldService(null!),
+            "Null service type name must not be flagged.");
+        Assert(!ClientWorldServicePolicy.IsSuppressibleWorldService(string.Empty),
+            "Empty service type name must not be flagged.");
+        Assert(!ClientWorldServicePolicy.IsSuppressibleWorldService("Services"),
+            "Leaf Services container name must not be suppressed.");
+        Assert(!ClientWorldServicePolicy.IsSuppressibleWorldService("Service"),
+            "Base Service type name must not be suppressed.");
+        Assert(!ClientWorldServicePolicy.IsSuppressibleWorldService("Sims3.Gameplay.Services.Service, Sims3GameplaySystems"),
+            "Assembly-qualified base Service type must not be suppressed.");
+
+        Assert(!ClientWorldServicePolicy.ShouldAllowLocalObjectSpawn(true, false, false, "Sims3.Gameplay.Objects.Miscellaneous.Newspaper, Sims3GameplayObjects"),
+            "Assembly-qualified Newspaper spawn must be blocked on client outside server apply.");
+        Assert(ClientWorldServicePolicy.ShouldAllowLocalObjectSpawn(true, false, false, "ChairDining"),
+            "Ordinary non-service furniture outside world-service context remains allowed.");
+        Assert(!ClientWorldServicePolicy.ShouldAllowLocalObjectSpawn(true, false, true, "ChairDining"),
+            "Any local object spawn originating from a world service must be blocked on client.");
     }
 }

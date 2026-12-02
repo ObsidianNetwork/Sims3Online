@@ -93,6 +93,7 @@ class DemoHeadlessWalkTests(unittest.TestCase):
 
     def test_lan_endpoint_parsing_resolution_and_hints(self) -> None:
         self.assertEqual(parse_host_port("0.0.0.0:34019"), ("0.0.0.0", 34019))
+        self.assertEqual(parse_host_port("[::]:34019"), ("::", 34019))
         self.assertEqual(parse_connect_target("192.168.1.50"), ("192.168.1.50", None))
         self.assertEqual(parse_connect_target("192.168.1.50:34019"), ("192.168.1.50", 34019))
         self.assertEqual(resolve_connect_endpoint(("0.0.0.0", 34019), "192.168.1.50"), ("192.168.1.50", 34019))
@@ -159,6 +160,52 @@ class DemoHeadlessWalkTests(unittest.TestCase):
         self.assertTrue(payload["passed"])
         self.assertEqual(payload["clients"], 0)
         self.assertTrue(payload["status_report"]["passed"])
+
+    def test_remote_attach_defaults_port_and_extracts_status_metrics(self) -> None:
+        fake_walk = {
+            "world_folder": "StaticBootstrap.sims3",
+            "walk1_rt": "Rt|5|1001|10|9710f6902a4af75c|10500",
+            "walk1_legs": 10,
+            "walk1_door_legs": 2,
+            "walk2_rt": "Rt|6|1001|10|57f83f83315b6fe8|10500",
+            "walk2_first_cm": [900, 0, 100],
+            "walk2_last_cm": [100, 0, 100],
+            "walk2_pose_ack": "ACK|7|QuerySimPose|1001|1000|0|1000|100|0|0|active=0",
+            "unsupported_refusal": "ERR|8|StaticBootstrapUnsupported|QueueInteraction|",
+        }
+        fake_status = {
+            "passed": True,
+            "reachable": True,
+            "admin_endpoint": "127.0.0.1:34029",
+            "clients": [],
+            "metrics": {
+                "joins_completed": "2",
+                "tick_drops_during_join": "0",
+                "navigate_requests": "2",
+                "plans_served": "2",
+                "native_oracle_owned": "0",
+            },
+            "presentation": "p1=Rt:2/Vp:20",
+        }
+        with (
+            patch.object(demo_module, "_verify_client_sessions", return_value=fake_walk) as verify,
+            patch.object(demo_module, "query_status", return_value=fake_status) as status,
+            patch.object(demo_module, "find_or_build_binary") as build,
+        ):
+            summary = demo_module.run_demo(
+                connect_host="192.168.0.250",
+                admin="127.0.0.1:34029",
+                clients=2,
+                include_status=True,
+            )
+        build.assert_not_called()
+        verify.assert_called_once_with(("192.168.0.250", demo_module.DEFAULT_PUBLIC_PORT), 2, 15.0)
+        status.assert_called_once_with("127.0.0.1", 34029, timeout=15.0)
+        self.assertTrue(summary["passed"])
+        self.assertEqual(summary["mode"], "static-bootstrap-remote")
+        self.assertEqual(summary["simnav_files_written"], 0)
+        self.assertEqual(summary["join_drops"], 0)
+        self.assertEqual(summary["plans_served"], 2)
 
     def test_offline_self_test_end_to_end(self) -> None:
         self.assertEqual(main(["--offline-self-test"]), 0)
