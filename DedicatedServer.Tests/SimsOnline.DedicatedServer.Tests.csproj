@@ -157,6 +157,7 @@
     <Compile Include="..\SimsOnlineServerHostMod\WorldRecorder.cs" Link="Linked\WorldRecorder.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\RouteRecorder.cs" Link="Linked\RouteRecorder.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\GoHereElevation.cs" Link="Linked\GoHereElevation.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\BoundaryState.cs" Link="Linked\BoundaryState.cs" />
   </ItemGroup>
   <!-- P5.6: MirrorCoordinator.cs needs SimsOnline.Client namespace; the test project already references
        SimsOnline.DedicatedServer which provides MirrorEngine, IMirrorHost, Protocol types. -->

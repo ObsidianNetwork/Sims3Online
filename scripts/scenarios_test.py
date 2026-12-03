@@ -3372,9 +3372,14 @@ class PausedStack(unittest.TestCase):
         self.calls: list[list[str]] = []
         self.reads: list[str] = []
         ticks = iter(server_ticks)
+        resumed = [False]
 
         def fake_state(endpoint: str) -> dict | None:
             self.reads.append(endpoint)
+            if hang:
+                return states.get(endpoint)
+            if resumed[0]:
+                return dict(self.RUNNING, tick=next(ticks, "200") if endpoint == sc.SERVER else "100")
             if endpoint == sc.SERVER and self.reads.count(sc.SERVER) > 1:
                 tick = next(ticks)
                 return None if tick is None else dict(states[endpoint] or {}, tick=tick)
@@ -3384,7 +3389,10 @@ class PausedStack(unittest.TestCase):
             self.calls.append(list(args))
             if hang and args[0] == "scripts/simctl.py":
                 raise subprocess.TimeoutExpired([sys.executable, *args], kwargs.get("timeout"))
-            return 0, "game speed set: Normal\n" if args[0] == "scripts/simctl.py" else ""
+            if args[0] == "scripts/simctl.py":
+                resumed[0] = True
+                return 0, "game speed set: Normal\n"
+            return 0, ""
 
         return fake_state, fake_python
 
@@ -3460,11 +3468,47 @@ class PausedStack(unittest.TestCase):
     def test_a_simctl_that_never_answers_is_recorded_and_the_scenario_goes_on(self) -> None:
         record, body, reset = self.run_one({sc.SERVER: self.PAUSED, self.C1: self.PAUSED, self.C2: self.RUNNING}, [],
                                            hang=True)
-        self.assertEqual(record["paused"], "stack was paused (server Pause/Pause, client 1 Pause/Pause: "
-                                           "commanded/observed); resume failed: simctl: no answer")
+        expected = ("stack was paused (server Pause/Pause, client 1 Pause/Pause: "
+                    "commanded/observed); resume failed: simctl: no answer")
+        self.assertEqual(record["paused"], f"{expected}; {expected}")
         reset.assert_called_once()  # the reset and the steps still ran
         self.assertIn("## step sleep:1", "\n".join(record["log"]))
         self.assertEqual(body.count("Before the reset (report only): " + record["paused"]), 1, body)
+
+    def test_post_reset_resumes_a_stack_left_paused_by_reset(self) -> None:
+        states = {sc.SERVER: dict(self.RUNNING), self.C1: dict(self.RUNNING), self.C2: dict(self.RUNNING)}
+        fake_state, fake_python = self.fakes(states, ["100", "140"])
+        calls_seen: list[str] = []
+
+        def fake_reset(*args, **kwargs) -> str:
+            calls_seen.append("reset")
+            states[sc.SERVER] = dict(self.PAUSED)
+            states[self.C1] = dict(self.PAUSED)
+            return ""
+
+        spec = {"name": "park-walk", "summary": "", "steps": ["sleep:1"], "expect": "pass"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "diag_state", fake_state), \
+                mock.patch.object(sc, "python", fake_python), mock.patch.object(sc, "EXTRA_CLIENTS", []), \
+                mock.patch.object(sc, "CLIENT", self.C1), mock.patch.object(sc, "reset", side_effect=fake_reset), \
+                mock.patch.object(sc.time, "sleep"), mock.patch.object(sc, "quick_step", return_value=(0, "")), \
+                mock.patch.object(sc, "note_stream"), mock.patch.object(sc, "WATCHED", []):
+            record = sc.run_scenario(spec, Path(folder))
+        self.assertEqual(calls_seen, ["reset"])
+        self.assertEqual([c for c in self.calls if c[0] == "scripts/simctl.py"], [self.SIMCTL])
+        self.assertTrue(record["paused"].startswith("stack was paused (server Pause/Pause, client 1 Pause/Pause"))
+        self.assertTrue(record["paused"].endswith("server tick 100 -> 140"))
+        self.assertIn("## speed (post-reset)\n" + record["paused"], record["log"])
+
+    def test_post_reset_leaves_paused_scenario_alone(self) -> None:
+        spec = {"name": "paused-case", "summary": "", "speed": "Pause", "steps": ["sleep:1"], "expect": "pass"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "resume_paused", return_value="") as resume, \
+                mock.patch.object(sc, "reset", return_value=""), mock.patch.object(sc, "reset_check", return_value=([], [])), \
+                mock.patch.object(sc, "quick_step", return_value=(0, "")), mock.patch.object(sc, "note_stream"), \
+                mock.patch.object(sc, "WATCHED", []), mock.patch.object(sc, "EXTRA_CLIENTS", []), \
+                mock.patch.object(sc, "CLIENT", self.C1):
+            sc.run_scenario(spec, Path(folder))
+        # Pre-reset calls resume_paused once (which returns "" immediately for Pause); post-reset skips it when asks_for_pause is True.
+        resume.assert_called_once()
 
     def test_health_calls_a_paused_stack_up_with_a_speed_note(self) -> None:
         out = io.StringIO()

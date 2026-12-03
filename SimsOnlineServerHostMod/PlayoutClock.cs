@@ -137,6 +137,14 @@ namespace SimsOnlineServerHost
             return shown;
         }
 
+        internal const double VehicleCatchUpRate = 1.5;
+        internal const double VehicleCatchUpBufferExtraMs = 100.0;
+        internal const double VehicleMaxYawDegPer33Ms = 28.0;
+        internal const double VehicleYawTickMs = 33.0;
+        internal const double VehicleMaxYawStepCapDeg = 42.0;
+        internal const double VehicleDryCoastMaxMs = 120.0;
+        internal const double VehicleMaxSpeedMps = 60.0;
+
         internal const float OutOfWorldCoordFloor = -10000f;
 
         // True when a transform position is finite and inside the playable world (not the -20000 lot-transition/hidden sentinel).
@@ -146,6 +154,167 @@ namespace SimsOnlineServerHost
                 && !float.IsNaN(y) && !float.IsInfinity(y)
                 && !float.IsNaN(z) && !float.IsInfinity(z)
                 && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
+        }
+
+        // Only engage vehicle catch-up when queued buffer depth exceeds holdMs + 100 ms so vehicle tracks never drain to dry mid-route.
+        internal static double VehicleShownRate(double bufferDepthMs, double holdMs, double catchUpRate)
+        {
+            if (catchUpRate < 1.0)
+            {
+                return catchUpRate;
+            }
+
+            return bufferDepthMs > holdMs + VehicleCatchUpBufferExtraMs
+                ? (catchUpRate < VehicleCatchUpRate ? catchUpRate : VehicleCatchUpRate)
+                : 1.0;
+        }
+
+        internal static long VehicleShown(
+            long shownMs,
+            long fromMs,
+            long nowMs,
+            double holdMs,
+            double dtMs,
+            double catchUpRate,
+            double bufferDepthMs,
+            int queueCount,
+            out int how)
+        {
+            double effectiveRate = VehicleShownRate(bufferDepthMs, holdMs, catchUpRate);
+            long shown = Shown(shownMs, fromMs, nowMs, holdMs, dtMs, effectiveRate, out how);
+            if (how == LimitJump && queueCount > 0 && shownMs != 0L)
+            {
+                long target = nowMs - (long)holdMs;
+                long from = shownMs < fromMs ? fromMs : shownMs;
+                long stepped = from + (long)(dtMs * effectiveRate) + 1L;
+                if (stepped < target)
+                {
+                    shown = stepped;
+                    how = Limited;
+                }
+            }
+
+            return shown;
+        }
+
+        internal static double VehicleYawMaxStepDegrees(double dtMs)
+        {
+            if (dtMs <= 0.0 || double.IsNaN(dtMs) || double.IsInfinity(dtMs))
+            {
+                return 0.0;
+            }
+
+            double scaled = VehicleMaxYawDegPer33Ms * (dtMs / VehicleYawTickMs);
+            return scaled > VehicleMaxYawStepCapDeg ? VehicleMaxYawStepCapDeg : scaled;
+        }
+
+        // Clamps vehicle planar (XZ) yaw step to <= 28 deg per 33 ms tick (scaled with dtMs, capped < 45 deg per step).
+        internal static bool StepVehiclePlanarYaw(
+            float curFx, float curFz,
+            float targetFx, float targetFz,
+            double dtMs,
+            out float outFx, out float outFz)
+        {
+            double maxStepDeg = VehicleYawMaxStepDegrees(dtMs);
+            if (maxStepDeg <= 0.0)
+            {
+                if (VehicleTravel.NormalizeHeading(curFx, curFz, out outFx, out outFz))
+                {
+                    return false;
+                }
+
+                outFx = targetFx;
+                outFz = targetFz;
+                return true;
+            }
+
+            return SettlePolicy.StepPlanarFacing(curFx, curFz, targetFx, targetFz, maxStepDeg, out outFx, out outFz);
+        }
+
+        internal static bool ComputeVehicleVelocity(
+            float prevX, float prevZ, long prevMs,
+            float nextX, float nextZ, long nextMs,
+            out float velX, out float velZ)
+        {
+            velX = 0f;
+            velZ = 0f;
+            if (!IsValidTransformPos(prevX, 0f, prevZ) || !IsValidTransformPos(nextX, 0f, nextZ))
+            {
+                return false;
+            }
+
+            long spanMs = nextMs - prevMs;
+            if (spanMs < 5L || spanMs > 500L)
+            {
+                return false;
+            }
+
+            double dtSec = spanMs / 1000.0;
+            double vx = (nextX - prevX) / dtSec;
+            double vz = (nextZ - prevZ) / dtSec;
+            double speed = Math.Sqrt(vx * vx + vz * vz);
+            if (double.IsNaN(speed) || double.IsInfinity(speed) || speed < 0.1 || speed > VehicleMaxSpeedMps)
+            {
+                return false;
+            }
+
+            velX = (float)vx;
+            velZ = (float)vz;
+            return true;
+        }
+
+        // Advances planar position during a brief dry tick (<= 120 ms) along a linearly decaying velocity vector.
+        internal static bool StepVehicleDryCoast(
+            float curX, float curZ,
+            float velX, float velZ,
+            double elapsedDryMs,
+            double dtMs,
+            out float nextX, out float nextZ)
+        {
+            nextX = curX;
+            nextZ = curZ;
+            if (dtMs <= 0.0 || double.IsNaN(dtMs) || double.IsInfinity(dtMs)
+                || elapsedDryMs < 0.0 || elapsedDryMs >= VehicleDryCoastMaxMs)
+            {
+                return false;
+            }
+
+            double speedSq = (double)velX * velX + (double)velZ * velZ;
+            if (double.IsNaN(speedSq) || double.IsInfinity(speedSq) || speedSq < 0.01)
+            {
+                return false;
+            }
+
+            double endMs = elapsedDryMs + dtMs;
+            if (endMs > VehicleDryCoastMaxMs)
+            {
+                endMs = VehicleDryCoastMaxMs;
+            }
+
+            double stepMs = endMs - elapsedDryMs;
+            if (stepMs <= 0.0)
+            {
+                return false;
+            }
+
+            double midMs = 0.5 * (elapsedDryMs + endMs);
+            double damp = 1.0 - midMs / VehicleDryCoastMaxMs;
+            if (damp <= 0.0)
+            {
+                return false;
+            }
+
+            double stepSec = (stepMs / 1000.0) * damp;
+            double nx = curX + velX * stepSec;
+            double nz = curZ + velZ * stepSec;
+            if (!IsValidTransformPos((float)nx, 0f, (float)nz))
+            {
+                return false;
+            }
+
+            nextX = (float)nx;
+            nextZ = (float)nz;
+            return true;
         }
     }
 }

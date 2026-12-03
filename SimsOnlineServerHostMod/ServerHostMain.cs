@@ -7265,7 +7265,7 @@ namespace SimsOnlineServerHost
             }
 
             sLastPropPollTick = sBridgeProbeTicks;
-            bool resendHands = ++sHandResendCounter >= 10;
+            bool resendHands = ++sHandResendCounter >= 3;
             if (resendHands)
             {
                 sHandResendCounter = 0;
@@ -8474,7 +8474,10 @@ namespace SimsOnlineServerHost
             }
 
             sHandStates[id] = text;
-            SacsRecorder.RingLine("Hd|" + id.ToString(CultureInfo.InvariantCulture) + text);
+            string key = "Hd|" + id.ToString(CultureInfo.InvariantCulture);
+            string line = key + text;
+            BoundaryState.Remember(key, line, true);
+            SacsRecorder.RingLine(line);
         }
 
         // queue mirror (docs/engine/input-forwarding.md). Server: a streamed Sim's interaction queue,

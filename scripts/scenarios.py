@@ -2723,6 +2723,12 @@ def run_scenario(spec: dict, out: Path) -> dict:
     if card55_mode and record.get("start"):
         record["start"] = [scrub(s) for s in record["start"]]
     record["log"].append("## reset\n" + scrub(reset_log))
+    if not asks_for_pause(spec):
+        post_paused = resume_paused(spec, list(endpoints.values()))
+        if post_paused:
+            note = scrub(post_paused)
+            record["paused"] = f"{record['paused']}; {note}" if record.get("paused") else note
+            record["log"].append("## speed (post-reset)\n" + note)
     problems, gate = reset_check(household, players, list(endpoints.values()))
     record["log"].append("## reset check\n" + scrub("\n".join(gate)))
     if uses_notices(spec):

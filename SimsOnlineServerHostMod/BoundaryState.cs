@@ -62,6 +62,249 @@ namespace SimsOnlineServerHost
         }
     }
 
+    // PURE C#2 bounded key/order state store for BoundaryState (linked into DedicatedServer.Tests).
+    internal sealed class BoundaryStateStore
+    {
+        internal const int DefaultCapacity = 16384;
+
+        private readonly int mCapacity;
+        private readonly LinkedList<KeyValuePair<string, string>> mOrder = new LinkedList<KeyValuePair<string, string>>();
+        private readonly Dictionary<string, LinkedListNode<KeyValuePair<string, string>>> mByKey =
+            new Dictionary<string, LinkedListNode<KeyValuePair<string, string>>>();
+        private readonly Dictionary<string, string> mLastLine = new Dictionary<string, string>();
+        internal long Remembered;
+        internal long Repeats;
+        internal long Swept;
+
+        internal BoundaryStateStore() : this(DefaultCapacity)
+        {
+        }
+
+        internal BoundaryStateStore(int capacity)
+        {
+            mCapacity = capacity > 0 ? capacity : DefaultCapacity;
+        }
+
+        internal int Count
+        {
+            get { return mOrder.Count; }
+        }
+
+        internal bool Repeat(string line, bool canSkip)
+        {
+            int a = line.IndexOf('|');
+            int b = a < 0 ? -1 : line.IndexOf('|', a + 1);
+            if (b < 0)
+            {
+                return false;
+            }
+
+            string obj = line.Substring(a + 1, b - a - 1);
+            string last;
+            if (canSkip && mLastLine.TryGetValue(obj, out last) && string.Equals(last, line, StringComparison.Ordinal))
+            {
+                Repeats++;
+                return true;
+            }
+
+            if (mLastLine.Count >= mCapacity * 4)
+            {
+                mLastLine.Clear();
+            }
+
+            mLastLine[obj] = line;
+            return false;
+        }
+
+        internal void Remember(string line, int keyFields)
+        {
+            Remember(line, keyFields, false);
+        }
+
+        internal void Remember(string line, int keyFields, bool updateInPlace)
+        {
+            RememberKey(KeyOf(line, keyFields), line, updateInPlace, null);
+        }
+
+        internal void RememberKey(string key, string line, bool updateInPlace, Predicate<ulong> isValidObject)
+        {
+            LinkedListNode<KeyValuePair<string, string>> node;
+            if (mByKey.TryGetValue(key, out node) && node != null)
+            {
+                if (updateInPlace)
+                {
+                    node.Value = new KeyValuePair<string, string>(key, line);
+                    Remembered++;
+                    return;
+                }
+
+                mOrder.Remove(node);
+            }
+
+            if (mOrder.Count >= mCapacity && SweepDead(isValidObject) < mCapacity / 8)
+            {
+                while (mOrder.Count >= mCapacity - mCapacity / 8)
+                {
+                    LinkedListNode<KeyValuePair<string, string>> first = mOrder.First;
+                    if (first == null)
+                    {
+                        break;
+                    }
+
+                    mByKey.Remove(first.Value.Key);
+                    mOrder.RemoveFirst();
+                }
+            }
+
+            mByKey[key] = mOrder.AddLast(new KeyValuePair<string, string>(key, line));
+            Remembered++;
+        }
+
+        internal int SweepDead(Predicate<ulong> isValidObject)
+        {
+            Dictionary<string, bool> alive = new Dictionary<string, bool>();
+            List<LinkedListNode<KeyValuePair<string, string>>> gone = new List<LinkedListNode<KeyValuePair<string, string>>>();
+            for (LinkedListNode<KeyValuePair<string, string>> node = mOrder.First; node != null; node = node.Next)
+            {
+                string key = node.Value.Key;
+                if (key.StartsWith("En|0|", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                int a = key.IndexOf('|');
+                int b = a < 0 ? -1 : key.IndexOf('|', a + 1);
+                string obj = b < 0 ? (a < 0 ? string.Empty : key.Substring(a + 1)) : key.Substring(a + 1, b - a - 1);
+                bool valid;
+                if (!alive.TryGetValue(obj, out valid))
+                {
+                    ulong id;
+                    valid = ulong.TryParse(obj, NumberStyles.None, CultureInfo.InvariantCulture, out id)
+                        && (isValidObject == null || isValidObject(id));
+                    alive[obj] = valid;
+                }
+
+                if (!valid)
+                {
+                    gone.Add(node);
+                }
+            }
+
+            for (int i = 0; i < gone.Count; i++)
+            {
+                string key = gone[i].Value.Key;
+                mByKey.Remove(key);
+                mOrder.Remove(gone[i]);
+                string[] parts = key.Split('|');
+                if (parts.Length > 1)
+                {
+                    mLastLine.Remove(parts[1]);
+                }
+            }
+
+            Swept += gone.Count;
+            return gone.Count;
+        }
+
+        internal void ForgetKey(string key)
+        {
+            LinkedListNode<KeyValuePair<string, string>> node;
+            if (mByKey.TryGetValue(key, out node) && node != null)
+            {
+                mByKey.Remove(key);
+                mOrder.Remove(node);
+            }
+        }
+
+        internal void Forget(string prefix)
+        {
+            if (mOrder.Count == 0)
+            {
+                return;
+            }
+
+            List<LinkedListNode<KeyValuePair<string, string>>> gone = new List<LinkedListNode<KeyValuePair<string, string>>>();
+            for (LinkedListNode<KeyValuePair<string, string>> node = mOrder.First; node != null; node = node.Next)
+            {
+                if (node.Value.Key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    gone.Add(node);
+                }
+            }
+
+            for (int i = 0; i < gone.Count; i++)
+            {
+                mByKey.Remove(gone[i].Value.Key);
+                mOrder.Remove(gone[i]);
+            }
+        }
+
+        internal void ForgetObject(ulong id)
+        {
+            mLastLine.Remove(id.ToString(CultureInfo.InvariantCulture));
+            if (mOrder.Count == 0)
+            {
+                return;
+            }
+
+            string mark = "|" + id.ToString(CultureInfo.InvariantCulture) + "|";
+            List<LinkedListNode<KeyValuePair<string, string>>> gone = new List<LinkedListNode<KeyValuePair<string, string>>>();
+            for (LinkedListNode<KeyValuePair<string, string>> node = mOrder.First; node != null; node = node.Next)
+            {
+                string key = node.Value.Key + "|";
+                int first = key.IndexOf('|');
+                if (first >= 0 && key.IndexOf(mark, first, StringComparison.Ordinal) == first)
+                {
+                    gone.Add(node);
+                }
+            }
+
+            for (int i = 0; i < gone.Count; i++)
+            {
+                mByKey.Remove(gone[i].Value.Key);
+                mOrder.Remove(gone[i]);
+            }
+        }
+
+        internal bool TryGetLine(string key, out string line)
+        {
+            LinkedListNode<KeyValuePair<string, string>> node;
+            if (mByKey.TryGetValue(key, out node) && node != null)
+            {
+                line = node.Value.Value;
+                return true;
+            }
+
+            line = string.Empty;
+            return false;
+        }
+
+        internal List<string> OrderedLines()
+        {
+            List<string> lines = new List<string>(mOrder.Count);
+            for (LinkedListNode<KeyValuePair<string, string>> node = mOrder.First; node != null; node = node.Next)
+            {
+                lines.Add(node.Value.Value);
+            }
+            return lines;
+        }
+
+        internal static string KeyOf(string line, int keyFields)
+        {
+            int at = -1;
+            for (int i = 0; i < keyFields; i++)
+            {
+                at = line.IndexOf('|', at + 1);
+                if (at < 0)
+                {
+                    return line;
+                }
+            }
+
+            return line.Substring(0, at);
+        }
+    }
+
 #if !CARD55_PURE && !NETCOREAPP
     // Late join for the engine boundaries (docs/architecture-deep-dive/boundary-seams.md). The stream carries changes; a client that
     // joins later never saw them (a prop's hidden flags or model, a meter's bone position, a looping sound, a walk under
@@ -77,16 +320,23 @@ namespace SimsOnlineServerHost
     internal static class BoundaryState
     {
         internal const uint Handle = 0xFFFFFFF0u;
-        private const int Capacity = 16384;
+        private static readonly BoundaryStateStore sStore = new BoundaryStateStore();
+        private static readonly Predicate<ulong> sIsValidObject = new Predicate<ulong>(IsValidObject);
 
-        private static readonly LinkedList<KeyValuePair<string, string>> sOrder = new LinkedList<KeyValuePair<string, string>>();
-        private static readonly Dictionary<string, LinkedListNode<KeyValuePair<string, string>>> sByKey =
-            new Dictionary<string, LinkedListNode<KeyValuePair<string, string>>>();
-        internal static long Remembered;
-        internal static long Repeats;
+        internal static long Remembered
+        {
+            get { return sStore.Remembered; }
+        }
 
-        // The previous boundary line per object (any boundary kind), for Repeat.
-        private static readonly Dictionary<string, string> sLastLine = new Dictionary<string, string>();
+        internal static long Repeats
+        {
+            get { return sStore.Repeats; }
+        }
+
+        internal static long Swept
+        {
+            get { return sStore.Swept; }
+        }
 
         // True when the line repeats the object's previous boundary line with nothing recorded for the object in between:
         // a state setter called again with the same value. It changes nothing, so the recorder does not send it. canSkip
@@ -96,34 +346,13 @@ namespace SimsOnlineServerHost
         {
             try
             {
-                int a = line.IndexOf('|');
-                int b = a < 0 ? -1 : line.IndexOf('|', a + 1);
-                if (b < 0)
-                {
-                    return false;
-                }
-
-                string obj = line.Substring(a + 1, b - a - 1);
-                string last;
-                if (canSkip && sLastLine.TryGetValue(obj, out last) && string.Equals(last, line, StringComparison.Ordinal))
-                {
-                    Repeats++;
-                    return true;
-                }
-
-                if (sLastLine.Count >= Capacity * 4)
-                {
-                    sLastLine.Clear();
-                }
-
-                sLastLine[obj] = line;
+                return sStore.Repeat(line, canSkip);
             }
             catch (Exception)
             {
                 SwallowedErrors.Note();
+                return false;
             }
-
-            return false;
         }
 
         // Key: the line's first keyFields fields (kind|object|...), so a later change of the same state replaces it.
@@ -136,32 +365,7 @@ namespace SimsOnlineServerHost
         {
             try
             {
-                string key = KeyOf(line, keyFields);
-                LinkedListNode<KeyValuePair<string, string>> node;
-                if (sByKey.TryGetValue(key, out node))
-                {
-                    if (updateInPlace)
-                    {
-                        node.Value = new KeyValuePair<string, string>(key, line);
-                        Remembered++;
-                        return;
-                    }
-
-                    sOrder.Remove(node);
-                }
-
-                if (sOrder.Count >= Capacity && SweepDead() < Capacity / 8)
-                {
-                    // Mostly live state: make room for a while, oldest first, so the next sweep is not on the next call.
-                    while (sOrder.Count >= Capacity - Capacity / 8)
-                    {
-                        sByKey.Remove(sOrder.First.Value.Key);
-                        sOrder.RemoveFirst();
-                    }
-                }
-
-                sByKey[key] = sOrder.AddLast(new KeyValuePair<string, string>(key, line));
-                Remembered++;
+                Remember(BoundaryStateStore.KeyOf(line, keyFields), line, updateInPlace);
             }
             catch (Exception)
             {
@@ -169,124 +373,34 @@ namespace SimsOnlineServerHost
             }
         }
 
-        // Drops the entries of objects that no longer exist; returns how many went.
-        private static int SweepDead()
+        internal static void Remember(string key, string line, bool updateInPlace)
         {
-            Dictionary<string, bool> alive = new Dictionary<string, bool>();
-            List<LinkedListNode<KeyValuePair<string, string>>> gone = new List<LinkedListNode<KeyValuePair<string, string>>>();
-            for (LinkedListNode<KeyValuePair<string, string>> node = sOrder.First; node != null; node = node.Next)
+            try
             {
-                string key = node.Value.Key;
-                if (key.StartsWith("En|0|", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-                int a = key.IndexOf('|');
-                int b = a < 0 ? -1 : key.IndexOf('|', a + 1);
-                string obj = b < 0 ? (a < 0 ? string.Empty : key.Substring(a + 1)) : key.Substring(a + 1, b - a - 1);
-                bool valid;
-                if (!alive.TryGetValue(obj, out valid))
-                {
-                    ulong id;
-                    valid = ulong.TryParse(obj, NumberStyles.None, CultureInfo.InvariantCulture, out id) && Objects.IsValid(new ObjectGuid(id));
-                    alive[obj] = valid;
-                }
-
-                if (!valid)
-                {
-                    gone.Add(node);
-                }
+                sStore.RememberKey(key, line, updateInPlace, sIsValidObject);
             }
-
-            for (int i = 0; i < gone.Count; i++)
+            catch (Exception)
             {
-                sByKey.Remove(gone[i].Value.Key);
-                sOrder.Remove(gone[i]);
-                sLastLine.Remove(gone[i].Value.Key.Split('|')[1]);
+                SwallowedErrors.Note();
             }
-
-            Swept += gone.Count;
-            return gone.Count;
         }
-
-        internal static long Swept;
 
         internal static void ForgetKey(string key)
         {
-            LinkedListNode<KeyValuePair<string, string>> node;
-            if (sByKey.TryGetValue(key, out node))
-            {
-                sByKey.Remove(key);
-                sOrder.Remove(node);
-            }
+            sStore.ForgetKey(key);
         }
 
         // Forget every key that starts with the prefix ("Au|obj|", "An|obj|q|").
         internal static void Forget(string prefix)
         {
-            if (sOrder.Count == 0)
-            {
-                return;
-            }
-
-            List<LinkedListNode<KeyValuePair<string, string>>> gone = new List<LinkedListNode<KeyValuePair<string, string>>>();
-            for (LinkedListNode<KeyValuePair<string, string>> node = sOrder.First; node != null; node = node.Next)
-            {
-                if (node.Value.Key.StartsWith(prefix, StringComparison.Ordinal))
-                {
-                    gone.Add(node);
-                }
-            }
-
-            for (int i = 0; i < gone.Count; i++)
-            {
-                sByKey.Remove(gone[i].Value.Key);
-                sOrder.Remove(gone[i]);
-            }
+            sStore.Forget(prefix);
         }
 
         // An object that no longer exists: all its state.
         internal static void ForgetObject(ulong id)
         {
             AudioRecorder.ForgetObjectHandles(id);
-            sLastLine.Remove(id.ToString(CultureInfo.InvariantCulture));
-            if (sOrder.Count == 0)
-            {
-                return;
-            }
-
-            string mark = "|" + id.ToString(CultureInfo.InvariantCulture) + "|";
-            List<LinkedListNode<KeyValuePair<string, string>>> gone = new List<LinkedListNode<KeyValuePair<string, string>>>();
-            for (LinkedListNode<KeyValuePair<string, string>> node = sOrder.First; node != null; node = node.Next)
-            {
-                string key = node.Value.Key + "|";
-                int first = key.IndexOf('|');
-                if (first >= 0 && key.IndexOf(mark, first, StringComparison.Ordinal) == first)
-                {
-                    gone.Add(node);
-                }
-            }
-
-            for (int i = 0; i < gone.Count; i++)
-            {
-                sByKey.Remove(gone[i].Value.Key);
-                sOrder.Remove(gone[i]);
-            }
-        }
-
-        private static string KeyOf(string line, int keyFields)
-        {
-            int at = -1;
-            for (int i = 0; i < keyFields; i++)
-            {
-                at = line.IndexOf('|', at + 1);
-                if (at < 0)
-                {
-                    return line;
-                }
-            }
-
-            return line.Substring(0, at);
+            sStore.ForgetObject(id);
         }
 
         // The snapshot's state lines ("0|" + line): first where each target and prop of interest is now (one transform,
@@ -345,9 +459,10 @@ namespace SimsOnlineServerHost
             }
 
             Dictionary<ulong, bool> announcedObjects = new Dictionary<ulong, bool>();
-            for (LinkedListNode<KeyValuePair<string, string>> node = sOrder.First; node != null; node = node.Next)
+            List<string> ordered = sStore.OrderedLines();
+            for (int i = 0; i < ordered.Count; i++)
             {
-                string line = node.Value.Value;
+                string line = ordered[i];
                 if (line.StartsWith("Ob|", StringComparison.Ordinal))
                 {
                     continue;
@@ -389,6 +504,19 @@ namespace SimsOnlineServerHost
                 if ((kind == "Vh" || kind == "Vp" || kind == "Vs") && vehicle != 0uL)
                 {
                     SacsRecorder.DescribeSnapshotObject(vehicle, lines, announcedObjects);
+                }
+
+                if (kind == "Hd")
+                {
+                    string[] hdFields = line.Split('|');
+                    for (int h = 2; h < hdFields.Length; h++)
+                    {
+                        ulong heldId;
+                        if (ulong.TryParse(hdFields[h], NumberStyles.None, CultureInfo.InvariantCulture, out heldId) && heldId != 0uL)
+                        {
+                            SacsRecorder.DescribeSnapshotObject(heldId, lines, announcedObjects);
+                        }
+                    }
                 }
 
                 if (auFields != null)
@@ -514,7 +642,7 @@ namespace SimsOnlineServerHost
 
         internal static int Count
         {
-            get { return sOrder.Count; }
+            get { return sStore.Count; }
         }
     }
 #endif
