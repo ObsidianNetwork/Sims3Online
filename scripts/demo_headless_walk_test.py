@@ -23,12 +23,16 @@ try:
         main,
         parse_admin_metrics,
         parse_connect_target,
+        parse_door_state_changed,
+        parse_door_states_ack,
         parse_front_door_report,
         parse_host_port,
+        parse_lot_objects_ack,
         parse_nav_targets,
         parse_nav_legs,
         collect_walk_animation,
         parse_sim_animation,
+        parse_sim_posture_changed,
         parse_sim_state_changed,
         parse_snapshot_postures,
         parse_vp_rt,
@@ -43,12 +47,16 @@ except ImportError:
         main,
         parse_admin_metrics,
         parse_connect_target,
+        parse_door_state_changed,
+        parse_door_states_ack,
         parse_front_door_report,
         parse_host_port,
+        parse_lot_objects_ack,
         parse_nav_targets,
         parse_nav_legs,
         collect_walk_animation,
         parse_sim_animation,
+        parse_sim_posture_changed,
         parse_sim_state_changed,
         parse_snapshot_postures,
         parse_vp_rt,
@@ -322,7 +330,28 @@ class DemoHeadlessWalkTests(unittest.TestCase):
         self.assertEqual(summary["plans_served"], 2)
 
     def test_offline_self_test_end_to_end(self) -> None:
-        self.assertEqual(main(["--offline-self-test"]), 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["--offline-self-test"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["passed"])
+        self.assertGreaterEqual(payload["door_state_events"], 2)
+        self.assertGreaterEqual(payload["door_traversals_total"], 2)
+        self.assertEqual(payload["lot_objects_count"], 4)
+        self.assertEqual(
+            payload["postures_verified"],
+            [
+                "SittingPosture",
+                "SleepingPosture",
+                "InRabbitHolePosture",
+                "ObjectUsePosture",
+                "StandingPosture",
+            ],
+        )
+        self.assertTrue(payload["apply_sim_state_verified"])
+        self.assertEqual(payload["apply_sim_state_motives"], [92.5, 84.0, 75.5, 66.0, 57.5, 48.0])
+        self.assertIn("RouteFailed|SetDoorState", payload["locked_door_refusal"])
 
     def test_world_dbpf_multilot_walk_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dbpf-walk-test-") as tmp:
@@ -351,6 +380,50 @@ class DemoHeadlessWalkTests(unittest.TestCase):
             self.assertEqual(len(payload["visible_state_motives"]), 6)
             self.assertGreaterEqual(payload["visible_state_delivered"], 1)
             self.assertEqual(payload["visible_state_errors"], 0)
+            self.assertGreaterEqual(payload["door_state_events"], 2)
+            self.assertGreaterEqual(payload["door_traversals_total"], 2)
+            self.assertGreaterEqual(payload["lot_objects_count"], 8)
+            self.assertEqual(
+                payload["postures_verified"],
+                [
+                    "SittingPosture",
+                    "SleepingPosture",
+                    "InRabbitHolePosture",
+                    "ObjectUsePosture",
+                    "StandingPosture",
+                ],
+            )
+            self.assertTrue(payload["apply_sim_state_verified"])
+            self.assertIn("RouteFailed|SetDoorState", payload["locked_door_refusal"])
+
+    def test_parse_door_and_posture_wire_helpers(self) -> None:
+        door_ev = parse_door_state_changed(["7001", "100", "Open", "0", "1001"])
+        self.assertEqual(
+            door_ev,
+            {"door_id": 7001, "lot_id": 100, "state": "Open", "locked": False, "actor_sim_id": 1001},
+        )
+        posture_ev = parse_sim_posture_changed(
+            ["1001", "SittingPosture".encode().hex(), "7101", "100", "Sit".encode().hex()]
+        )
+        self.assertEqual(
+            posture_ev,
+            {
+                "sim_id": 1001,
+                "posture_type": "SittingPosture",
+                "container_id": 7101,
+                "lot_id": 100,
+                "interaction_key": "Sit",
+            },
+        )
+        doors = parse_door_states_ack("ACK|4|QueryDoorState|7001:100:Closed:0:2|7002:100:Locked:1:0")
+        self.assertEqual(len(doors), 2)
+        self.assertEqual(doors[0]["traversals"], 2)
+        self.assertTrue(doors[1]["locked"])
+        objs = parse_lot_objects_ack("ACK|5|QueryLotObjects|7101:100:Chair:1500,0,1500:1001")
+        self.assertEqual(objs[0]["kind"], "Chair")
+        self.assertEqual(objs[0]["occupant"], 1001)
+        with self.assertRaises(ValueError):
+            parse_door_state_changed(["7001", "100"])
 
     def test_parse_snapshot_postures_and_sim_state_changed(self) -> None:
         standing = "StandingPosture".encode("utf-8").hex()

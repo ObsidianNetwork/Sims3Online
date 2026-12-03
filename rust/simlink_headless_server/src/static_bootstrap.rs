@@ -33,11 +33,13 @@ use sim96_kernel_cleanroom::{KernelError, ObjectGuid, SimId};
 use crate::idmap::IdMap;
 use crate::messages::{self as m, Ack, Command, ErrFrame, RefusalCode};
 use crate::nhd_nav_bridge::{
-    project_nhd_to_simnav, LotNavTarget, NhdNavBridgeError, NhdNavStats,
+    project_nhd_to_simnav, LotNavTarget, LotObjectKind, NhdNavBridgeError, NhdNavStats,
+    ProjectedDoor, ProjectedLotObject,
 };
 use crate::routing::RoutedEvent;
 use crate::snapshot::{Object as SnapshotObject, Sim as SnapshotSim, Snapshot as WorldSnapshot};
 use crate::transport::{DriverError, GameDriver};
+use crate::visible_state::{self, PostureCategory};
 use crate::wire_v1 as w;
 use crate::world_save::{WorldSave, WorldSaveFile};
 
@@ -55,6 +57,94 @@ const MAX_DBPF_SEEDED_UNCLAIMED: usize = 16;
 const DEFAULT_POSTURE_STANDING: &str = "StandingPosture";
 const DEFAULT_POSTURE_WALKING: &str = "WalkingPosture";
 const SYNTHETIC_VISIBLE_BUFF_GUID: u64 = 0x5000_0001;
+const POSTURE_SEATED_BUFF_GUID: u64 = 0x5000_0101;
+const POSTURE_RESTING_BUFF_GUID: u64 = 0x5000_0102;
+const POSTURE_RABBITHOLE_BUFF_GUID: u64 = 0x5000_0103;
+const POSTURE_OBJECTUSE_BUFF_GUID: u64 = 0x5000_0104;
+pub const STATIC_OBJ_CHAIR: u64 = 7101;
+pub const STATIC_OBJ_BED: u64 = 7102;
+pub const STATIC_OBJ_RABBITHOLE: u64 = 7103;
+pub const STATIC_OBJ_ACTIVITY: u64 = 7104;
+
+#[derive(Clone, Debug, PartialEq)]
+struct DoorRuntimeState {
+    door_id: u64,
+    lot_id: u64,
+    cell_a: u32,
+    cell_b: u32,
+    cross_lot: bool,
+    open: bool,
+    locked: bool,
+    lock_key: u16,
+    position_mm: [i32; 3],
+    position_m: [f32; 3],
+    last_actor: Option<u64>,
+    traversals: u64,
+}
+
+impl DoorRuntimeState {
+    fn from_projected(d: ProjectedDoor) -> Self {
+        Self {
+            door_id: d.door_id,
+            lot_id: d.lot_id,
+            cell_a: d.cell_a,
+            cell_b: d.cell_b,
+            cross_lot: d.cross_lot,
+            open: false,
+            locked: d.locked,
+            lock_key: d.lock_key,
+            position_mm: d.position_mm,
+            position_m: d.position_m,
+            last_actor: None,
+            traversals: 0,
+        }
+    }
+
+    fn script_class(&self) -> &'static str {
+        if self.cross_lot {
+            "Sims3.Gameplay.Objects.Door.LotPortal"
+        } else {
+            "Sims3.Gameplay.Objects.Door.DoorSingle"
+        }
+    }
+
+    fn state_label(&self) -> &'static str {
+        if self.locked {
+            "Locked"
+        } else if self.open {
+            "Open"
+        } else {
+            "Closed"
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LotObjectRuntimeState {
+    object_id: u64,
+    lot_id: u64,
+    cell_id: u32,
+    kind: LotObjectKind,
+    position_mm: [i32; 3],
+    position_m: [f32; 3],
+    occupant: Option<u64>,
+    uses: u64,
+}
+
+impl LotObjectRuntimeState {
+    fn from_projected(obj: ProjectedLotObject) -> Self {
+        Self {
+            object_id: obj.object_id,
+            lot_id: obj.lot_id,
+            cell_id: obj.cell_id,
+            kind: obj.kind,
+            position_mm: obj.position_mm,
+            position_m: obj.position_m,
+            occupant: None,
+            uses: 0,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct SimPose {
@@ -65,8 +155,11 @@ struct SimPose {
     description_id: u64,
     posture_container: u64,
     posture_type: String,
+    interaction_id: Option<u64>,
+    interaction_key: Option<String>,
     motives: [f32; 6],
     buffs: BTreeSet<(u64, u64)>,
+    posture_phase: u64,
 }
 
 impl SimPose {
@@ -97,8 +190,11 @@ impl SimPose {
             description_id,
             posture_container: wire_sim,
             posture_type: DEFAULT_POSTURE_STANDING.into(),
+            interaction_id: None,
+            interaction_key: None,
             motives,
             buffs,
+            posture_phase: 0,
         }
     }
 
@@ -329,7 +425,9 @@ pub struct StaticBootstrapDriver {
     default_lot_id: u64,
     default_spawn: ([i32; 3], (u64, u64, i16)),
     lot_targets: Vec<LotNavTarget>,
-    door_objects: Vec<(u64, [f32; 3], u64)>,
+    door_states: BTreeMap<u64, DoorRuntimeState>,
+    lot_objects: BTreeMap<u64, LotObjectRuntimeState>,
+    next_interaction_seq: u64,
 }
 
 impl Default for StaticBootstrapDriver {
@@ -387,8 +485,9 @@ impl StaticBootstrapDriver {
             default_lot_id,
             default_spawn,
             lot_targets,
-            door_objects,
-            sim_poses,
+            door_states,
+            mut lot_objects,
+            mut sim_poses,
         ) = match (&nhd_snapshot, decoded_spatial) {
             (Some(nhd), Some(spatial)) if !spatial.lots.is_empty() => {
                 let projection = project_nhd_to_simnav(
@@ -432,7 +531,7 @@ impl StaticBootstrapDriver {
                     .map_or(([0, 0, 0], (projection.default_lot_id, 0, 0)), |s| {
                         (s.xyz_mm, s.identity)
                     });
-                // Always seed an unclaimed visible Sim on the default lot, plus bounded
+                // Always seed Charlie in StandingPosture on the default lot, plus bounded
                 // residents across lots so attached clients observe live visible-Sim state.
                 let default_desc = nhd
                     .sim_description_ids
@@ -479,6 +578,16 @@ impl StaticBootstrapDriver {
                         ),
                     );
                 }
+                let mut door_states = BTreeMap::new();
+                for projected in &projection.projected_doors {
+                    door_states
+                        .entry(projected.door_id)
+                        .or_insert_with(|| DoorRuntimeState::from_projected(*projected));
+                }
+                let mut lot_objects = BTreeMap::new();
+                for obj in &projection.lot_objects {
+                    lot_objects.insert(obj.object_id, LotObjectRuntimeState::from_projected(*obj));
+                }
                 (
                     projection.nav,
                     projection.simnav_bytes,
@@ -488,7 +597,8 @@ impl StaticBootstrapDriver {
                     projection.default_lot_id,
                     default_spawn,
                     projection.lot_targets,
-                    projection.door_objects,
+                    door_states,
+                    lot_objects,
                     sim_poses,
                 )
             }
@@ -532,10 +642,54 @@ impl StaticBootstrapDriver {
                         2,
                     ),
                 );
-                let door_objects = vec![
-                    (DOOR_LIVING_TO_HALLWAY, [4.0, 0.0, 1.0], STATIC_LOT_ID),
-                    (DOOR_HALLWAY_TO_STUDY, [8.0, 0.0, 1.0], STATIC_LOT_ID),
-                ];
+                let mut door_states = BTreeMap::new();
+                for (door_id, cell_a, cell_b, position_mm, position_m) in [
+                    (DOOR_LIVING_TO_HALLWAY, 1, 2, [4_000, 0, 1_000], [4.0, 0.0, 1.0]),
+                    (DOOR_HALLWAY_TO_STUDY, 3, 4, [8_000, 0, 1_000], [8.0, 0.0, 1.0]),
+                ] {
+                    door_states.insert(
+                        door_id,
+                        DoorRuntimeState {
+                            door_id,
+                            lot_id: STATIC_LOT_ID,
+                            cell_a,
+                            cell_b,
+                            cross_lot: false,
+                            open: false,
+                            locked: false,
+                            lock_key: 0,
+                            position_mm,
+                            position_m,
+                            last_actor: None,
+                            traversals: 0,
+                        },
+                    );
+                }
+                let mut lot_objects = BTreeMap::new();
+                for (object_id, cell_id, kind, position_mm) in [
+                    (STATIC_OBJ_CHAIR, 0, LotObjectKind::Chair, [1_500, 0, 1_500]),
+                    (STATIC_OBJ_BED, 2, LotObjectKind::Bed, [5_000, 0, 1_500]),
+                    (STATIC_OBJ_RABBITHOLE, 4, LotObjectKind::RabbitHole, [9_000, 0, 1_500]),
+                    (STATIC_OBJ_ACTIVITY, 5, LotObjectKind::ActivityObject, [11_000, 0, 1_500]),
+                ] {
+                    lot_objects.insert(
+                        object_id,
+                        LotObjectRuntimeState {
+                            object_id,
+                            lot_id: STATIC_LOT_ID,
+                            cell_id,
+                            kind,
+                            position_mm,
+                            position_m: [
+                                position_mm[0] as f32 / 1000.0,
+                                position_mm[1] as f32 / 1000.0,
+                                position_mm[2] as f32 / 1000.0,
+                            ],
+                            occupant: None,
+                            uses: 0,
+                        },
+                    );
+                }
                 (
                     nav,
                     simnav_bytes,
@@ -545,11 +699,33 @@ impl StaticBootstrapDriver {
                     STATIC_LOT_ID,
                     ([1_000, 0, 1_000], (STATIC_LOT_ID, 0, 0)),
                     Vec::new(),
-                    door_objects,
+                    door_states,
+                    lot_objects,
                     sim_poses,
                 )
             }
         };
+
+        let mut next_interaction_seq: u64 = 1;
+        let seeded_extra_ids: Vec<u64> = sim_poses
+            .keys()
+            .copied()
+            .filter(|id| *id >= DEFAULT_VISIBLE_UNCLAIMED_BASE)
+            .collect();
+        for (idx, wire_sim) in seeded_extra_ids.into_iter().enumerate() {
+            let kind = LotObjectKind::ALL[idx % LotObjectKind::ALL.len()];
+            let lot_id = sim_poses.get(&wire_sim).map_or(default_lot_id, |p| p.identity.0);
+            if let Some(obj_id) = find_free_lot_object(&lot_objects, lot_id, kind) {
+                bind_sim_to_lot_object(
+                    &mut sim_poses,
+                    &mut lot_objects,
+                    &bindings,
+                    wire_sim,
+                    obj_id,
+                    &mut next_interaction_seq,
+                );
+            }
+        }
 
         let mut world = AuthorityWorld::new();
         world.attach_routing_census();
@@ -582,7 +758,9 @@ impl StaticBootstrapDriver {
             default_lot_id,
             default_spawn,
             lot_targets,
-            door_objects,
+            door_states,
+            lot_objects,
+            next_interaction_seq,
         })
     }
 
@@ -811,11 +989,11 @@ impl StaticBootstrapDriver {
                 name: pose.name.clone(),
                 household_id: pose.household_id,
                 position: pose.position_m(),
-                interaction_id: None,
+                interaction_id: pose.interaction_id,
                 owning_player_id: self.owner(wire_sim),
-                interaction_key: None,
+                interaction_key: pose.interaction_key.clone(),
                 lot_id: Some(pose.identity.0),
-                queue_count: Some(0),
+                queue_count: Some(i32::from(pose.interaction_id.is_some())),
                 posture_container: Some(pose.posture_container),
                 posture_type: Some(pose.posture_type.clone()),
                 description_id: Some(pose.description_id),
@@ -825,16 +1003,22 @@ impl StaticBootstrapDriver {
 
     fn snapshot_model(&self) -> WorldSnapshot {
         let sims = self.snapshot_sims();
-        let objects = self
-            .door_objects
-            .iter()
-            .map(|&(object_id, position, lot_id)| SnapshotObject {
-                object_id,
-                script_class: "Sims3.Gameplay.Objects.Door.DoorSingle".into(),
-                position,
-                lot_id: Some(lot_id),
+        let mut objects: Vec<SnapshotObject> = self
+            .door_states
+            .values()
+            .map(|door| SnapshotObject {
+                object_id: door.door_id,
+                script_class: door.script_class().into(),
+                position: door.position_m,
+                lot_id: Some(door.lot_id),
             })
             .collect();
+        objects.extend(self.lot_objects.values().map(|obj| SnapshotObject {
+            object_id: obj.object_id,
+            script_class: obj.kind.script_class().into(),
+            position: obj.position_m,
+            lot_id: Some(obj.lot_id),
+        }));
         WorldSnapshot {
             tick: self.snapshot_tick,
             world_name: STATIC_WORLD_NAME.into(),
@@ -902,6 +1086,29 @@ impl StaticBootstrapDriver {
             match ev {
                 WalkStepEvent::PortalReserved { sim, door_guid, slots, generation, tick } => {
                     self.observed_tick = self.observed_tick.max(*tick);
+                    let wire_sim = self.ids.kernel_to_wire(*sim).unwrap_or(u64::from(sim.0));
+                    if let Some(door) = self.door_states.get_mut(door_guid) {
+                        door.last_actor = Some(wire_sim);
+                        door.traversals = door.traversals.saturating_add(1);
+                        if !door.open {
+                            door.open = true;
+                            let lot_id = door.lot_id;
+                            let locked = door.locked;
+                            self.snapshot_tick = self.snapshot_tick.saturating_add(1);
+                            self.emit(
+                                corr,
+                                "DoorStateChanged",
+                                vec![
+                                    door_guid.to_string(),
+                                    lot_id.to_string(),
+                                    "Open".into(),
+                                    u8::from(locked).to_string(),
+                                    wire_sim.to_string(),
+                                ],
+                                None,
+                            );
+                        }
+                    }
                     if emit_progress {
                         let slot_csv = slots
                             .iter()
@@ -923,6 +1130,27 @@ impl StaticBootstrapDriver {
                 }
                 WalkStepEvent::PortalReleased { sim, door_guid, slots, tick } => {
                     self.observed_tick = self.observed_tick.max(*tick);
+                    let wire_sim = self.ids.kernel_to_wire(*sim).unwrap_or(u64::from(sim.0));
+                    if let Some(door) = self.door_states.get_mut(door_guid) {
+                        if door.open {
+                            door.open = false;
+                            let lot_id = door.lot_id;
+                            let locked = door.locked;
+                            self.snapshot_tick = self.snapshot_tick.saturating_add(1);
+                            self.emit(
+                                corr,
+                                "DoorStateChanged",
+                                vec![
+                                    door_guid.to_string(),
+                                    lot_id.to_string(),
+                                    "Closed".into(),
+                                    u8::from(locked).to_string(),
+                                    wire_sim.to_string(),
+                                ],
+                                None,
+                            );
+                        }
+                    }
                     if emit_progress {
                         let slot_csv = slots
                             .iter()
@@ -1066,6 +1294,10 @@ impl StaticBootstrapDriver {
                 })
         });
         if let Some((wire, player)) = wire_and_owner {
+            let _ = release_sim_object_binding(&mut self.sim_poses, &mut self.lot_objects, wire);
+            if let Some(pose) = self.sim_poses.get_mut(&wire) {
+                pose.posture_type = DEFAULT_POSTURE_STANDING.into();
+            }
             self.snapshot_tick = self.snapshot_tick.saturating_add(1);
             self.emit(corr, "SimReleased", vec![player.to_string(), wire.to_string()], requester);
             self.emit(corr, "SimAutonomyChanged", vec![wire.to_string(), "0".into()], requester);
@@ -1440,8 +1672,29 @@ impl StaticBootstrapDriver {
         }
 
         let emit_progress = self.walk_mode != WalkExecutionMode::Immediate;
+        if let Some(released_obj_id) =
+            release_sim_object_binding(&mut self.sim_poses, &mut self.lot_objects, wire_sim)
+        {
+            if let Some(obj) = self.lot_objects.get(&released_obj_id) {
+                self.emit(
+                    cmd.corr,
+                    "LotObjectStateChanged",
+                    vec![
+                        released_obj_id.to_string(),
+                        obj.lot_id.to_string(),
+                        obj.kind.label().into(),
+                        "Idle".into(),
+                        wire_sim.to_string(),
+                    ],
+                    None,
+                );
+            }
+        }
         if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
             pose.posture_type = DEFAULT_POSTURE_WALKING.into();
+            pose.posture_container = wire_sim;
+            pose.interaction_id = None;
+            pose.interaction_key = None;
         }
         self.snapshot_tick = self.snapshot_tick.saturating_add(1);
         self.apply_walk_events(cmd.corr, &start_events, emit_progress);
@@ -1608,6 +1861,402 @@ impl StaticBootstrapDriver {
         )
     }
 
+    fn apply_sim_state_wire(&mut self, entry: &str, corr: u64, player_filter: Option<PlayerId>) -> Result<u64, RefusalCode> {
+        let sample = visible_state::parse_apply_entry(entry).map_err(|_| RefusalCode::BadLine)?;
+        let wire_sim = sample.id;
+        if !self.sim_poses.contains_key(&wire_sim) {
+            return Err(RefusalCode::SimNotFound);
+        }
+        if let Some(player) = player_filter {
+            if let Some(kernel_sim) = self.wire_to_existing_kernel(wire_sim) {
+                if let Some(&owner) = self.world.authority.owners.get(&kernel_sim) {
+                    if owner != player {
+                        return Err(RefusalCode::UnauthorizedClientInsertion);
+                    }
+                }
+            }
+        }
+        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+            pose.motives = sample.motives();
+            pose.buffs = sample.buffs().clone();
+        }
+        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
+        let fields = sample.fields();
+        self.emit(corr, "SimStateChanged", fields, None);
+        Ok(wire_sim)
+    }
+
+    fn apply_sim_posture(
+        &mut self,
+        wire_sim: u64,
+        category: PostureCategory,
+        explicit_object_id: Option<u64>,
+        corr: u64,
+        player_filter: Option<PlayerId>,
+    ) -> Result<(String, u64), RefusalCode> {
+        let current_lot = self
+            .sim_poses
+            .get(&wire_sim)
+            .map(|p| p.identity.0)
+            .ok_or(RefusalCode::SimNotFound)?;
+        if let Some(player) = player_filter {
+            if let Some(kernel_sim) = self.wire_to_existing_kernel(wire_sim) {
+                if let Some(&owner) = self.world.authority.owners.get(&kernel_sim) {
+                    if owner != player {
+                        return Err(RefusalCode::UnauthorizedClientInsertion);
+                    }
+                }
+            }
+        }
+        if let Some(kernel_sim) = self.wire_to_existing_kernel(wire_sim) {
+            if let Some(events) = self.world.cancel_coordinated_walk(kernel_sim) {
+                let emit_progress = self.walk_mode != WalkExecutionMode::Immediate;
+                self.apply_walk_events(corr, &events, emit_progress);
+            }
+        }
+
+        let target_obj_id = if matches!(category, PostureCategory::Standing | PostureCategory::Walking) {
+            None
+        } else {
+            let kind = match category {
+                PostureCategory::Seated => LotObjectKind::Chair,
+                PostureCategory::RestingBed => LotObjectKind::Bed,
+                PostureCategory::RabbitHole => LotObjectKind::RabbitHole,
+                PostureCategory::ObjectUse => LotObjectKind::ActivityObject,
+                _ => return Err(RefusalCode::BadLine),
+            };
+            if let Some(obj_id) = explicit_object_id {
+                let obj = self
+                    .lot_objects
+                    .get(&obj_id)
+                    .ok_or(RefusalCode::TargetNotFound)?;
+                if obj.occupant.is_some_and(|occ| occ != wire_sim) {
+                    return Err(RefusalCode::ObjectInUse);
+                }
+                if obj.kind != kind {
+                    return Err(RefusalCode::BadLine);
+                }
+                if let Some(cell) = self.nav.cells.get(obj.cell_id as usize) {
+                    let _ = cell;
+                    let in_bounds = self.spatial.lots.get(&obj.lot_id).is_none_or(|lot| {
+                        lot.corners.contains_xz_mm(obj.position_mm[0], obj.position_mm[2])
+                    });
+                    if !in_bounds {
+                        return Err(RefusalCode::RouteFailed);
+                    }
+                }
+                Some(obj_id)
+            } else {
+                Some(
+                    find_free_lot_object(&self.lot_objects, current_lot, kind)
+                        .ok_or(RefusalCode::TargetNotFound)?,
+                )
+            }
+        };
+
+        if let Some(released_obj_id) =
+            release_sim_object_binding(&mut self.sim_poses, &mut self.lot_objects, wire_sim)
+        {
+            if Some(released_obj_id) != target_obj_id {
+                if let Some(obj) = self.lot_objects.get(&released_obj_id) {
+                    self.emit(
+                        corr,
+                        "LotObjectStateChanged",
+                        vec![
+                            released_obj_id.to_string(),
+                            obj.lot_id.to_string(),
+                            obj.kind.label().into(),
+                            "Idle".into(),
+                            wire_sim.to_string(),
+                        ],
+                        None,
+                    );
+                }
+            }
+        }
+
+        let (posture_type, container_id, lot_id, interaction_key) = if let Some(obj_id) = target_obj_id {
+            bind_sim_to_lot_object(
+                &mut self.sim_poses,
+                &mut self.lot_objects,
+                &self.bindings,
+                wire_sim,
+                obj_id,
+                &mut self.next_interaction_seq,
+            );
+            let (obj_lot_id, obj_kind) = {
+                let obj = &self.lot_objects[&obj_id];
+                (obj.lot_id, obj.kind)
+            };
+            self.emit(
+                corr,
+                "LotObjectStateChanged",
+                vec![
+                    obj_id.to_string(),
+                    obj_lot_id.to_string(),
+                    obj_kind.label().into(),
+                    "InUse".into(),
+                    wire_sim.to_string(),
+                ],
+                None,
+            );
+            (
+                obj_kind.posture_type().to_owned(),
+                obj_id,
+                obj_lot_id,
+                obj_kind.interaction_key().to_owned(),
+            )
+        } else {
+            let pose = self.sim_poses.get_mut(&wire_sim).ok_or(RefusalCode::SimNotFound)?;
+            pose.posture_type = category.canonical_wire_name().into();
+            pose.posture_container = wire_sim;
+            pose.interaction_id = None;
+            pose.interaction_key = None;
+            (
+                pose.posture_type.clone(),
+                wire_sim,
+                pose.identity.0,
+                "Stand".to_owned(),
+            )
+        };
+
+        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+            apply_posture_motive_step(pose);
+            if let Ok(sample) =
+                crate::visible_state::Sample::new(wire_sim, pose.motives, pose.buffs.clone())
+            {
+                let fields = sample.fields();
+                self.emit(corr, "SimStateChanged", fields, None);
+            }
+        }
+        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
+        self.emit(
+            corr,
+            "SimPostureChanged",
+            vec![
+                wire_sim.to_string(),
+                m::hex_encode(&posture_type),
+                container_id.to_string(),
+                lot_id.to_string(),
+                m::hex_encode(&interaction_key),
+            ],
+            None,
+        );
+        Ok((posture_type, container_id))
+    }
+
+    fn apply_door_state_transition(
+        &mut self,
+        door_id: u64,
+        action: &str,
+        lock_key: u16,
+        corr: u64,
+    ) -> Result<(&'static str, bool), RefusalCode> {
+        let current_locked = self
+            .door_states
+            .get(&door_id)
+            .map(|d| d.locked)
+            .ok_or(RefusalCode::TargetNotFound)?;
+
+        let (next_open, next_locked, next_key, lock_changed) = match action {
+            "open" | "Open" => {
+                if current_locked {
+                    return Err(RefusalCode::RouteFailed);
+                }
+                (true, false, self.door_states[&door_id].lock_key, false)
+            }
+            "closed" | "close" | "Closed" => {
+                (false, current_locked, self.door_states[&door_id].lock_key, false)
+            }
+            "locked" | "lock" | "Locked" => (false, true, lock_key, !current_locked || self.door_states[&door_id].lock_key != lock_key),
+            "unlocked" | "unlock" | "Unlocked" => (false, false, 0, current_locked),
+            _ => return Err(RefusalCode::BadLine),
+        };
+
+        if lock_changed {
+            let portal_lock_key = if next_locked {
+                if next_key == 0 {
+                    u16::MAX
+                } else {
+                    next_key
+                }
+            } else {
+                0
+            };
+            for portal in &mut self.nav.portals {
+                if portal.door_id == door_id {
+                    portal.lock_key = portal_lock_key;
+                }
+            }
+            let _ = self
+                .spatial
+                .set_portal_lock_status(ObjectGuid(door_id), next_locked, next_key);
+            self.simnav_bytes = self.nav.to_bytes();
+            self.bindings.generation = self
+                .bindings
+                .generation
+                .checked_add(1)
+                .ok_or(RefusalCode::IdSpaceFull)?;
+            self.world
+                .install_navigation(&self.simnav_bytes, self.bindings.clone())
+                .map_err(|_| RefusalCode::RouteFailed)?;
+        }
+
+        let (lot_id, state_label, locked_out) = {
+            let door = self
+                .door_states
+                .get_mut(&door_id)
+                .ok_or(RefusalCode::TargetNotFound)?;
+            door.open = next_open;
+            door.locked = next_locked;
+            door.lock_key = next_key;
+            (door.lot_id, door.state_label(), door.locked)
+        };
+        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
+        self.emit(
+            corr,
+            "DoorStateChanged",
+            vec![
+                door_id.to_string(),
+                lot_id.to_string(),
+                state_label.into(),
+                u8::from(locked_out).to_string(),
+                "0".into(),
+            ],
+            None,
+        );
+        Ok((state_label, locked_out))
+    }
+
+    fn handle_apply_sim_state(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let entry = match cmd.args.as_slice() {
+            [entry] => entry.clone(),
+            [sim_s, motives_s, buffs_s] => format!("{sim_s}:{motives_s}:{buffs_s}"),
+            _ => return Err(RefusalCode::BadLine),
+        };
+        let player = self.player(cmd.player_id)?;
+        let wire_sim = self.apply_sim_state_wire(&entry, cmd.corr, Some(player))?;
+        encode_ack(cmd.corr, &cmd.verb, vec![wire_sim.to_string()])
+    }
+
+    fn handle_set_sim_posture(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let (sim_s, posture_s, obj_arg) = match cmd.args.as_slice() {
+            [sim_s, posture_s] => (sim_s, posture_s, None),
+            [sim_s, posture_s, obj_s] => (
+                sim_s,
+                posture_s,
+                if obj_s == m::NULL_FIELD {
+                    None
+                } else {
+                    Some(parse_field::<u64>(obj_s)?)
+                },
+            ),
+            _ => return Err(RefusalCode::BadLine),
+        };
+        let wire_sim: u64 = parse_field(sim_s)?;
+        let category = PostureCategory::parse(posture_s).ok_or(RefusalCode::BadLine)?;
+        let player = self.player(cmd.player_id)?;
+        let (posture_type, container_id) =
+            self.apply_sim_posture(wire_sim, category, obj_arg, cmd.corr, Some(player))?;
+        encode_ack(
+            cmd.corr,
+            &cmd.verb,
+            vec![wire_sim.to_string(), posture_type, container_id.to_string()],
+        )
+    }
+
+    fn handle_set_door_state(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let (door_s, state_s, key_s) = match cmd.args.as_slice() {
+            [door_s, state_s] => (door_s, state_s, None),
+            [door_s, state_s, key_s] => (door_s, state_s, Some(key_s)),
+            _ => return Err(RefusalCode::BadLine),
+        };
+        let door_id: u64 = parse_field(door_s)?;
+        let lock_key: u16 = match key_s {
+            Some(k) => parse_field(k)?,
+            None => 0,
+        };
+        let _ = self.player(cmd.player_id)?;
+        let (state_label, locked) =
+            self.apply_door_state_transition(door_id, state_s, lock_key, cmd.corr)?;
+        encode_ack(
+            cmd.corr,
+            &cmd.verb,
+            vec![
+                door_id.to_string(),
+                state_label.into(),
+                format!("locked={}", u8::from(locked)),
+            ],
+        )
+    }
+
+    fn handle_query_door_state(&self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let filter_id = match cmd.args.as_slice() {
+            [] => None,
+            [door_s] if door_s == m::NULL_FIELD => None,
+            [door_s] => Some(parse_field::<u64>(door_s)?),
+            _ => return Err(RefusalCode::BadLine),
+        };
+        let fields: Vec<String> = if let Some(door_id) = filter_id {
+            let door = self
+                .door_states
+                .get(&door_id)
+                .ok_or(RefusalCode::TargetNotFound)?;
+            vec![format!(
+                "{}:{}:{}:{}:{}",
+                door.door_id,
+                door.lot_id,
+                door.state_label(),
+                u8::from(door.locked),
+                door.traversals
+            )]
+        } else {
+            self.door_states
+                .values()
+                .take(32)
+                .map(|door| {
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        door.door_id,
+                        door.lot_id,
+                        door.state_label(),
+                        u8::from(door.locked),
+                        door.traversals
+                    )
+                })
+                .collect()
+        };
+        encode_ack(cmd.corr, &cmd.verb, fields)
+    }
+
+    fn handle_query_lot_objects(&self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let filter_lot = match cmd.args.as_slice() {
+            [] => None,
+            [lot_s] if lot_s == m::NULL_FIELD => None,
+            [lot_s] => Some(parse_field::<u64>(lot_s)?),
+            _ => return Err(RefusalCode::BadLine),
+        };
+        let fields: Vec<String> = self
+            .lot_objects
+            .values()
+            .filter(|obj| filter_lot.is_none_or(|lot| obj.lot_id == lot))
+            .take(64)
+            .map(|obj| {
+                format!(
+                    "{}:{}:{}:{},{},{}:{}",
+                    obj.object_id,
+                    obj.lot_id,
+                    obj.kind.label(),
+                    obj.position_mm[0],
+                    obj.position_mm[1],
+                    obj.position_mm[2],
+                    obj.occupant.unwrap_or(0)
+                )
+            })
+            .collect();
+        encode_ack(cmd.corr, &cmd.verb, fields)
+    }
+
     fn dispatch(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
         match cmd.verb.as_str() {
             "JoinSession" => self.handle_join_session(cmd),
@@ -1635,6 +2284,11 @@ impl StaticBootstrapDriver {
             "RouteSlotClaim" => self.handle_route_slot_claim(cmd, false),
             "RouteSlotRelease" => self.handle_route_slot_claim(cmd, true),
             "QuerySimPose" => self.handle_query_sim_pose(cmd),
+            "ApplySimState" => self.handle_apply_sim_state(cmd),
+            "SetSimPosture" => self.handle_set_sim_posture(cmd),
+            "SetDoorState" => self.handle_set_door_state(cmd),
+            "QueryDoorState" => self.handle_query_door_state(cmd),
+            "QueryLotObjects" => self.handle_query_lot_objects(cmd),
             verb if crate::bridge_driver::PUBLIC_VERBS
                 .iter()
                 .any(|(known, _)| *known == verb) =>
@@ -1738,6 +2392,136 @@ impl GameDriver for StaticBootstrapDriver {
         }))
     }
 
+    fn admin_request(&mut self, request: &crate::admin::Request) -> Result<String, DriverError> {
+        match request.name.as_str() {
+            "APPLY_SIM_STATE" => {
+                let [entry] = request.args.as_slice() else {
+                    return Err(DriverError("APPLY_SIM_STATE requires one SimStateWire entry".into()));
+                };
+                let wire_sim = self
+                    .apply_sim_state_wire(entry, 0, None)
+                    .map_err(|code| DriverError(format!("APPLY_SIM_STATE refused: {}", code.as_str())))?;
+                let pose = self
+                    .sim_poses
+                    .get(&wire_sim)
+                    .ok_or_else(|| DriverError("APPLY_SIM_STATE missing pose".into()))?;
+                let echo = visible_state::Sample::new(wire_sim, pose.motives, pose.buffs.clone())?
+                    .to_apply_wire()?;
+                Ok(crate::admin::report(&format!("applied|sim={wire_sim}|entry={echo}")))
+            }
+            "PROBE_SIM_STATE" => {
+                let [csv] = request.args.as_slice() else {
+                    return Err(DriverError("PROBE_SIM_STATE requires comma-separated Sim IDs".into()));
+                };
+                let ids: Vec<u64> = csv
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<u64>()
+                            .map_err(|_| DriverError("PROBE_SIM_STATE invalid Sim ID".into()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let report = self.probe_sim_state(&ids)?;
+                Ok(crate::admin::report(&report))
+            }
+            "SET_SIM_POSTURE" => {
+                let (sim_s, posture_s, obj_s) = match request.args.as_slice() {
+                    [sim_s, posture_s] => (sim_s.as_str(), posture_s.as_str(), None),
+                    [sim_s, posture_s, obj_s] => (
+                        sim_s.as_str(),
+                        posture_s.as_str(),
+                        (!obj_s.is_empty() && obj_s != "~").then_some(obj_s.as_str()),
+                    ),
+                    _ => {
+                        return Err(DriverError(
+                            "SET_SIM_POSTURE requires <simId> <posture> [objectId|-]".into(),
+                        ));
+                    }
+                };
+                let wire_sim: u64 = sim_s
+                    .parse()
+                    .map_err(|_| DriverError("SET_SIM_POSTURE invalid Sim ID".into()))?;
+                let category = PostureCategory::parse(posture_s)
+                    .ok_or_else(|| DriverError("SET_SIM_POSTURE invalid posture".into()))?;
+                let obj_id = obj_s
+                    .map(|s| {
+                        s.parse::<u64>()
+                            .map_err(|_| DriverError("SET_SIM_POSTURE invalid object ID".into()))
+                    })
+                    .transpose()?;
+                let (posture_type, container_id) = self
+                    .apply_sim_posture(wire_sim, category, obj_id, 0, None)
+                    .map_err(|code| DriverError(format!("SET_SIM_POSTURE refused: {}", code.as_str())))?;
+                Ok(crate::admin::report(&format!(
+                    "sim={wire_sim}|posture={posture_type}|container={container_id}"
+                )))
+            }
+            "SET_DOOR_STATE" => {
+                let (door_s, action, key) = match request.args.as_slice() {
+                    [door_s, action] => (door_s.as_str(), action.as_str(), 0u16),
+                    [door_s, action, key_s] => (
+                        door_s.as_str(),
+                        action.as_str(),
+                        key_s
+                            .parse::<u16>()
+                            .map_err(|_| DriverError("SET_DOOR_STATE invalid lock key".into()))?,
+                    ),
+                    _ => {
+                        return Err(DriverError(
+                            "SET_DOOR_STATE requires <doorId> <open|closed|locked|unlocked> [lockKey]".into(),
+                        ));
+                    }
+                };
+                let door_id: u64 = door_s
+                    .parse()
+                    .map_err(|_| DriverError("SET_DOOR_STATE invalid door ID".into()))?;
+                let (state_label, locked) = self
+                    .apply_door_state_transition(door_id, action, key, 0)
+                    .map_err(|code| DriverError(format!("SET_DOOR_STATE refused: {}", code.as_str())))?;
+                Ok(crate::admin::report(&format!(
+                    "door={door_id}|state={state_label}|locked={}",
+                    u8::from(locked)
+                )))
+            }
+            "DOOR_STATE" => {
+                let rows: Vec<String> = if let [door_s] = request.args.as_slice() {
+                    let door_id: u64 = door_s
+                        .parse()
+                        .map_err(|_| DriverError("DOOR_STATE invalid door ID".into()))?;
+                    let door = self
+                        .door_states
+                        .get(&door_id)
+                        .ok_or_else(|| DriverError("DOOR_STATE unknown door ID".into()))?;
+                    vec![format!(
+                        "{}:lot={}:state={}:locked={}:traversals={}",
+                        door.door_id,
+                        door.lot_id,
+                        door.state_label(),
+                        u8::from(door.locked),
+                        door.traversals
+                    )]
+                } else {
+                    self.door_states
+                        .values()
+                        .take(32)
+                        .map(|door| {
+                            format!(
+                                "{}:lot={}:state={}:locked={}:traversals={}",
+                                door.door_id,
+                                door.lot_id,
+                                door.state_label(),
+                                u8::from(door.locked),
+                                door.traversals
+                            )
+                        })
+                        .collect()
+                };
+                Ok(crate::admin::report(&rows.join(";")))
+            }
+            _ => Err(DriverError("unsupported static-bootstrap admin command".into())),
+        }
+    }
+
     fn probe_sim_state(&mut self, ids: &[u64]) -> Result<String, DriverError> {
         if ids.is_empty() {
             return Ok("-".into());
@@ -1748,17 +2532,25 @@ impl GameDriver for StaticBootstrapDriver {
             ));
         }
         self.visible_probe_seq = self.visible_probe_seq.saturating_add(1);
+        let claimed: BTreeSet<u64> = self.claimed_sims().into_iter().collect();
         let mut samples = Vec::with_capacity(ids.len());
         for &wire_sim in ids {
-            let Some(pose) = self.sim_poses.get_mut(&wire_sim) else {
+            if self.visible_probe_seq > 1 {
+                let mut transition_to = None;
+                if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+                    pose.posture_phase = pose.posture_phase.saturating_add(1);
+                    apply_posture_motive_step(pose);
+                    if !claimed.contains(&wire_sim) && pose.posture_phase.is_multiple_of(2) {
+                        transition_to = Some(next_unclaimed_posture_category(pose.posture_phase));
+                    }
+                }
+                if let Some(next_cat) = transition_to {
+                    let _ = self.apply_sim_posture(wire_sim, next_cat, None, 0, None);
+                }
+            }
+            let Some(pose) = self.sim_poses.get(&wire_sim) else {
                 continue;
             };
-            if self.visible_probe_seq > 1 {
-                let next_hunger = pose.motives[0] - 0.75;
-                pose.motives[0] = if next_hunger < 20.0 { 85.0 } else { next_hunger };
-                let next_fun = pose.motives[5] - 0.6;
-                pose.motives[5] = if next_fun < 20.0 { 80.0 } else { next_fun };
-            }
             samples.push(crate::visible_state::Sample::new(
                 wire_sim,
                 pose.motives,
@@ -1834,5 +2626,148 @@ fn nav_error_text(error: InputError) -> String {
         InputError::InvalidBinding => "invalid navigation binding".into(),
         InputError::AmbiguousCell => "ambiguous navigation cell".into(),
         InputError::Kernel(k) => format!("{k:?}"),
+    }
+}
+
+fn posture_buff_guid(kind: LotObjectKind) -> u64 {
+    match kind {
+        LotObjectKind::Chair => POSTURE_SEATED_BUFF_GUID,
+        LotObjectKind::Bed => POSTURE_RESTING_BUFF_GUID,
+        LotObjectKind::RabbitHole => POSTURE_RABBITHOLE_BUFF_GUID,
+        LotObjectKind::ActivityObject => POSTURE_OBJECTUSE_BUFF_GUID,
+    }
+}
+
+fn is_posture_buff_guid(guid: u64) -> bool {
+    matches!(
+        guid,
+        POSTURE_SEATED_BUFF_GUID
+            | POSTURE_RESTING_BUFF_GUID
+            | POSTURE_RABBITHOLE_BUFF_GUID
+            | POSTURE_OBJECTUSE_BUFF_GUID
+    )
+}
+
+fn find_free_lot_object(
+    lot_objects: &BTreeMap<u64, LotObjectRuntimeState>,
+    preferred_lot_id: u64,
+    kind: LotObjectKind,
+) -> Option<u64> {
+    lot_objects
+        .values()
+        .find(|obj| obj.lot_id == preferred_lot_id && obj.kind == kind && obj.occupant.is_none())
+        .or_else(|| {
+            lot_objects
+                .values()
+                .find(|obj| obj.kind == kind && obj.occupant.is_none())
+        })
+        .map(|obj| obj.object_id)
+}
+
+fn release_sim_object_binding(
+    sim_poses: &mut BTreeMap<u64, SimPose>,
+    lot_objects: &mut BTreeMap<u64, LotObjectRuntimeState>,
+    wire_sim: u64,
+) -> Option<u64> {
+    let mut released_obj = None;
+    for obj in lot_objects.values_mut() {
+        if obj.occupant == Some(wire_sim) {
+            obj.occupant = None;
+            released_obj = Some(obj.object_id);
+        }
+    }
+    if let Some(pose) = sim_poses.get_mut(&wire_sim) {
+        pose.posture_container = wire_sim;
+        pose.interaction_id = None;
+        pose.interaction_key = None;
+        pose.buffs.retain(|(guid, _)| !is_posture_buff_guid(*guid));
+    }
+    released_obj
+}
+
+fn bind_sim_to_lot_object(
+    sim_poses: &mut BTreeMap<u64, SimPose>,
+    lot_objects: &mut BTreeMap<u64, LotObjectRuntimeState>,
+    bindings: &Bindings,
+    wire_sim: u64,
+    obj_id: u64,
+    next_interaction_seq: &mut u64,
+) {
+    let _ = release_sim_object_binding(sim_poses, lot_objects, wire_sim);
+    let Some(obj) = lot_objects.get_mut(&obj_id) else {
+        return;
+    };
+    obj.occupant = Some(wire_sim);
+    obj.uses = obj.uses.saturating_add(1);
+    let interaction_id = *next_interaction_seq;
+    *next_interaction_seq = next_interaction_seq.saturating_add(1);
+    let identity = bindings
+        .cells
+        .get(obj.cell_id as usize)
+        .map_or((obj.lot_id, 0, 0), |b| (b.lot_id, b.room_id, b.level));
+    if let Some(pose) = sim_poses.get_mut(&wire_sim) {
+        pose.xyz_mm = obj.position_mm;
+        pose.identity = identity;
+        pose.posture_container = obj_id;
+        pose.posture_type = obj.kind.posture_type().into();
+        pose.interaction_id = Some(interaction_id);
+        pose.interaction_key = Some(obj.kind.interaction_key().into());
+        pose.buffs.insert((posture_buff_guid(obj.kind), obj_id));
+    }
+}
+
+fn clamp_motive(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 50.0;
+    }
+    value.clamp(0.0, 100.0)
+}
+
+fn apply_posture_motive_step(pose: &mut SimPose) {
+    match PostureCategory::classify(&pose.posture_type) {
+        PostureCategory::Standing | PostureCategory::Walking | PostureCategory::Other => {
+            pose.motives[0] = if pose.motives[0] < 20.0 {
+                85.0
+            } else {
+                clamp_motive(pose.motives[0] - 0.75)
+            };
+            pose.motives[5] = if pose.motives[5] < 20.0 {
+                80.0
+            } else {
+                clamp_motive(pose.motives[5] - 0.6)
+            };
+        }
+        PostureCategory::Seated => {
+            pose.motives[1] = clamp_motive(pose.motives[1] + 0.65);
+            pose.motives[3] = clamp_motive(pose.motives[3] + 0.55);
+            pose.motives[0] = clamp_motive(pose.motives[0] - 0.35);
+        }
+        PostureCategory::RestingBed => {
+            pose.motives[1] = if pose.motives[1] > 97.0 {
+                65.0
+            } else {
+                clamp_motive(pose.motives[1] + 1.5)
+            };
+            pose.motives[0] = clamp_motive(pose.motives[0] - 0.45);
+        }
+        PostureCategory::RabbitHole => {
+            pose.motives[3] = clamp_motive(pose.motives[3] + 1.15);
+            pose.motives[5] = clamp_motive(pose.motives[5] + 0.85);
+            pose.motives[0] = clamp_motive(pose.motives[0] - 0.5);
+        }
+        PostureCategory::ObjectUse => {
+            pose.motives[5] = clamp_motive(pose.motives[5] + 1.35);
+            pose.motives[4] = clamp_motive(pose.motives[4] - 0.45);
+        }
+    }
+}
+
+fn next_unclaimed_posture_category(phase: u64) -> PostureCategory {
+    match (phase / 2) % 5 {
+        1 => PostureCategory::Seated,
+        2 => PostureCategory::RestingBed,
+        3 => PostureCategory::RabbitHole,
+        4 => PostureCategory::ObjectUse,
+        _ => PostureCategory::Standing,
     }
 }

@@ -20,6 +20,7 @@ DEFAULT_PUBLIC_PORT = 34019
 DEFAULT_ADMIN_ENDPOINT = ("127.0.0.1", 34029)
 DEFAULT_ACTOR_ALICE = 1001
 DEFAULT_ACTOR_BOB = 1002
+DEFAULT_UNCLAIMED_CHARLIE = 1003
 DOOR_PATH_TYPE = "2147483648"
 
 
@@ -115,6 +116,77 @@ def parse_sim_state_changed(fields: list[str]) -> dict[str, object]:
             g_s, o_s = item[1:-1].split(";", 1)
             buffs.append([int(g_s), int(o_s)])
     return {"sim_id": sim_id, "motives": motives, "buffs": buffs}
+
+
+def parse_door_state_changed(fields: list[str]) -> dict[str, object]:
+    """Parse a 5-field DoorStateChanged event."""
+    if len(fields) != 5:
+        raise ValueError(f"expected 5 DoorStateChanged fields, got {len(fields)}: {fields!r}")
+    return {
+        "door_id": int(fields[0]),
+        "lot_id": int(fields[1]),
+        "state": fields[2],
+        "locked": fields[3] == "1",
+        "actor_sim_id": int(fields[4]),
+    }
+
+
+def parse_sim_posture_changed(fields: list[str]) -> dict[str, object]:
+    """Parse a 5-field SimPostureChanged event."""
+    if len(fields) != 5:
+        raise ValueError(f"expected 5 SimPostureChanged fields, got {len(fields)}: {fields!r}")
+    return {
+        "sim_id": int(fields[0]),
+        "posture_type": _hex_decode(fields[1]),
+        "container_id": int(fields[2]),
+        "lot_id": int(fields[3]),
+        "interaction_key": _hex_decode(fields[4]),
+    }
+
+
+def parse_door_states_ack(ack_line: str) -> list[dict[str, object]]:
+    """Parse `ACK|<corr>|QueryDoorState|<id:lot:state:locked:traversals>|...`."""
+    parts = ack_line.split("|")
+    if len(parts) < 3 or parts[0] != "ACK" or parts[2] != "QueryDoorState":
+        raise ValueError(f"unexpected QueryDoorState ACK: {ack_line!r}")
+    doors: list[dict[str, object]] = []
+    for token in parts[3:]:
+        if not token:
+            continue
+        door_s, lot_s, state_s, locked_s, trav_s = token.split(":")
+        doors.append(
+            {
+                "door_id": int(door_s),
+                "lot_id": int(lot_s),
+                "state": state_s,
+                "locked": locked_s == "1",
+                "traversals": int(trav_s),
+            }
+        )
+    return doors
+
+
+def parse_lot_objects_ack(ack_line: str) -> list[dict[str, object]]:
+    """Parse `ACK|<corr>|QueryLotObjects|<id:lot:kind:x,y,z:occupant>|...`."""
+    parts = ack_line.split("|")
+    if len(parts) < 3 or parts[0] != "ACK" or parts[2] != "QueryLotObjects":
+        raise ValueError(f"unexpected QueryLotObjects ACK: {ack_line!r}")
+    objs: list[dict[str, object]] = []
+    for token in parts[3:]:
+        if not token:
+            continue
+        obj_s, lot_s, kind_s, pos_s, occ_s = token.split(":")
+        x_s, y_s, z_s = pos_s.split(",")
+        objs.append(
+            {
+                "object_id": int(obj_s),
+                "lot_id": int(lot_s),
+                "kind": kind_s,
+                "position_mm": [int(x_s), int(y_s), int(z_s)],
+                "occupant": int(occ_s),
+            }
+        )
+    return objs
 
 
 def parse_sim_animation(fields: list[str]) -> list[str]:
@@ -373,6 +445,19 @@ class LineClient:
             self.pending.append(line)
         raise TimeoutError(f"timed out waiting for event {kind}")
 
+    def drain_events(self, kind: str) -> list[list[str]]:
+        """Pop all already-buffered events of `kind` from `self.pending`."""
+        matched: list[list[str]] = []
+        remaining: list[str] = []
+        for queued in self.pending:
+            parsed = _parse_event(queued)
+            if parsed is not None and parsed[0] == kind:
+                matched.append(parsed[1])
+            else:
+                remaining.append(queued)
+        self.pending = remaining
+        return matched
+
     def read_bulk_bytes(self, bulk_ref: str, deadline: float) -> bytes:
         if not bulk_ref.startswith("b") or not bulk_ref[1:].isdigit():
             raise ValueError(f"invalid bulk ref: {bulk_ref!r}")
@@ -502,6 +587,91 @@ def query_status(admin_host: str, admin_port: int, timeout: float = 5.0) -> dict
     }
 
 
+def _exercise_postures_and_doors(
+    peer: LineClient,
+    start_corr: int,
+    deadline: float,
+) -> dict[str, object]:
+    """Verify door open/close/lock transitions, 5 posture families, lot objects, and ApplySimState."""
+    corr = start_corr
+    door_events = [parse_door_state_changed(f) for f in peer.drain_events("DoorStateChanged")]
+    if not any(ev["state"] == "Open" for ev in door_events) or not any(
+        ev["state"] == "Closed" for ev in door_events
+    ):
+        raise AssertionError(f"expected Open and Closed DoorStateChanged during walk: {door_events!r}")
+
+    doors_ack = peer.exchange(f"CMD|{corr}|QueryDoorState|{corr}|1|~")
+    doors = parse_door_states_ack(doors_ack)
+    if not doors or not any(int(d["traversals"]) >= 1 for d in doors):
+        raise AssertionError(f"expected traversed doors from QueryDoorState: {doors!r}")
+    corr += 1
+
+    objs_ack = peer.exchange(f"CMD|{corr}|QueryLotObjects|{corr}|1|~")
+    lot_objects = parse_lot_objects_ack(objs_ack)
+    kinds = {str(obj["kind"]) for obj in lot_objects}
+    for required_kind in ("Chair", "Bed", "RabbitHole", "ActivityObject"):
+        if required_kind not in kinds:
+            raise AssertionError(f"missing {required_kind} in QueryLotObjects: {lot_objects!r}")
+    corr += 1
+
+    postures_verified: list[str] = []
+    for req_kind, expected_posture in (
+        ("Seated", "SittingPosture"),
+        ("RestingBed", "SleepingPosture"),
+        ("RabbitHole", "InRabbitHolePosture"),
+        ("ObjectUse", "ObjectUsePosture"),
+        ("Standing", "StandingPosture"),
+    ):
+        ack = peer.exchange(f"CMD|{corr}|SetSimPosture|{corr}|1|{DEFAULT_ACTOR_ALICE}|{req_kind}|~")
+        if not ack.startswith(f"ACK|{corr}|SetSimPosture|{DEFAULT_ACTOR_ALICE}|{expected_posture}|"):
+            raise AssertionError(f"unexpected SetSimPosture ACK for {req_kind}: {ack!r}")
+        ev_fields, _ = peer.next_event("SimPostureChanged", deadline)
+        parsed_posture = parse_sim_posture_changed(ev_fields)
+        if parsed_posture["posture_type"] != expected_posture:
+            raise AssertionError(f"unexpected SimPostureChanged: {parsed_posture!r}")
+        postures_verified.append(str(parsed_posture["posture_type"]))
+        corr += 1
+
+    apply_entry = f"{DEFAULT_UNCLAIMED_CHARLIE}:92.5,84.0,75.5,66.0,57.5,48.0:24577/{DEFAULT_UNCLAIMED_CHARLIE}"
+    apply_ack = peer.exchange(f"CMD|{corr}|ApplySimState|{corr}|1|{apply_entry}")
+    if apply_ack != f"ACK|{corr}|ApplySimState|{DEFAULT_UNCLAIMED_CHARLIE}":
+        raise AssertionError(f"unexpected ApplySimState ACK: {apply_ack!r}")
+    corr += 1
+
+    applied_state: dict[str, object] | None = None
+    while time.monotonic() < deadline:
+        sf, _ = peer.next_event("SimStateChanged", deadline)
+        parsed_state = parse_sim_state_changed(sf)
+        if parsed_state["sim_id"] == DEFAULT_UNCLAIMED_CHARLIE and [24577, DEFAULT_UNCLAIMED_CHARLIE] in parsed_state["buffs"]:
+            applied_state = parsed_state
+            break
+    if applied_state is None:
+        raise AssertionError("timed out waiting for ApplySimState SimStateChanged")
+
+    first_door_id = int(doors[0]["door_id"])
+    lock_ack = peer.exchange(f"CMD|{corr}|SetDoorState|{corr}|1|{first_door_id}|locked|77")
+    if lock_ack != f"ACK|{corr}|SetDoorState|{first_door_id}|Locked|locked=1":
+        raise AssertionError(f"unexpected SetDoorState lock ACK: {lock_ack!r}")
+    corr += 1
+    locked_refusal = peer.exchange(f"CMD|{corr}|SetDoorState|{corr}|1|{first_door_id}|open")
+    if locked_refusal != f"ERR|{corr}|RouteFailed|SetDoorState|":
+        raise AssertionError(f"expected RouteFailed opening locked door, got {locked_refusal!r}")
+    corr += 1
+    unlock_ack = peer.exchange(f"CMD|{corr}|SetDoorState|{corr}|1|{first_door_id}|unlocked")
+    if unlock_ack != f"ACK|{corr}|SetDoorState|{first_door_id}|Closed|locked=0":
+        raise AssertionError(f"unexpected SetDoorState unlock ACK: {unlock_ack!r}")
+
+    return {
+        "door_state_events": len(door_events),
+        "door_traversals_total": sum(int(d["traversals"]) for d in doors),
+        "lot_objects_count": len(lot_objects),
+        "postures_verified": postures_verified,
+        "apply_sim_state_verified": True,
+        "apply_sim_state_motives": applied_state["motives"],
+        "locked_door_refusal": locked_refusal,
+    }
+
+
 def _verify_client_sessions(
     connect_ep: tuple[str, int],
     client_count: int,
@@ -604,6 +774,7 @@ def _verify_client_sessions(
             visible_state = parse_sim_state_changed(state_fields)
             if int(visible_state["sim_id"]) in claimed_ids:
                 raise AssertionError(f"visible_state emitted claimed Sim {visible_state['sim_id']}")
+            transitions = _exercise_postures_and_doors(c1, 9, time.monotonic() + timeout)
 
             return {
                 "world_folder": _hex_decode(world_fields[0]),
@@ -629,6 +800,7 @@ def _verify_client_sessions(
                 "visible_state_sim_id": visible_state["sim_id"],
                 "visible_state_motives": visible_state["motives"],
                 "visible_state_buffs": visible_state["buffs"],
+                **transitions,
             }
 
         walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|5|0")
@@ -670,6 +842,7 @@ def _verify_client_sessions(
         visible_state = parse_sim_state_changed(state_fields)
         if int(visible_state["sim_id"]) in claimed_ids:
             raise AssertionError(f"visible_state emitted claimed Sim {visible_state['sim_id']}")
+        transitions = _exercise_postures_and_doors(c1, 9, time.monotonic() + timeout)
 
         return {
             "world_folder": _hex_decode(world_fields[0]),
@@ -685,6 +858,7 @@ def _verify_client_sessions(
             "visible_state_sim_id": visible_state["sim_id"],
             "visible_state_motives": visible_state["motives"],
             "visible_state_buffs": visible_state["buffs"],
+            **transitions,
         }
     finally:
         for peer in peers:

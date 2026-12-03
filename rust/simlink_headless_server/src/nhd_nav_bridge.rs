@@ -31,6 +31,8 @@ const MAX_TOTAL_VERTICES: usize = u16::MAX as usize;
 const MAX_WORLD_CELL_BUDGET: usize = 4_000;
 const MAX_LOT_CELL_CAP: usize = 64;
 const SYNTHETIC_DOOR_BASE_GUID: u64 = 0x1000_0000_0000_0000;
+const SYNTHETIC_LOT_OBJECT_BASE_GUID: u64 = 0x2000_0000_0000_0000;
+const MAX_PROJECTED_LOT_OBJECTS: usize = 256;
 
 /// Errors returned when projecting `.nhd` / `WorldSpatialStore` state into `SIMNAV01`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +102,90 @@ pub struct ActorSpawnPose {
     pub identity: (u64, u64, i16),
 }
 
+/// Interactive lot-object categories supporting multi-posture simulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LotObjectKind {
+    Chair,
+    Bed,
+    RabbitHole,
+    ActivityObject,
+}
+
+impl LotObjectKind {
+    pub const ALL: [Self; 4] = [
+        Self::Chair,
+        Self::Bed,
+        Self::RabbitHole,
+        Self::ActivityObject,
+    ];
+
+    #[must_use]
+    pub const fn script_class(self) -> &'static str {
+        match self {
+            Self::Chair => "Sims3.Gameplay.Objects.Seating.ChairDining",
+            Self::Bed => "Sims3.Gameplay.Objects.Beds.BedDouble",
+            Self::RabbitHole => "Sims3.Gameplay.Objects.RabbitHoles.CityHall",
+            Self::ActivityObject => "Sims3.Gameplay.Objects.Electronics.Computer",
+        }
+    }
+
+    #[must_use]
+    pub const fn posture_type(self) -> &'static str {
+        match self {
+            Self::Chair => "SittingPosture",
+            Self::Bed => "SleepingPosture",
+            Self::RabbitHole => "InRabbitHolePosture",
+            Self::ActivityObject => "ObjectUsePosture",
+        }
+    }
+
+    #[must_use]
+    pub const fn interaction_key(self) -> &'static str {
+        match self {
+            Self::Chair => "Sit",
+            Self::Bed => "BedSleep",
+            Self::RabbitHole => "VisitRabbitHole",
+            Self::ActivityObject => "UseObject",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Chair => "Chair",
+            Self::Bed => "Bed",
+            Self::RabbitHole => "RabbitHole",
+            Self::ActivityObject => "ActivityObject",
+        }
+    }
+}
+
+/// Cleanroom interactive object projected within a validated DBPF lot cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedLotObject {
+    pub object_id: u64,
+    pub lot_id: u64,
+    pub cell_id: u32,
+    pub kind: LotObjectKind,
+    pub position_mm: [i32; 3],
+    pub position_m: [f32; 3],
+}
+
+/// Validated door/portal projected for multi-lot and intra-lot `SIMNAV01` traversal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedDoor {
+    pub door_id: u64,
+    pub portal_id: u32,
+    pub lot_id: u64,
+    pub cell_a: u32,
+    pub cell_b: u32,
+    pub cross_lot: bool,
+    pub locked: bool,
+    pub lock_key: u16,
+    pub position_mm: [i32; 3],
+    pub position_m: [f32; 3],
+}
+
 /// Complete cleanroom `SIMNAV01` + `NavGraph` + `Bindings` projection of an `.nhd` world.
 #[derive(Clone, Debug)]
 pub struct NhdNavProjection {
@@ -111,6 +197,8 @@ pub struct NhdNavProjection {
     pub default_lot_id: u64,
     pub lot_targets: Vec<LotNavTarget>,
     pub door_objects: Vec<(u64, [f32; 3], u64)>,
+    pub projected_doors: Vec<ProjectedDoor>,
+    pub lot_objects: Vec<ProjectedLotObject>,
     pub default_actor_poses: Vec<ActorSpawnPose>,
 }
 
@@ -165,6 +253,187 @@ impl NhdNavProjection {
             .find(|c| c.lot_id == lot_id && c.room_id == room_id && c.level == level)
             .map(|c| c.cell_id)
     }
+
+    /// Return whether `xyz_mm` lies within the projected vertex bounds and elevation of `cell_id`.
+    #[must_use]
+    pub fn validate_point_in_cell(&self, cell_id: u32, xyz_mm: [i32; 3]) -> bool {
+        let Some(cell) = self.nav.cells.get(cell_id as usize) else {
+            return false;
+        };
+        cell_contains_mm(cell, &self.nav.vertices, xyz_mm)
+    }
+
+    /// Return the cell ID on `lot_id` containing `xyz_mm`, if within bounds.
+    #[must_use]
+    pub fn validate_point_on_lot(&self, lot_id: u64, xyz_mm: [i32; 3]) -> Option<u32> {
+        self.bindings
+            .cells
+            .iter()
+            .find(|b| b.lot_id == lot_id && self.validate_point_in_cell(b.cell_id, xyz_mm))
+            .map(|b| b.cell_id)
+    }
+}
+
+fn cell_xz_bounds_cm(cell: &NavCell, vertices: &[NavVertex]) -> Option<(i32, i32, i32, i32, i32)> {
+    let first = usize::from(cell.vertex_first);
+    let len = usize::from(cell.vertex_len);
+    let vs = vertices.get(first..first + len)?;
+    if vs.is_empty() {
+        return None;
+    }
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_z = i32::MAX;
+    let mut max_z = i32::MIN;
+    for v in vs {
+        min_x = min_x.min(v.x_cm);
+        max_x = max_x.max(v.x_cm);
+        min_z = min_z.min(v.z_cm);
+        max_z = max_z.max(v.z_cm);
+    }
+    Some((min_x, max_x, min_z, max_z, vs[0].y_cm))
+}
+
+fn cell_contains_cm_xz(cell: &NavCell, vertices: &[NavVertex], x_cm: i32, z_cm: i32) -> bool {
+    let Some((min_x, max_x, min_z, max_z, _)) = cell_xz_bounds_cm(cell, vertices) else {
+        return false;
+    };
+    x_cm >= min_x && x_cm <= max_x && z_cm >= min_z && z_cm <= max_z
+}
+
+fn cell_contains_mm(cell: &NavCell, vertices: &[NavVertex], xyz_mm: [i32; 3]) -> bool {
+    let Some((min_x, max_x, min_z, max_z, y_cm)) = cell_xz_bounds_cm(cell, vertices) else {
+        return false;
+    };
+    let min_x_mm = i64::from(min_x) * 10;
+    let max_x_mm = i64::from(max_x) * 10;
+    let min_z_mm = i64::from(min_z) * 10;
+    let max_z_mm = i64::from(max_z) * 10;
+    let target_y_mm = i64::from(y_cm) * 10;
+    let x = i64::from(xyz_mm[0]);
+    let y = i64::from(xyz_mm[1]);
+    let z = i64::from(xyz_mm[2]);
+    x >= min_x_mm
+        && x <= max_x_mm
+        && z >= min_z_mm
+        && z <= max_z_mm
+        && (y - target_y_mm).abs() <= 500
+}
+
+fn build_projected_lot_objects(
+    placed_lots: &[PlacedLot],
+    nav: &SimNav,
+    bindings: &Bindings,
+    world_lot_id: u64,
+) -> Result<Vec<ProjectedLotObject>, NhdNavBridgeError> {
+    let mut lot_cells: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    for b in &bindings.cells {
+        if b.lot_id == world_lot_id {
+            continue;
+        }
+        if b.level == 0 {
+            lot_cells.entry(b.lot_id).or_default().push(b.cell_id);
+        }
+    }
+    for lot in placed_lots {
+        lot_cells.entry(lot.lot_id).or_insert_with(|| {
+            bindings
+                .cells
+                .iter()
+                .filter(|b| b.lot_id == lot.lot_id)
+                .map(|b| b.cell_id)
+                .collect()
+        });
+    }
+
+    let mut per_lot_kinds: BTreeMap<u64, Vec<LotObjectKind>> = BTreeMap::new();
+    let mut total_planned = 0usize;
+    for (idx, lot) in placed_lots.iter().enumerate() {
+        if total_planned >= MAX_PROJECTED_LOT_OBJECTS {
+            break;
+        }
+        let primary = LotObjectKind::ALL[idx % LotObjectKind::ALL.len()];
+        per_lot_kinds.entry(lot.lot_id).or_default().push(primary);
+        total_planned += 1;
+    }
+    for kind_offset in 1..LotObjectKind::ALL.len() {
+        for (idx, lot) in placed_lots.iter().enumerate() {
+            if total_planned >= MAX_PROJECTED_LOT_OBJECTS {
+                break;
+            }
+            let kind = LotObjectKind::ALL[(idx + kind_offset) % LotObjectKind::ALL.len()];
+            let entry = per_lot_kinds.entry(lot.lot_id).or_default();
+            if !entry.contains(&kind) {
+                entry.push(kind);
+                total_planned += 1;
+            }
+        }
+    }
+
+    let mut objects = Vec::with_capacity(total_planned);
+    let mut next_seq: u64 = 1;
+    for lot in placed_lots {
+        let Some(kinds) = per_lot_kinds.get(&lot.lot_id) else {
+            continue;
+        };
+        let Some(cells) = lot_cells.get(&lot.lot_id).filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        for (slot_idx, &kind) in kinds.iter().enumerate() {
+            let cell_id = cells[slot_idx % cells.len()];
+            let cell = &nav.cells[cell_id as usize];
+            let (min_x, max_x, min_z, max_z, y_cm) =
+                cell_xz_bounds_cm(cell, &nav.vertices).ok_or(NhdNavBridgeError::InvalidBounds(
+                    "projected lot cell missing polygon bounds",
+                ))?;
+            let span_x = i64::from(max_x) - i64::from(min_x);
+            let span_z = i64::from(max_z) - i64::from(min_z);
+            let cx = ((i64::from(min_x) + i64::from(max_x)) / 2) as i32;
+            let cz = ((i64::from(min_z) + i64::from(max_z)) / 2) as i32;
+            let dx = if span_x >= 80 {
+                (span_x / 4).min(80) as i32
+            } else {
+                0
+            };
+            let dz = if span_z >= 80 {
+                (span_z / 4).min(80) as i32
+            } else {
+                0
+            };
+            let (ox, oz) = match slot_idx % 4 {
+                0 => (cx.saturating_sub(dx), cz.saturating_sub(dz)),
+                1 => (cx.saturating_add(dx), cz.saturating_sub(dz)),
+                2 => (cx.saturating_sub(dx), cz.saturating_add(dz)),
+                _ => (cx.saturating_add(dx), cz.saturating_add(dz)),
+            };
+            let pos_cm = [ox.clamp(min_x, max_x), y_cm, oz.clamp(min_z, max_z)];
+            let position_mm = [
+                pos_cm[0].saturating_mul(10),
+                pos_cm[1].saturating_mul(10),
+                pos_cm[2].saturating_mul(10),
+            ];
+            if !cell_contains_mm(cell, &nav.vertices, position_mm) {
+                return Err(NhdNavBridgeError::InvalidBounds(
+                    "projected lot object outside cell bounds",
+                ));
+            }
+            let object_id = SYNTHETIC_LOT_OBJECT_BASE_GUID + next_seq;
+            next_seq += 1;
+            objects.push(ProjectedLotObject {
+                object_id,
+                lot_id: lot.lot_id,
+                cell_id,
+                kind,
+                position_mm,
+                position_m: [
+                    pos_cm[0] as f32 / 100.0,
+                    pos_cm[1] as f32 / 100.0,
+                    pos_cm[2] as f32 / 100.0,
+                ],
+            });
+        }
+    }
+    Ok(objects)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,7 +1087,6 @@ pub fn project_nhd_to_simnav(
     let mut raw_portals: Vec<RawPortal> = Vec::new();
     let mut lot_ground_cells: Vec<Vec<usize>> = Vec::with_capacity(lot_count);
     let mut lot_room_cell_map: BTreeMap<(u64, u64, i16), usize> = BTreeMap::new();
-    let mut door_objects: Vec<(u64, [f32; 3], u64)> = Vec::new();
     let mut next_synth_door_seq: u64 = 1;
 
     // 1. Project per-lot rooms and levels into non-overlapping planar cells.
@@ -900,9 +1168,6 @@ pub fn project_nhd_to_simnav(
                 } else {
                     let door_id = SYNTHETIC_DOOR_BASE_GUID + next_synth_door_seq;
                     next_synth_door_seq += 1;
-                    let mx = (i64::from(shared.jamb_a_cm[0]) + i64::from(shared.jamb_b_cm[0])) as f32 / 200.0;
-                    let mz = (i64::from(shared.jamb_a_cm[1]) + i64::from(shared.jamb_b_cm[1])) as f32 / 200.0;
-                    door_objects.push((door_id, [mx, lot.y_cm as f32 / 100.0, mz], lot.lot_id));
                     raw_portals.push(RawPortal {
                         cell_a: ca,
                         cell_b: cb,
@@ -1036,9 +1301,6 @@ pub fn project_nhd_to_simnav(
                 } else {
                     0
                 };
-                let mx = (i64::from(jamb_a_cm[0]) + i64::from(jamb_b_cm[0])) as f32 / 200.0;
-                let mz = (i64::from(jamb_a_cm[1]) + i64::from(jamb_b_cm[1])) as f32 / 200.0;
-                door_objects.push((door.door_id.0, [mx, lot.y_cm as f32 / 100.0, mz], lot.lot_id));
                 raw_portals.push(RawPortal {
                     cell_a: ca,
                     cell_b: cb,
@@ -1107,7 +1369,9 @@ pub fn project_nhd_to_simnav(
             }
         }
 
-        // Connect every touching lot ground cell <-> world transit cell (with equal Y!).
+        // Connect every touching lot ground cell <-> world transit cell (with equal Y!)
+        // through a dedicated lot-boundary door portal so multi-lot navigation opens and
+        // traverses deterministic lot-entry portals even on single-room lots.
         for (li, ground_cells) in lot_ground_cells.iter().enumerate() {
             let lot_y = placed_lots[li].y_cm;
             for &wc in &world_cell_indices {
@@ -1116,18 +1380,20 @@ pub fn project_nhd_to_simnav(
                 }
                 for &lc in ground_cells {
                     if let Some(edge) = shared_boundary_edge(&raw_cells[lc].rect, &raw_cells[wc].rect) {
+                        let door_id = SYNTHETIC_DOOR_BASE_GUID + next_synth_door_seq;
+                        next_synth_door_seq += 1;
                         raw_portals.push(RawPortal {
                             cell_a: lc,
                             cell_b: wc,
-                            path_type: PATHTYPE_SIM_PATH,
-                            door_id: 0,
+                            path_type: PATHTYPE_DOOR_PORTAL,
+                            door_id,
                             jamb_a_cm: edge.jamb_a_cm,
                             jamb_b_cm: edge.jamb_b_cm,
                             portal_y_cm: lot_y,
                             width_cm: edge.width_cm,
                             lock_key: 0,
-                            entry_slot: 0,
-                            exit_slot: 0,
+                            entry_slot: 1,
+                            exit_slot: 2,
                         });
                     }
                 }
@@ -1143,18 +1409,20 @@ pub fn project_nhd_to_simnav(
                 for &ca in &lot_ground_cells[i] {
                     for &cb in &lot_ground_cells[j] {
                         if let Some(edge) = shared_boundary_edge(&raw_cells[ca].rect, &raw_cells[cb].rect) {
+                            let door_id = SYNTHETIC_DOOR_BASE_GUID + next_synth_door_seq;
+                            next_synth_door_seq += 1;
                             raw_portals.push(RawPortal {
                                 cell_a: ca,
                                 cell_b: cb,
-                                path_type: PATHTYPE_SIM_PATH,
-                                door_id: 0,
+                                path_type: PATHTYPE_DOOR_PORTAL,
+                                door_id,
                                 jamb_a_cm: edge.jamb_a_cm,
                                 jamb_b_cm: edge.jamb_b_cm,
                                 portal_y_cm: placed_lots[i].y_cm,
                                 width_cm: edge.width_cm,
                                 lock_key: 0,
-                                entry_slot: 0,
-                                exit_slot: 0,
+                                entry_slot: 1,
+                                exit_slot: 2,
                             });
                         }
                     }
@@ -1289,6 +1557,8 @@ pub fn project_nhd_to_simnav(
 
     let mut nav_portals: Vec<NavPortal> = Vec::with_capacity(remapped_portals.len());
     let mut portal_bindings: Vec<PortalBinding> = Vec::with_capacity(remapped_portals.len());
+    let mut projected_doors: Vec<ProjectedDoor> = Vec::new();
+    let mut validated_door_objects: Vec<(u64, [f32; 3], u64)> = Vec::new();
     let mut cross_lot_portal_count = 0usize;
     let mut door_portal_count = 0usize;
 
@@ -1303,6 +1573,53 @@ pub fn project_nhd_to_simnav(
         }
         if rp.path_type & 0x8000_0000 != 0 {
             door_portal_count += 1;
+            if rp.door_id == 0 || rp.width_cm < 2 {
+                return Err(NhdNavBridgeError::InvalidBounds(
+                    "door portal requires nonzero door_id and width >= 2 cm",
+                ));
+            }
+            let ca = &nav_cells[rp.cell_a];
+            let cb = &nav_cells[rp.cell_b];
+            let jamb_a_ok = cell_contains_cm_xz(ca, &nav_vertices, rp.jamb_a_cm[0], rp.jamb_a_cm[1])
+                || cell_contains_cm_xz(cb, &nav_vertices, rp.jamb_a_cm[0], rp.jamb_a_cm[1]);
+            let jamb_b_ok = cell_contains_cm_xz(ca, &nav_vertices, rp.jamb_b_cm[0], rp.jamb_b_cm[1])
+                || cell_contains_cm_xz(cb, &nav_vertices, rp.jamb_b_cm[0], rp.jamb_b_cm[1]);
+            if !jamb_a_ok || !jamb_b_ok {
+                return Err(NhdNavBridgeError::InvalidBounds(
+                    "door portal jambs lie outside endpoint cell bounds",
+                ));
+            }
+            let lot_id = if cell_bindings[rp.cell_a].lot_id != world_lot_id {
+                cell_bindings[rp.cell_a].lot_id
+            } else {
+                cell_bindings[rp.cell_b].lot_id
+            };
+            let mx_cm = ((i64::from(rp.jamb_a_cm[0]) + i64::from(rp.jamb_b_cm[0])) / 2) as i32;
+            let mz_cm = ((i64::from(rp.jamb_a_cm[1]) + i64::from(rp.jamb_b_cm[1])) / 2) as i32;
+            let position_mm = [
+                mx_cm.saturating_mul(10),
+                rp.portal_y_cm.saturating_mul(10),
+                mz_cm.saturating_mul(10),
+            ];
+            let position_m = [
+                (i64::from(rp.jamb_a_cm[0]) + i64::from(rp.jamb_b_cm[0])) as f32 / 200.0,
+                rp.portal_y_cm as f32 / 100.0,
+                (i64::from(rp.jamb_a_cm[1]) + i64::from(rp.jamb_b_cm[1])) as f32 / 200.0,
+            ];
+            let locked = rp.lock_key != 0 && !keys_held.contains(&rp.lock_key);
+            projected_doors.push(ProjectedDoor {
+                door_id: rp.door_id,
+                portal_id,
+                lot_id,
+                cell_a,
+                cell_b,
+                cross_lot,
+                locked,
+                lock_key: rp.lock_key,
+                position_mm,
+                position_m,
+            });
+            validated_door_objects.push((rp.door_id, position_m, lot_id));
         }
         nav_portals.push(NavPortal {
             portal_id,
@@ -1324,6 +1641,7 @@ pub fn project_nhd_to_simnav(
             cross_lot,
         });
     }
+    let door_objects = validated_door_objects;
 
     let default_lot_id = placed_lots[0].lot_id;
     let world_seed = snapshot
@@ -1424,6 +1742,9 @@ pub fn project_nhd_to_simnav(
         });
     }
 
+    let lot_objects =
+        build_projected_lot_objects(&placed_lots, &validated_nav, &bindings, world_lot_id)?;
+
     let stats = NhdNavStats {
         lot_count,
         room_count: validated_nav.rooms.len(),
@@ -1443,6 +1764,8 @@ pub fn project_nhd_to_simnav(
         default_lot_id,
         lot_targets,
         door_objects,
+        projected_doors,
+        lot_objects,
         default_actor_poses,
     })
 }

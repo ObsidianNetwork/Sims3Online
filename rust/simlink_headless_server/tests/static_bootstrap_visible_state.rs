@@ -302,3 +302,218 @@ fn dbpf_multilot_attach_publishes_unclaimed_visible_state_and_posture() {
 
     server.shutdown().unwrap();
 }
+
+#[test]
+fn apply_sim_state_and_five_posture_transitions_emit_wire_deltas_and_enforce_guards() {
+    let server = RunningServer::start_configured(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        Some(TcpListener::bind("127.0.0.1:0").unwrap()),
+        || Ok(StaticBootstrapDriver::new()),
+        8,
+        StreamOptions {
+            base_interval_ms: 15.0,
+            ..StreamOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut c1 = common::Peer::connect(&server);
+    let mut c2 = common::Peer::connect(&server);
+    assert!(c1
+        .exchange(&format!("CMD|1|JoinSession|1|1|{}|~", hex_encode("P1")))
+        .starts_with("ACK|1|JoinSession|"));
+    assert!(c2
+        .exchange(&format!("CMD|1|JoinSession|1|2|{}|~", hex_encode("P2")))
+        .starts_with("ACK|1|JoinSession|"));
+    assert_eq!(
+        c1.exchange(&format!("CMD|2|ClaimSim|2|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_ALICE}")
+    );
+    assert_eq!(
+        c2.exchange(&format!("CMD|2|ClaimSim|2|2|{DEFAULT_ACTOR_BOB}")),
+        format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_BOB}")
+    );
+
+    // Admin APPLY_SIM_STATE updates unclaimed Charlie and emits SimStateChanged onto wire.
+    let admin_addr = server.admin_addr().unwrap();
+    let apply_reply = admin_query(
+        admin_addr,
+        &format!("APPLY_SIM_STATE {DEFAULT_UNCLAIMED_CHARLIE}:91.5,82.0,73.5,64.0,55.0,46.5:20481/{DEFAULT_UNCLAIMED_CHARLIE}"),
+    );
+    assert!(apply_reply.contains(&format!("applied|sim={DEFAULT_UNCLAIMED_CHARLIE}")), "{apply_reply}");
+
+    let mut saw_applied = false;
+    for _ in 0..8 {
+        let ev = read_until_event(&mut c1, "SimStateChanged");
+        if ev.fields[0] == DEFAULT_UNCLAIMED_CHARLIE.to_string()
+            && ev.fields[1].contains("91.5")
+            && ev.fields[2].contains("20481")
+        {
+            saw_applied = true;
+            break;
+        }
+    }
+    assert!(saw_applied, "expected APPLY_SIM_STATE values on SimStateChanged stream");
+
+    // Cross-player ApplySimState and SetSimPosture are refused fail-closed.
+    assert_eq!(
+        c2.exchange(&format!(
+            "CMD|3|ApplySimState|3|2|{DEFAULT_ACTOR_ALICE}:50,50,50,50,50,50:-"
+        )),
+        "ERR|3|UnauthorizedClientInsertion|ApplySimState|"
+    );
+    assert_eq!(
+        c2.exchange(&format!("CMD|4|SetSimPosture|4|2|{DEFAULT_ACTOR_ALICE}|Seated|~")),
+        "ERR|4|UnauthorizedClientInsertion|SetSimPosture|"
+    );
+
+    // Exercise all 5 posture families on Alice and verify wire events + occupancy guard.
+    let mut seq_corr = 3u64;
+    for (kind, expected_posture) in [
+        ("Seated", "SittingPosture"),
+        ("RestingBed", "SleepingPosture"),
+        ("RabbitHole", "InRabbitHolePosture"),
+        ("ObjectUse", "ObjectUsePosture"),
+        ("Standing", "StandingPosture"),
+    ] {
+        let ack = c1.exchange(&format!(
+            "CMD|{seq_corr}|SetSimPosture|{seq_corr}|1|{DEFAULT_ACTOR_ALICE}|{kind}|~"
+        ));
+        assert!(
+            ack.starts_with(&format!("ACK|{seq_corr}|SetSimPosture|{DEFAULT_ACTOR_ALICE}|{expected_posture}|")),
+            "unexpected SetSimPosture ack for {kind}: {ack}"
+        );
+        let ev = read_until_event(&mut c1, "SimPostureChanged");
+        assert_eq!(ev.fields[0], DEFAULT_ACTOR_ALICE.to_string());
+        assert_eq!(hex_decode(&ev.fields[1]).unwrap(), expected_posture);
+        seq_corr += 1;
+    }
+
+    // Object occupancy guard: while Alice sits on Chair 7101, Bob cannot sit on Chair 7101.
+    let sit_alice = c1.exchange(&format!(
+        "CMD|{seq_corr}|SetSimPosture|{seq_corr}|1|{DEFAULT_ACTOR_ALICE}|Seated|7101"
+    ));
+    assert!(sit_alice.ends_with("|7101"), "{sit_alice}");
+    assert_eq!(
+        c2.exchange(&format!("CMD|5|SetSimPosture|5|2|{DEFAULT_ACTOR_BOB}|Seated|7101")),
+        "ERR|5|ObjectInUse|SetSimPosture|"
+    );
+
+    // Walking Alice automatically releases Chair 7101 so Bob can then sit on it.
+    seq_corr += 1;
+    assert!(c1
+        .exchange(&format!("CMD|{seq_corr}|NavigateAStar|{seq_corr}|1|{DEFAULT_ACTOR_ALICE}|3|0"))
+        .starts_with("ACK|"));
+    let sit_bob = c2.exchange(&format!("CMD|6|SetSimPosture|6|2|{DEFAULT_ACTOR_BOB}|Seated|7101"));
+    assert!(sit_bob.ends_with("|7101"), "{sit_bob}");
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn dbpf_multilot_seeds_diverse_town_postures_and_tick_progression() {
+    let mut lots = BTreeMap::new();
+    lots.insert(
+        501,
+        NhdLotRecord {
+            lot_id: 501,
+            version: 69,
+            name: "LotAlpha".into(),
+            address: "1 Cleanroom Way".into(),
+            description: "Town posture fixture".into(),
+            origin_xz_mm: [100_000, 100_000],
+            elevation_mm: 40_000,
+            rotation_millirad: 0,
+            width_tiles: 30,
+            depth_tiles: 20,
+            level_count: 1,
+            rooms: vec![NhdLotRoom { room_id: 1, flags: 1 }],
+        },
+    );
+    lots.insert(
+        502,
+        NhdLotRecord {
+            lot_id: 502,
+            version: 69,
+            name: "LotBeta".into(),
+            address: "2 Cleanroom Way".into(),
+            description: "Town posture fixture 2".into(),
+            origin_xz_mm: [200_000, 100_000],
+            elevation_mm: 40_000,
+            rotation_millirad: 0,
+            width_tiles: 30,
+            depth_tiles: 20,
+            level_count: 1,
+            rooms: vec![NhdLotRoom { room_id: 2, flags: 1 }],
+        },
+    );
+    let dbpf_bytes = NhdWorldSnapshot {
+        stream_info: Some(WorldStreamInfo {
+            stream_version: 1,
+            engine_tag: "0.Cleanroom-1.0".into(),
+            content_tag: "1.Fixture.1".into(),
+            world_file: "CleanroomPostures.world".into(),
+            world_seed: 0x1234_5678,
+        }),
+        save_meta: None,
+        world_grid: Some(WorldGridSummary {
+            version: 1,
+            declared_lot_count: 2,
+            residential_lot_count: 2,
+            commercial_lot_count: 0,
+            household_count: 2,
+            world_width: 512,
+            world_depth: 512,
+        }),
+        lots,
+        layers: Vec::new(),
+        world_object_index: Vec::new(),
+        script_object_count: 8,
+        sim_description_ids: vec![7001, 7002, 7003, 7004, 7005, 7006, 7007],
+        door_portal_state_count: 4,
+        decoded_record_count: 0,
+        unrecognized_record_count: 0,
+        fingerprint: 0,
+    }
+    .to_dbpf_bytes(true);
+
+    let server = RunningServer::start_configured(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        Some(TcpListener::bind("127.0.0.1:0").unwrap()),
+        move || StaticBootstrapDriver::from_dbpf_bytes(&dbpf_bytes).map_err(std::io::Error::other),
+        8,
+        StreamOptions {
+            base_interval_ms: 15.0,
+            ..StreamOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut peer = common::Peer::connect(&server);
+    assert!(peer
+        .exchange(&format!("CMD|1|JoinSession|1|1|{}|~", hex_encode("Observer")))
+        .starts_with("ACK|1|JoinSession|"));
+
+    let (_, snap_body) = read_until_event_and_bulk(&mut peer, "FullSnapshot");
+    let snap_sims = dec_list(&dec_record(&snap_body).unwrap()[4]).unwrap();
+    let postures: Vec<String> = snap_sims
+        .iter()
+        .map(|raw| hex_decode(&dec_record(raw).unwrap()[10]).unwrap())
+        .collect();
+    for expected in [
+        "StandingPosture",
+        "SittingPosture",
+        "SleepingPosture",
+        "InRabbitHolePosture",
+        "ObjectUsePosture",
+    ] {
+        assert!(
+            postures.iter().any(|p| p == expected),
+            "missing initial DBPF posture {expected} in {postures:?}"
+        );
+    }
+
+    let admin = admin_query(server.admin_addr().unwrap(), "FRONT_DOOR_STATE");
+    assert!(admin.contains("visible_posture_categories="), "{admin}");
+    server.shutdown().unwrap();
+}

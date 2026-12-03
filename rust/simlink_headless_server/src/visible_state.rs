@@ -72,6 +72,13 @@ impl Sample {
     pub fn motives(&self) -> [f32; 6] {
         self.motives
     }
+    pub fn buffs(&self) -> &BTreeSet<(u64, u64)> {
+        &self.buffs
+    }
+    /// Encode this sample as one `APPLY_SIM_STATE` entry (`<simId>:<m0..m5>:<buffs|->`).
+    pub fn to_apply_wire(&self) -> Result<String, DriverError> {
+        encode_entry(self)
+    }
     fn changed(&self, previous: Option<&Self>) -> bool {
         previous.is_none_or(|previous| {
             self.buffs != previous.buffs
@@ -82,6 +89,74 @@ impl Sample {
                     .any(|(a, b)| (*a - b).abs() > 0.5)
         })
     }
+}
+
+fn parse_entry(entry: &str) -> Result<Sample, DriverError> {
+    let bad = || DriverError("visible state report malformed".into());
+    let parts: Vec<_> = entry.split(':').collect();
+    if parts.len() != 3 {
+        return Err(bad());
+    }
+    let id = parts[0].parse::<u64>().map_err(|_| bad())?;
+    if id == 0 {
+        return Err(bad());
+    }
+    let values = parts[1]
+        .split(',')
+        .map(|value| value.parse::<f32>().map_err(|_| bad()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let motives: [f32; 6] = values.try_into().map_err(|_| bad())?;
+    if motives.iter().any(|value| !value.is_finite()) {
+        return Err(bad());
+    }
+    let mut buffs = BTreeSet::new();
+    if parts[2] != "-" {
+        for buff in parts[2].split('+') {
+            let (guid, origin) = buff.split_once('/').ok_or_else(bad)?;
+            let value = (
+                guid.parse::<u64>().map_err(|_| bad())?,
+                origin.parse::<u64>().map_err(|_| bad())?,
+            );
+            if buffs.len() == MAX_BUFFS || !buffs.insert(value) {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(Sample { id, motives, buffs })
+}
+
+fn encode_entry(sample: &Sample) -> Result<String, DriverError> {
+    if sample.id == 0 {
+        return Err(DriverError("visible state report contains invalid Sim ID".into()));
+    }
+    if sample.motives.iter().any(|value| !value.is_finite()) || sample.buffs.len() > MAX_BUFFS {
+        return Err(DriverError("visible state report contains invalid motives or buffs".into()));
+    }
+    let motives = sample.motives.map(|v| v.to_string()).join(",");
+    let buffs = if sample.buffs.is_empty() {
+        "-".to_owned()
+    } else {
+        sample
+            .buffs
+            .iter()
+            .map(|(guid, origin)| format!("{guid}/{origin}"))
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    let encoded = format!("{}:{motives}:{buffs}", sample.id);
+    if encoded.len() > 64 * 1024 {
+        return Err(DriverError("visible state entry exceeds wire byte cap".into()));
+    }
+    Ok(encoded)
+}
+
+/// Parse one strict `APPLY_SIM_STATE` wire entry (`<simId>:<m0..m5>:<guid/origin+...|->`).
+pub(crate) fn parse_apply_entry(entry: &str) -> Result<Sample, DriverError> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.contains(';') || trimmed.len() > 64 * 1024 {
+        return Err(DriverError("APPLY_SIM_STATE entry malformed".into()));
+    }
+    parse_entry(trimmed)
 }
 
 pub(crate) fn parse(report: &str, requested: &[u64]) -> Result<Vec<Sample>, DriverError> {
@@ -95,36 +170,11 @@ pub(crate) fn parse(report: &str, requested: &[u64]) -> Result<Vec<Sample>, Driv
     let mut seen = BTreeSet::new();
     let mut samples = Vec::new();
     for entry in report.split(';') {
-        let parts: Vec<_> = entry.split(':').collect();
-        if parts.len() != 3 {
+        let sample = parse_entry(entry)?;
+        if !requested.contains(&sample.id) || !seen.insert(sample.id) {
             return Err(bad());
         }
-        let id = parts[0].parse::<u64>().map_err(|_| bad())?;
-        if id == 0 || !requested.contains(&id) || !seen.insert(id) {
-            return Err(bad());
-        }
-        let values = parts[1]
-            .split(',')
-            .map(|value| value.parse::<f32>().map_err(|_| bad()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let motives: [f32; 6] = values.try_into().map_err(|_| bad())?;
-        if motives.iter().any(|value| !value.is_finite()) {
-            return Err(bad());
-        }
-        let mut buffs = BTreeSet::new();
-        if parts[2] != "-" {
-            for buff in parts[2].split('+') {
-                let (guid, origin) = buff.split_once('/').ok_or_else(bad)?;
-                let value = (
-                    guid.parse::<u64>().map_err(|_| bad())?,
-                    origin.parse::<u64>().map_err(|_| bad())?,
-                );
-                if buffs.len() == MAX_BUFFS || !buffs.insert(value) {
-                    return Err(bad());
-                }
-            }
-        }
-        samples.push(Sample { id, motives, buffs });
+        samples.push(sample);
     }
     Ok(samples)
 }
@@ -144,21 +194,7 @@ pub(crate) fn encode_report(samples: &[Sample]) -> Result<String, DriverError> {
         if sample.id == 0 || !seen.insert(sample.id) {
             return Err(DriverError("visible state report contains invalid or duplicate Sim ID".into()));
         }
-        if sample.motives.iter().any(|value| !value.is_finite()) || sample.buffs.len() > MAX_BUFFS {
-            return Err(DriverError("visible state report contains invalid motives or buffs".into()));
-        }
-        let motives = sample.motives.map(|v| v.to_string()).join(",");
-        let buffs = if sample.buffs.is_empty() {
-            "-".to_owned()
-        } else {
-            sample
-                .buffs
-                .iter()
-                .map(|(guid, origin)| format!("{guid}/{origin}"))
-                .collect::<Vec<_>>()
-                .join("+")
-        };
-        entries.push(format!("{}:{motives}:{buffs}", sample.id));
+        entries.push(encode_entry(sample)?);
     }
     let encoded = entries.join(";");
     if encoded.len() > 64 * 1024 {
@@ -167,28 +203,98 @@ pub(crate) fn encode_report(samples: &[Sample]) -> Result<String, DriverError> {
     Ok(encoded)
 }
 
+/// Semantic posture families reported across visible snapshot Sims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PostureCategory {
+    Standing,
+    Walking,
+    Seated,
+    RestingBed,
+    RabbitHole,
+    ObjectUse,
+    Other,
+}
+
+impl PostureCategory {
+    /// Classify a wire posture type name into its canonical posture family.
+    pub fn classify(posture_type: &str) -> Self {
+        match posture_type {
+            "StandingPosture" => Self::Standing,
+            "WalkingPosture" => Self::Walking,
+            "SittingPosture" | "SittingInVehicle" => Self::Seated,
+            "SleepingPosture" | "RelaxingPosture" => Self::RestingBed,
+            "InRabbitHolePosture" => Self::RabbitHole,
+            "ObjectUsePosture" | "UsingObjectPosture" => Self::ObjectUse,
+            _ => Self::Other,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standing => "standing",
+            Self::Walking => "walking",
+            Self::Seated => "seated",
+            Self::RestingBed => "resting_bed",
+            Self::RabbitHole => "rabbit_hole",
+            Self::ObjectUse => "object_use",
+            Self::Other => "other",
+        }
+    }
+
+    pub const fn canonical_wire_name(self) -> &'static str {
+        match self {
+            Self::Standing | Self::Other => "StandingPosture",
+            Self::Walking => "WalkingPosture",
+            Self::Seated => "SittingPosture",
+            Self::RestingBed => "SleepingPosture",
+            Self::RabbitHole => "InRabbitHolePosture",
+            Self::ObjectUse => "ObjectUsePosture",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "Standing" | "standing" | "StandingPosture" => Some(Self::Standing),
+            "Walking" | "walking" | "WalkingPosture" => Some(Self::Walking),
+            "Seated" | "seated" | "SittingPosture" => Some(Self::Seated),
+            "RestingBed" | "resting_bed" | "SleepingPosture" | "RelaxingPosture" => {
+                Some(Self::RestingBed)
+            }
+            "RabbitHole" | "rabbit_hole" | "InRabbitHolePosture" => Some(Self::RabbitHole),
+            "ObjectUse" | "object_use" | "ObjectUsePosture" | "UsingObjectPosture" => {
+                Some(Self::ObjectUse)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Bounded summary of unclaimed visible-Sim posture telemetry observed in snapshots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PostureSummary {
     pub unclaimed_count: usize,
     pub postured_count: usize,
     pub posture_types: BTreeMap<String, usize>,
+    pub categories: BTreeMap<String, usize>,
 }
 
 impl PostureSummary {
     /// Compact deterministic operator summary line.
     pub fn summary_line(&self) -> String {
-        let postures = if self.posture_types.is_empty() {
-            "-".to_owned()
-        } else {
-            self.posture_types
-                .iter()
-                .map(|(kind, count)| format!("{kind}:{count}"))
-                .collect::<Vec<_>>()
-                .join(",")
+        let format_map = |map: &BTreeMap<String, usize>| -> String {
+            if map.is_empty() {
+                "-".to_owned()
+            } else {
+                map.iter()
+                    .map(|(kind, count)| format!("{kind}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
         };
+        let postures = format_map(&self.posture_types);
+        let categories = format_map(&self.categories);
         format!(
-            "visible_unclaimed={}|visible_postured={}|visible_postures={postures}",
+            "visible_unclaimed={}|visible_postured={}|visible_postures={postures}|visible_posture_categories={categories}",
             self.unclaimed_count, self.postured_count
         )
     }
@@ -207,6 +313,8 @@ pub(crate) fn summarize_unclaimed_postures(sims: &[SnapshotSim], claimed_sims: &
         if let Some(posture) = sim.posture_type.as_deref().filter(|s| !s.is_empty()) {
             summary.postured_count += 1;
             *summary.posture_types.entry(posture.to_owned()).or_default() += 1;
+            let cat = PostureCategory::classify(posture).as_str().to_owned();
+            *summary.categories.entry(cat).or_default() += 1;
         }
     }
     summary
@@ -591,6 +699,71 @@ mod tests {
         assert_eq!(summary.unclaimed_count, MAX_CANDIDATES);
         assert_eq!(summary.postured_count, MAX_CANDIDATES);
         assert_eq!(summary.posture_types.get("StandingPosture"), Some(&MAX_CANDIDATES));
+        assert_eq!(summary.categories.get("standing"), Some(&MAX_CANDIDATES));
         assert!(summary.summary_line().contains("visible_unclaimed=48|visible_postured=48"));
+        assert!(summary.summary_line().contains("visible_posture_categories=standing:48"));
+    }
+
+    #[test]
+    fn apply_sim_state_codec_and_posture_categories_roundtrip_and_fail_closed() {
+        let sample = Sample::new(
+            1003,
+            [70.25, 88.5, 65.0, 91.0, 80.0, 55.5],
+            BTreeSet::from([(0x5001, 1003), (0x5002, 7102)]),
+        )
+        .unwrap();
+        let entry = sample.to_apply_wire().unwrap();
+        assert_eq!(parse_apply_entry(&entry).unwrap(), sample);
+
+        let no_buffs = Sample::new(1004, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0], BTreeSet::new()).unwrap();
+        assert_eq!(
+            parse_apply_entry(&no_buffs.to_apply_wire().unwrap()).unwrap(),
+            no_buffs
+        );
+
+        for bad in [
+            "",
+            "-",
+            "0:1,2,3,4,5,6:-",
+            "1003:1,2,3,4,5:-",
+            "1003:NaN,2,3,4,5,6:-",
+            "1003:1,2,3,4,5,6:-;1004:1,2,3,4,5,6:-",
+            "1003:1,2,3,4,5,6:1/2+1/2",
+        ] {
+            assert!(parse_apply_entry(bad).is_err(), "{bad}");
+        }
+
+        let mk_sim = |id: u64, posture: &str| SnapshotSim {
+            object_id: id,
+            name: format!("Sim{id}"),
+            household_id: 1,
+            position: [1.0, 0.0, 1.0],
+            interaction_id: None,
+            owning_player_id: None,
+            interaction_key: None,
+            lot_id: Some(100),
+            queue_count: Some(0),
+            posture_container: Some(id),
+            posture_type: Some(posture.into()),
+            description_id: Some(id),
+        };
+        let sims = vec![
+            mk_sim(1001, "StandingPosture"),
+            mk_sim(1003, "StandingPosture"),
+            mk_sim(1004, "SittingPosture"),
+            mk_sim(1005, "SleepingPosture"),
+            mk_sim(1006, "InRabbitHolePosture"),
+            mk_sim(1007, "ObjectUsePosture"),
+        ];
+        let summary = summarize_unclaimed_postures(&sims, &[1001]);
+        assert_eq!(summary.unclaimed_count, 5);
+        assert_eq!(summary.postured_count, 5);
+        assert_eq!(summary.categories.get("standing"), Some(&1));
+        assert_eq!(summary.categories.get("seated"), Some(&1));
+        assert_eq!(summary.categories.get("resting_bed"), Some(&1));
+        assert_eq!(summary.categories.get("rabbit_hole"), Some(&1));
+        assert_eq!(summary.categories.get("object_use"), Some(&1));
+        assert_eq!(PostureCategory::parse("SittingPosture"), Some(PostureCategory::Seated));
+        assert_eq!(PostureCategory::parse("RestingBed"), Some(PostureCategory::RestingBed));
     }
 }

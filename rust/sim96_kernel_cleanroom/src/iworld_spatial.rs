@@ -930,6 +930,56 @@ impl WorldSpatialStore {
         rooms.into_iter().collect()
     }
 
+    /// Validate that `xyz_mm` lies inside `lot_id`'s XZ bounds and return its resolved room ID.
+    pub fn validate_lot_point_mm(
+        &self,
+        lot_id: u64,
+        xyz_mm: [i32; 3],
+    ) -> Result<i16, SpatialError> {
+        let lot = self
+            .lots
+            .get(&lot_id)
+            .ok_or(SpatialError::UnknownLot { lot_id })?;
+        if !lot.corners.contains_xz_mm(xyz_mm[0], xyz_mm[2]) {
+            return Err(SpatialError::InvalidBounds);
+        }
+        Ok(self.get_room_id_at_pos_on_lot(
+            lot_id,
+            xyz_mm[0],
+            xyz_mm[1],
+            xyz_mm[2],
+            DEFAULT_ELEVATION_TOLERANCE_MM,
+        ))
+    }
+
+    /// Find a registered door on `lot_id` connecting `room_a` and `room_b` (either direction).
+    #[must_use]
+    pub fn door_between_rooms(
+        &self,
+        lot_id: u64,
+        room_a: i16,
+        room_b: i16,
+    ) -> Option<&DoorPortal> {
+        self.doors.values().find(|door| {
+            door.lot_id == lot_id
+                && ((door.room_a == room_a && door.room_b == room_b)
+                    || (door.room_a == room_b && door.room_b == room_a))
+        })
+    }
+
+    /// Return whether `door_id` is unlocked or unlocked by `keys_held`.
+    pub fn is_door_passable(
+        &self,
+        door_id: ObjectGuid,
+        keys_held: &[u16],
+    ) -> Result<bool, SpatialError> {
+        let door = self
+            .doors
+            .get(&door_id.0)
+            .ok_or(SpatialError::UnknownDoor { door_id })?;
+        Ok(!door.locked || (door.lock_key != 0 && keys_held.contains(&door.lock_key)))
+    }
+
     /// `IWorld.ObjectEnableFootprint(objId, footprintNameHash, enable)` cleanroom equivalent.
     pub fn object_enable_footprint(
         &mut self,
@@ -1120,5 +1170,39 @@ impl WorldSpatialStore {
         }
 
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_lot_point_and_door_passability_checks_enforce_bounds_and_keys() {
+        let mut store = WorldSpatialStore::new(0);
+        let mut lot = LotSpatial::new_axis_aligned(501, [10_000, 20_000], 10, 10, 1_000, 40_000).unwrap();
+        lot.cells
+            .insert(LotLocation { x: 2, z: 3, level: 0 }, FloorCell::new(40_000, 4, FloorSurfaceKind::SolidFloor));
+        store.add_lot(lot).unwrap();
+        store
+            .add_door(DoorPortal {
+                door_id: ObjectGuid(9001),
+                lot_id: 501,
+                room_a: 1,
+                room_b: 4,
+                level_a: 0,
+                level_b: 0,
+                lock_key: 77,
+                locked: true,
+            })
+            .unwrap();
+
+        assert_eq!(store.validate_lot_point_mm(501, [12_500, 40_000, 23_500]), Ok(4));
+        assert_eq!(store.validate_lot_point_mm(501, [9_500, 40_000, 23_500]), Err(SpatialError::InvalidBounds));
+        assert_eq!(store.validate_lot_point_mm(999, [12_500, 40_000, 23_500]), Err(SpatialError::UnknownLot { lot_id: 999 }));
+        assert_eq!(store.door_between_rooms(501, 4, 1).map(|d| d.door_id), Some(ObjectGuid(9001)));
+        assert_eq!(store.is_door_passable(ObjectGuid(9001), &[]), Ok(false));
+        assert_eq!(store.is_door_passable(ObjectGuid(9001), &[77]), Ok(true));
+        assert_eq!(store.is_door_passable(ObjectGuid(9999), &[]), Err(SpatialError::UnknownDoor { door_id: ObjectGuid(9999) }));
     }
 }

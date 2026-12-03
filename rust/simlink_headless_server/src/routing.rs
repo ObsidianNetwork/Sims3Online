@@ -42,7 +42,8 @@ pub fn recipients(server: &Server, routed: &RoutedEvent) -> Vec<ConnId> {
         "SnapshotDelta" | "SimAnimation" | "InteractionQueued" | "InteractionReplayQueued" | "InteractionStarted"
         | "InteractionCompleted" | "InteractionFailed" | "SimMotiveChanged" | "SimSkillChanged"
         | "HouseholdFundsChanged" | "SimStateChanged" | "SimSpawned" | "SimDespawned" | "SimDetailsChanged"
-        | "PortalReserved" | "PortalReleased" | "WalkYielded" | "SimPoseUpdated" | "WalkCompleted" | "WalkCancelled")
+        | "PortalReserved" | "PortalReleased" | "WalkYielded" | "SimPoseUpdated" | "WalkCompleted" | "WalkCancelled"
+        | "DoorStateChanged" | "LotObjectStateChanged" | "SimPostureChanged")
     {
         let mut recipients = server.joined_connections();
         if matches!(kind, "SimReleased" | "SimAutonomyChanged") {

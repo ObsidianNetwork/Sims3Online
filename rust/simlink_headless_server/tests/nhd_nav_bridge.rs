@@ -405,4 +405,93 @@ fn synthetic_92_lot_rotated_world_projects_all_lots_and_routes_cross_world() {
         .plan_route_cells(SimId(2), start, far_target.entry_cell_id, 0)
         .expect("cross-world 92-lot route succeeds");
     assert!(far_plan.legs.len() >= 10, "{:?}", far_plan.legs.len());
+    assert!(!proj.lot_objects.is_empty());
+    assert!(!proj.projected_doors.is_empty());
+    for obj in &proj.lot_objects {
+        assert!(
+            proj.validate_point_in_cell(obj.cell_id, obj.position_mm),
+            "lot object {:?} out of cell bounds",
+            obj
+        );
+    }
+}
+
+#[test]
+fn multilot_dbpf_door_state_transitions_and_lock_bounds_are_enforced_over_tcp() {
+    let dbpf_bytes = multi_lot_snapshot().to_dbpf_bytes(true);
+    let server = RunningServer::start_configured(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        None,
+        move || StaticBootstrapDriver::from_dbpf_bytes(&dbpf_bytes).map_err(std::io::Error::other),
+        8,
+        Default::default(),
+    )
+    .unwrap();
+
+    let mut c1 = common::Peer::connect(&server);
+    assert!(c1
+        .exchange(&format!("CMD|1|JoinSession|1|1|{}|~", hex_encode("Alice")))
+        .starts_with("ACK|1|JoinSession|"));
+    assert_eq!(c1.exchange("CMD|2|SetClientRole|2|1|Server"), "ACK|2|SetClientRole");
+    assert_eq!(
+        c1.exchange(&format!("CMD|3|ClaimSim|3|1|{DEFAULT_ACTOR_ALICE}")),
+        format!("ACK|3|ClaimSim|{DEFAULT_ACTOR_ALICE}")
+    );
+
+    // Query initial DBPF doors and lot objects.
+    let door_ack = c1.exchange("CMD|4|QueryDoorState|4|1|~");
+    assert!(door_ack.starts_with("ACK|4|QueryDoorState|"), "{door_ack}");
+    let first_door = door_ack
+        .split('|')
+        .nth(3)
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let obj_ack = c1.exchange("CMD|5|QueryLotObjects|5|1|~");
+    assert!(obj_ack.starts_with("ACK|5|QueryLotObjects|"), "{obj_ack}");
+    assert!(obj_ack.contains(":Chair:") && obj_ack.contains(":Bed:") && obj_ack.contains(":RabbitHole:"));
+
+    // Multi-lot walk emits DoorStateChanged Open -> Closed transitions and increments traversals.
+    let walk = c1.exchange(&format!("CMD|6|NavigateAStar|6|1|{DEFAULT_ACTOR_ALICE}|3|0"));
+    assert!(walk.starts_with("ACK|6|NavigateAStar|legs="), "{walk}");
+    let mut door_transitions = Vec::new();
+    let mut saw_anim = false;
+    while door_transitions.len() < 2 || !saw_anim {
+        let line = if let Some(line) = c1.pending.pop_front() {
+            line
+        } else {
+            c1.next().expect("socket line")
+        };
+        if let Ok(ev) = split(line.as_bytes()).and_then(|f| decode_event(&f)) {
+            if ev.kind == "DoorStateChanged" {
+                door_transitions.push((ev.fields[0].clone(), ev.fields[2].clone()));
+            } else if ev.kind == "SimAnimation" {
+                saw_anim = true;
+            }
+        }
+    }
+    assert!(
+        door_transitions.iter().any(|(_, state)| state == "Open")
+            && door_transitions.iter().any(|(_, state)| state == "Closed"),
+        "expected Open -> Closed DoorStateChanged transitions: {door_transitions:?}"
+    );
+
+    // Locking the intra-lot door blocks routing across it until unlocked.
+    let lock_ack = c1.exchange(&format!("CMD|7|SetDoorState|7|1|{first_door}|locked|77"));
+    assert_eq!(lock_ack, format!("ACK|7|SetDoorState|{first_door}|Locked|locked=1"));
+    assert_eq!(
+        c1.exchange(&format!("CMD|8|SetDoorState|8|1|{first_door}|open")),
+        "ERR|8|RouteFailed|SetDoorState|"
+    );
+    let unlock_ack = c1.exchange(&format!("CMD|9|SetDoorState|9|1|{first_door}|unlocked"));
+    assert_eq!(unlock_ack, format!("ACK|9|SetDoorState|{first_door}|Closed|locked=0"));
+    assert_eq!(
+        c1.exchange("CMD|10|SetDoorState|10|1|99999999|open"),
+        "ERR|10|TargetNotFound|SetDoorState|"
+    );
+
+    server.shutdown().unwrap();
 }
