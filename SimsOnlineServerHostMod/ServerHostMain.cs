@@ -7803,6 +7803,30 @@ namespace SimsOnlineServerHost
             uint slot;
             return sServerSeatSlot.TryGetValue(simObjectId, out slot) && slot != 0u && ServerSimInContainerPosture(simObjectId);
         }
+
+        private static bool ShouldEnterSeatedJoinStateForLine(string[] f, uint serverDriver, uint bridge)
+        {
+            if (f == null || f.Length <= 6 || f[0] != "0" || bridge != 0u || serverDriver == 0u)
+            {
+                return false;
+            }
+
+            ulong serverActorId;
+            if (!ulong.TryParse(f[6], NumberStyles.None, CultureInfo.InvariantCulture, out serverActorId) || serverActorId == 0uL)
+            {
+                return false;
+            }
+
+            ulong localActorId = ReplayObject(serverActorId).Value;
+            if (localActorId == 0uL)
+            {
+                return false;
+            }
+
+            uint postureDriver;
+            sPostureMachineDrivers.TryGetValue(localActorId, out postureDriver);
+            return CopyReconcile.ShouldEnterSeatedJoinState(true, bridge, ServerSimOnSeat(localActorId), postureDriver, serverDriver);
+        }
         // STOPGAP(boundary-recording): posture-enter-clip a 3 s guess at the enter clip's length; wait for the copy's machine to reach the server's state instead.
         private static TimeSpan PostureEnterClip { get { return Tunables.Seconds("posture.enter-clip", 3.0); } }
 
@@ -13931,7 +13955,122 @@ namespace SimsOnlineServerHost
                 }
             }
 
+            AppendConversationLotTopics(memberList, cs);
             return cs;
+        }
+
+        private static void AppendConversationLotTopics(List<Sim> members, ConversationState cs)
+        {
+            if (members == null || cs == null)
+            {
+                return;
+            }
+
+            List<ulong> lotIds = new List<ulong>();
+            List<Lot> lots = new List<Lot>();
+            for (int i = 0; i < members.Count; i++)
+            {
+                Sim m = members[i];
+                Lot lot = m != null ? m.LotCurrent : null;
+                if (lot == null || lot.IsWorldLot || lot.LotId == 0uL || lotIds.Contains(lot.LotId))
+                {
+                    continue;
+                }
+
+                lotIds.Add(lot.LotId);
+                lots.Add(lot);
+            }
+
+            if (lots.Count == 0)
+            {
+                return;
+            }
+
+            float serverNowHours = SimClock.ElapsedTime(TimeUnit.Hours);
+            for (int i = 0; i < lots.Count; i++)
+            {
+                IEnumerable<ActiveTopic> lotTopics = lots[i].GetActiveTopics();
+                if (lotTopics == null)
+                {
+                    continue;
+                }
+
+                foreach (ActiveTopic at in lotTopics)
+                {
+                    if (at == null || string.IsNullOrEmpty(at.Type))
+                    {
+                        continue;
+                    }
+
+                    ActiveTopicData data = ActiveTopicData.Get(at.Type);
+                    float duration = data != null ? data.Duration : 0f;
+                    bool active = ConversationState.IsLotTopicActive(duration, serverNowHours, at.Recency);
+                    if (!cs.AddLotTopic(lots[i].LotId, at.Type, active))
+                    {
+                        SwallowedErrors.Note();
+                    }
+                }
+            }
+
+            if (cs.LotTopics != null && cs.LotTopics.Count > 1)
+            {
+                cs.LotTopics.Sort(StringComparer.Ordinal);
+            }
+        }
+
+        private static void ReconcileConversationLotTopics(ConversationState s)
+        {
+            if (s == null || s.LotTopics == null || s.LotTopics.Count == 0)
+            {
+                return;
+            }
+
+            float clientNowHours = SimClock.ElapsedTime(TimeUnit.Hours);
+            for (int i = 0; i < s.LotTopics.Count; i++)
+            {
+                ulong lotId;
+                string topicType;
+                bool active;
+                if (!ConversationState.TryParseLotTopic(s.LotTopics[i], out lotId, out topicType, out active))
+                {
+                    continue;
+                }
+
+                Lot lot = LotManager.GetLot(lotId);
+                if (lot == null)
+                {
+                    continue;
+                }
+
+                IEnumerable<ActiveTopic> lotTopics = lot.GetActiveTopics();
+                if (lotTopics == null)
+                {
+                    continue;
+                }
+
+                ActiveTopicData data = ActiveTopicData.Get(topicType);
+                float duration = data != null ? data.Duration : 0f;
+                bool found = false;
+                foreach (ActiveTopic at in lotTopics)
+                {
+                    if (at != null && at.Type == topicType)
+                    {
+                        at.Recency = ConversationState.ReconcileTopicRecency(active, duration, clientNowHours, at.Recency);
+                        found = true;
+                    }
+                }
+
+                if (!found && active)
+                {
+                    List<ActiveTopic> mutable = lotTopics as List<ActiveTopic>;
+                    if (mutable != null)
+                    {
+                        ActiveTopic added = new ActiveTopic(topicType);
+                        added.Recency = clientNowHours;
+                        mutable.Add(added);
+                    }
+                }
+            }
         }
 
         private static ConstructorInfo sConvCtor;
@@ -14140,6 +14279,7 @@ namespace SimsOnlineServerHost
                     AttachConversation(want[i], conv);
                 }
 
+                ReconcileConversationLotTopics(s);
                 sConversationsSet++;
                 return true;
             }
@@ -16020,6 +16160,12 @@ namespace SimsOnlineServerHost
                                 {
                                     MotionWatch.Note(ReplayObject(ulong.Parse(f[6], c)).Value, "R dropped: repair entry not yet pumped (state " + f[4] + ")");
                                 }
+                            }
+                            else if (ShouldEnterSeatedJoinStateForLine(f, serverDriver, bridge))
+                            {
+                                sRepairEntries.NoteLine(driver, kind);
+                                proxy.EnterState(driver, uint.Parse(f[3], c), uint.Parse(f[4], c));
+                                result = Sims3.SimIFace.SACS.ResultCodes.kSuccess;
                             }
                             else
                             {

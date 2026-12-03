@@ -2168,5 +2168,15 @@ namespace SimsOnlineServerHost
 
             return new string(chars);
         }
+
+        // A late-joining seated copy already sits at the server slot transform when Ob+Po arrive.
+        // Entering the posture history state directly skips the sit-down entry root motion that
+        // otherwise slides and turns the copy off its seat until seat settle snaps it back.
+        public static bool ShouldEnterSeatedJoinState(bool isHistoryLine, uint bridge, bool serverOnSeat,
+            uint postureMachineDriver, uint serverDriver)
+        {
+            return isHistoryLine && bridge == 0u && serverOnSeat
+                && postureMachineDriver != 0u && postureMachineDriver == serverDriver;
+        }
     }
 }
