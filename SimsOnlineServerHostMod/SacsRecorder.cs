@@ -2,11 +2,118 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+#if !CARD55_PURE && !NETCOREAPP
 using Sims3.SimIFace;
 using Sims3.SimIFace.SACS;
+#endif
 
 namespace SimsOnlineServerHost
 {
+    // PURE C#2 near-object hysteresis and boundary-scope helpers (linked into DedicatedServer.Tests).
+    internal static class NearObjectPolicy
+    {
+        internal const int DefaultCapacity = 4096;
+
+        internal static bool IsScopedKind(string kind)
+        {
+            return kind == "Vx" || kind == "Au" || kind == "Ob" || kind == "Wd" || kind == "An" || kind == "Iv" || kind == "Us";
+        }
+
+        internal static bool IsStopOrDisposeLine(string[] fields)
+        {
+            if (fields == null || fields.Length < 3)
+            {
+                return false;
+            }
+
+            string kind = fields[1];
+            if (kind == "Od")
+            {
+                return true;
+            }
+
+            if (kind == "Vx")
+            {
+                return fields.Length > 4 && (fields[4] == "x" || fields[4] == "d");
+            }
+
+            if (kind == "Au")
+            {
+                return fields.Length > 3 && (fields[3] == "x" || fields[3] == "y" || fields[3] == "z");
+            }
+
+            return false;
+        }
+
+        internal static float ExitRadius(float enterRadius)
+        {
+            float radius = float.IsNaN(enterRadius) || enterRadius < 0f ? 0f : enterRadius;
+            return Math.Max(radius * 1.5f, radius + 15f);
+        }
+
+        internal static bool ShouldKeepOrAdd(
+            Dictionary<ulong, bool> nearObjects,
+            int capacity,
+            ulong obj,
+            string[] fields,
+            bool isValid,
+            float minDistance,
+            float enterRadius,
+            out bool addedNew)
+        {
+            addedNew = false;
+            if (nearObjects == null || obj == 0uL)
+            {
+                return false;
+            }
+
+            if (nearObjects.ContainsKey(obj))
+            {
+                if (IsStopOrDisposeLine(fields) || !isValid)
+                {
+                    return true;
+                }
+
+                float exitRadius = ExitRadius(enterRadius);
+                if (!float.IsNaN(minDistance) && !float.IsInfinity(minDistance) && minDistance <= exitRadius)
+                {
+                    return true;
+                }
+
+                nearObjects.Remove(obj);
+                return false;
+            }
+
+            if (isValid && !float.IsNaN(minDistance) && !float.IsInfinity(minDistance) && minDistance <= enterRadius)
+            {
+                addedNew = true;
+                if (nearObjects.Count < capacity)
+                {
+                    nearObjects[obj] = true;
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+
+        internal static bool ParseBoundaryTargetScope(string targetField, out string rawTargets, out bool freshOnly)
+        {
+            freshOnly = false;
+            rawTargets = targetField;
+            if (targetField != null && targetField.StartsWith("fresh:", StringComparison.Ordinal))
+            {
+                freshOnly = true;
+                rawTargets = targetField.Substring(6);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+#if !CARD55_PURE && !NETCOREAPP
     // MVP 2/3 (docs/decision-one-simulator.md, /). Every animation the game plays goes
     // through one interface: Sims3.SimIFace.ISacsProxy (StateMachineClient and AnimationUtil read
     // SacsProxy.Instance on every call, and SacsProxy keeps it in one private static field). This
@@ -823,7 +930,7 @@ namespace SimsOnlineServerHost
                     }
 
                     if (toTarget || targets.ContainsKey(obj) || (f[1] == "Cv" && ConversationNamesTarget(f, targets)) || IsProp(obj)
-                        || NearTargets(obj, f[1], targets, ref targetSpots, ref nearCache))
+                        || NearTargets(f, obj, f[1], targets, ref targetSpots, ref nearCache))
                     {
                         FlushLate(obj, lines, ref chars);
                         Emit(lines, line, ref chars, false);
@@ -1103,11 +1210,12 @@ namespace SimsOnlineServerHost
 
         // The world near the streamed Sims (stream.world-radius metres): an object's effects, sounds, placements, world
         // calls and object animations reach a client too, not only a streamed Sim's and its props'. A fire on the stove
-        // (2026-10-14) sent nothing, nor did the stove's own smoke: no streamed Sim held them. Decided once per object per
-        // dump, from where it and the streamed Sims are now.
-        private static bool NearTargets(ulong obj, string kind, Dictionary<ulong, bool> targets, ref List<Vector3> targetSpots, ref Dictionary<ulong, bool> nearCache)
+        // (2026-10-14) sent nothing, nor did the stove's own smoke: no streamed Sim held them. Alive objects remain
+        // sticky only within hysteresis radius (max(radius * 1.5, radius + 15)); invalid objects stay sticky so final
+        // stop/dispose lines drain before Od.
+        private static bool NearTargets(string[] f, ulong obj, string kind, Dictionary<ulong, bool> targets, ref List<Vector3> targetSpots, ref Dictionary<ulong, bool> nearCache)
         {
-            if (kind != "Vx" && kind != "Au" && kind != "Ob" && kind != "Wd" && kind != "An" && kind != "Iv" && kind != "Us")
+            if (!NearObjectPolicy.IsScopedKind(kind))
             {
                 return false;
             }
@@ -1117,9 +1225,8 @@ namespace SimsOnlineServerHost
                 return true;
             }
 
-            // Once near, an object's lines keep coming until its Od: a fire's stop and dispose lines are dumped after the
-            // fire is gone (nowhere to measure), and the client's flames burned on (fire-near, 2026-10-14).
-            if (sNearObjects.ContainsKey(obj))
+            // Stop/dispose lines for an already-tracked object drain without poisoning nearCache for later lines.
+            if (sNearObjects.ContainsKey(obj) && NearObjectPolicy.IsStopOrDisposeLine(f))
             {
                 return true;
             }
@@ -1135,6 +1242,8 @@ namespace SimsOnlineServerHost
                 return near;
             }
 
+            bool isValid = false;
+            float minDist = float.PositiveInfinity;
             try
             {
                 if (targetSpots == null)
@@ -1151,29 +1260,36 @@ namespace SimsOnlineServerHost
                 }
 
                 ObjectGuid id = new ObjectGuid(obj);
-                if (Sims3.SimIFace.Objects.IsValid(id))
+                isValid = Sims3.SimIFace.Objects.IsValid(id);
+                if (isValid && targetSpots.Count > 0)
                 {
                     Vector3 at = Sims3.SimIFace.Objects.GetPosition(id);
-                    float radius = Tunables.Get("stream.world-radius", 25f);
-                    for (int i = 0; i < targetSpots.Count && !near; i++)
+                    for (int i = 0; i < targetSpots.Count; i++)
                     {
-                        near = (targetSpots[i] - at).Length() <= radius;
+                        float dist = (targetSpots[i] - at).Length();
+                        if (dist < minDist)
+                        {
+                            minDist = dist;
+                        }
                     }
                 }
             }
             catch (Exception)
             {
-                near = false;
+                SwallowedErrors.Note();
+                isValid = false;
+                minDist = float.PositiveInfinity;
             }
 
+            float radius = Tunables.Get("stream.world-radius", 25f);
+            bool addedNew;
+            near = NearObjectPolicy.ShouldKeepOrAdd(
+                sNearObjects, NearObjectsCapacity, obj, f, isValid, minDist, radius, out addedNew);
+
             nearCache[obj] = near;
-            if (near)
+            if (addedNew)
             {
                 WorldLines++;
-                if (sNearObjects.Count < NearObjectsCapacity)
-                {
-                    sNearObjects[obj] = true;
-                }
             }
 
             return near;
@@ -1240,7 +1356,7 @@ namespace SimsOnlineServerHost
 
         internal static long WorldLines;
         private static readonly Dictionary<ulong, bool> sNearObjects = new Dictionary<ulong, bool>();
-        private const int NearObjectsCapacity = 4096;
+        private const int NearObjectsCapacity = NearObjectPolicy.DefaultCapacity;
 
         private static void AnnounceObjectsOf(string line, List<string> lines, ref int chars, bool always)
         {
@@ -2184,15 +2300,18 @@ namespace SimsOnlineServerHost
 
         internal static List<string> SnapshotBoundaryFrozen(int offset, int maxChars, string token, string targetField, out int next, out long cursor)
         {
-            ulong[] ids = SimScopeWire.Parse(targetField);
-            string scope = DriverHistoryPages.TargetScope(ids);
+            string rawTargets;
+            bool freshOnly;
+            NearObjectPolicy.ParseBoundaryTargetScope(targetField, out rawTargets, out freshOnly);
+            ulong[] ids = SimScopeWire.Parse(rawTargets);
+            string scope = (freshOnly ? "fresh:" : "") + DriverHistoryPages.TargetScope(ids);
             if (offset == 0 && !sBoundaryHistoryPages.ContainsScoped(token, BoundaryState.Handle, scope))
             {
                 Dictionary<ulong, bool> targets = new Dictionary<ulong, bool>();
                 for (int i = 0; i < ids.Length; i++) targets[ids[i]] = true;
                 // No LastTargets dependency: intervening dumps or another recipient's
                 // snapshot cannot rebuild or change this gather's remaining pages.
-                List<string> all = BoundaryState.Lines(targets);
+                List<string> all = BoundaryState.Lines(targets, !freshOnly);
                 sBoundaryHistoryPages.CaptureScoped(token, BoundaryState.Handle, Sequence, all, scope);
             }
             return sBoundaryHistoryPages.PageScoped(token, BoundaryState.Handle, scope, offset, maxChars, out next, out cursor);
@@ -3515,4 +3634,5 @@ namespace SimsOnlineServerHost
             mInner.SetClipInterruptible(objGuid, priority, bInterruptible);
         }
     }
+#endif
 }

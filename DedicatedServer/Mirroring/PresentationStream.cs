@@ -33,6 +33,11 @@ public static class PresentationStream
     /// <summary>Upper bound on dump pages per pump tick (each page is one bridge round trip).</summary>
     public const int MaxDumpPages = 16;
 
+    /// <summary>
+    /// Upper bound on pages for a BoundaryState snapshot (1500-char bridge pages up to the 2 MiB capture bound).
+    /// </summary>
+    public const int MaxBoundaryPages = 1 + 2 * 2_097_152 / 1500;
+
     /// <summary>The host's first snapshot handle; its pages are scoped by the most recent snapshot target set.</summary>
     public const uint BoundaryStateDriverHandle = 0xFFFFFFF0u;
 
@@ -201,6 +206,142 @@ public static class PresentationStream
         }
 
         return lines;
+    }
+
+    /// <summary>
+    /// Filters BoundaryState lines for a fresh-target gather in an already-established session:
+    /// drops late-join resets (0|Z|), global environment/lot lines (En/Wl), inventories (Iv),
+    /// and unrelated prop lines while preserving fresh-target transforms, state, and vehicle/audio announcements.
+    /// </summary>
+    public static List<string> FilterFreshTargetBoundaryLines(
+        IReadOnlyList<string> lines,
+        IReadOnlyCollection<ulong> freshTargets)
+    {
+        ArgumentNullException.ThrowIfNull(lines);
+        ArgumentNullException.ThrowIfNull(freshTargets);
+
+        HashSet<ulong> targetSet = freshTargets as HashSet<ulong> ?? new HashSet<ulong>(freshTargets);
+        List<string> filtered = new(lines.Count);
+        Dictionary<ulong, List<string>> pendingAnnouncements = new();
+
+        void FlushAnnouncement(ulong objectId)
+        {
+            if (objectId != 0uL && pendingAnnouncements.Remove(objectId, out List<string>? queued))
+            {
+                filtered.AddRange(queued);
+            }
+        }
+
+        foreach (string line in lines)
+        {
+            string[] f = line.Split('|');
+            if (f.Length < 3 || f[0] != "0")
+            {
+                filtered.Add(line);
+                continue;
+            }
+
+            string kind = f[1];
+            if (kind is "Z" or "En" or "Wl" or "Iv")
+            {
+                continue;
+            }
+
+            if (kind == "O")
+            {
+                if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out ulong annId))
+                {
+                    if (targetSet.Contains(annId))
+                    {
+                        filtered.Add(line);
+                    }
+                    else
+                    {
+                        if (!pendingAnnouncements.TryGetValue(annId, out List<string>? queued))
+                        {
+                            queued = new List<string>(1);
+                            pendingAnnouncements[annId] = queued;
+                        }
+                        queued.Add(line);
+                    }
+                }
+                continue;
+            }
+
+            if (kind == "Vh")
+            {
+                if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out ulong simId)
+                    && targetSet.Contains(simId))
+                {
+                    if (f.Length > 3 && ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out ulong vehId))
+                    {
+                        FlushAnnouncement(vehId);
+                    }
+                    filtered.Add(line);
+                }
+                continue;
+            }
+
+            if (kind is "Vp" or "Vs")
+            {
+                if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out ulong vehId))
+                {
+                    FlushAnnouncement(vehId);
+                    filtered.Add(line);
+                }
+                continue;
+            }
+
+            if (kind == "Au")
+            {
+                if (!ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out ulong objId))
+                {
+                    continue;
+                }
+
+                bool relevant = targetSet.Contains(objId);
+                List<ulong>? arrayChildren = null;
+                if (f.Length > 4 && (f[3] == "a" || f[3] == "A"))
+                {
+                    string childrenField = f[3] == "a" && f.Length > 6 ? f[6] : (f[3] == "A" && f.Length > 5 ? f[5] : string.Empty);
+                    foreach (string entry in childrenField.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int tilde = entry.IndexOf('~');
+                        string idPart = tilde >= 0 ? entry[..tilde] : entry;
+                        if (ulong.TryParse(idPart, NumberStyles.None, CultureInfo.InvariantCulture, out ulong childId))
+                        {
+                            arrayChildren ??= new List<ulong>();
+                            arrayChildren.Add(childId);
+                            if (targetSet.Contains(childId))
+                            {
+                                relevant = true;
+                            }
+                        }
+                    }
+                }
+
+                if (relevant)
+                {
+                    FlushAnnouncement(objId);
+                    if (arrayChildren != null)
+                    {
+                        foreach (ulong childId in arrayChildren)
+                        {
+                            FlushAnnouncement(childId);
+                        }
+                    }
+                    filtered.Add(line);
+                }
+                continue;
+            }
+
+            if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) && targetSet.Contains(id))
+            {
+                filtered.Add(line);
+            }
+        }
+
+        return filtered;
     }
 
     internal static bool TrySnapshotCursor(string? report, string token, out long cursor)

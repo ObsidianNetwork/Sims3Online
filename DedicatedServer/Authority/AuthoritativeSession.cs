@@ -1036,6 +1036,7 @@ public sealed class AuthoritativeSession
             await SendPushTargetsAsync(SimsOnlineServerHost.SimScopeWire.Format(targets.OrderBy(t => t).ToList()), cancellationToken);
         }
 
+        bool hasEstablishedAudience = _presentationTargets.Count > 0;
         List<ulong> fresh = (broadcastAll ? targets : targets.Where(t => !_presentationTargets.Contains(t))).OrderBy(t => t).ToList();
         List<string> lines = new();
         PresentationHistory? inlineHistory = null;
@@ -1046,7 +1047,7 @@ public sealed class AuthoritativeSession
         }
         else if (fresh.Count > 0)
         {
-            await StartFreshTargetGatherAsync(fresh, cancellationToken);
+            await StartFreshTargetGatherAsync(fresh, hasEstablishedAudience, cancellationToken);
         }
 
         int sent = 0;
@@ -1353,6 +1354,7 @@ public sealed class AuthoritativeSession
 
     private async Task<FreshTargetGather> StartFreshTargetGatherAsync(
         IReadOnlyList<ulong> sims,
+        bool establishedAudience,
         CancellationToken cancellationToken)
     {
         await _historyGate.WaitAsync(cancellationToken);
@@ -1368,7 +1370,11 @@ public sealed class AuthoritativeSession
             Task<PresentationHistory> history;
             if (hasBoundaryState)
             {
-                lines.Append(await PresentationDriverHistoryAsync(handles.Take(1), cancellationToken));
+                IReadOnlyList<ulong>? freshBoundaryTargets = establishedAudience ? sims : null;
+                lines.Append(await PresentationDriverHistoryAsync(
+                    handles.Take(1),
+                    cancellationToken,
+                    freshBoundaryTargets: freshBoundaryTargets));
                 history = Task.Run(() => GatherAsync(handles.Skip(1).ToList(), lines));
             }
             else
@@ -1414,9 +1420,14 @@ public sealed class AuthoritativeSession
     private async Task<PresentationHistory> PresentationDriverHistoryAsync(
         IEnumerable<uint> handles,
         CancellationToken cancellationToken,
-        HistoryCounts? counts = null)
+        HistoryCounts? counts = null,
+        IReadOnlyList<ulong>? freshBoundaryTargets = null)
     {
         PresentationHistory lines = new();
+        string? freshScopeArg = freshBoundaryTargets != null && freshBoundaryTargets.Count > 0 && freshBoundaryTargets.Count <= 256
+            ? "fresh:" + SimsOnlineServerHost.SimScopeWire.Format(freshBoundaryTargets.ToList())
+            : null;
+        HashSet<ulong>? freshTargetSet = freshBoundaryTargets != null ? new HashSet<ulong>(freshBoundaryTargets) : null;
         foreach (uint handle in handles)
         {
             int offset = 0;
@@ -1424,11 +1435,16 @@ public sealed class AuthoritativeSession
             long captured = -1;
             bool? frozen = null;
             List<string> driverLines = new();
-            for (int page = 0; page < PresentationStream.MaxDumpPages && offset >= 0; page++)
+            int pageLimit = handle == PresentationStream.BoundaryStateDriverHandle
+                ? PresentationStream.MaxBoundaryPages
+                : PresentationStream.MaxDumpPages;
+            for (int page = 0; page < pageLimit && offset >= 0; page++)
             {
                 if (counts != null) counts.Pages++;
                 string[] args = handle == PresentationStream.BoundaryStateDriverHandle
-                    ? new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture) }
+                    ? (freshScopeArg != null
+                        ? new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), snapshotId, freshScopeArg }
+                        : new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture) })
                     : new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), snapshotId };
                 string? report = await _host.SacsRecorderAsync(args, cancellationToken);
                 if (report == null || !report.StartsWith("lines=", StringComparison.Ordinal))
@@ -1441,6 +1457,10 @@ public sealed class AuthoritativeSession
                 driverLines.AddRange(PresentationStream.ParseSnapshotDriver(report, out offset));
             }
             if (offset >= 0) throw new InvalidDataException("Driver history exceeded its page limit.");
+            if (freshTargetSet != null && handle == PresentationStream.BoundaryStateDriverHandle)
+            {
+                driverLines = PresentationStream.FilterFreshTargetBoundaryLines(driverLines, freshTargetSet);
+            }
             lines.AddRange(driverLines);
             if (frozen == true && handle != PresentationStream.BoundaryStateDriverHandle)
                 lines.Cover(handle, captured, driverLines);

@@ -1,10 +1,68 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+#if !CARD55_PURE && !NETCOREAPP
 using Sims3.SimIFace;
+#endif
 
 namespace SimsOnlineServerHost
 {
+    // PURE C#2 scoping rules for BoundaryState.Lines (linked into DedicatedServer.Tests).
+    internal static class BoundarySnapshotScope
+    {
+        internal static bool ShouldIncludeRememberedKind(
+            string kind,
+            ulong obj,
+            Dictionary<ulong, bool> targets,
+            bool includeGlobalAndProps,
+            bool isPropValid,
+            bool vehicleConcerns,
+            bool audioChildConcerns)
+        {
+            if (targets == null)
+            {
+                return true;
+            }
+
+            if (includeGlobalAndProps && (kind == "Wl" || kind == "En"))
+            {
+                return true;
+            }
+
+            if (targets.ContainsKey(obj) || vehicleConcerns || audioChildConcerns)
+            {
+                return true;
+            }
+
+            return includeGlobalAndProps && isPropValid;
+        }
+
+        internal static bool IsTargetEffectLine(string line, Dictionary<ulong, bool> targets)
+        {
+            if (targets == null)
+            {
+                return true;
+            }
+
+            if (string.IsNullOrEmpty(line))
+            {
+                return false;
+            }
+
+            int first = line.IndexOf('|');
+            int second = first < 0 ? -1 : line.IndexOf('|', first + 1);
+            if (first <= 0 || second <= first + 1)
+            {
+                return false;
+            }
+
+            ulong parent;
+            return ulong.TryParse(line.Substring(first + 1, second - first - 1), NumberStyles.None, CultureInfo.InvariantCulture, out parent)
+                && targets.ContainsKey(parent);
+        }
+    }
+
+#if !CARD55_PURE && !NETCOREAPP
     // Late join for the engine boundaries (docs/architecture-deep-dive/boundary-seams.md). The stream carries changes; a client that
     // joins later never saw them (a prop's hidden flags or model, a meter's bone position, a looping sound, a walk under
     // way, a balloon on screen). Each recorder also keeps the latest line per state key here, in the order of last
@@ -236,15 +294,23 @@ namespace SimsOnlineServerHost
         // follow.
         internal static List<string> Lines(Dictionary<ulong, bool> targets)
         {
+            return Lines(targets, true);
+        }
+
+        internal static List<string> Lines(Dictionary<ulong, bool> targets, bool includeGlobalAndProps)
+        {
             List<string> lines = new List<string>();
             if (targets != null)
             {
-                // A joining copy starts from no animation of its own, as the server's Sim did: its save's machines (a Sim
-                // reading in the armchair the save left it in) are not the server's. A replayed StopAllAnimation clears
-                // them; the client restores only its standing and facial idles, and the history below plays onto that.
-                foreach (ulong id in targets.Keys)
+                if (includeGlobalAndProps)
                 {
-                    lines.Add("0|Z|" + id.ToString(CultureInfo.InvariantCulture));
+                    // A joining copy starts from no animation of its own, as the server's Sim did: its save's machines (a Sim
+                    // reading in the armchair the save left it in) are not the server's. A replayed StopAllAnimation clears
+                    // them; the client restores only its standing and facial idles, and the history below plays onto that.
+                    foreach (ulong id in targets.Keys)
+                    {
+                        lines.Add("0|Z|" + id.ToString(CultureInfo.InvariantCulture));
+                    }
                 }
 
                 foreach (ulong id in targets.Keys)
@@ -267,11 +333,14 @@ namespace SimsOnlineServerHost
                 }
             }
 
-            foreach (ulong id in SacsRecorder.Props.Keys)
+            if (includeGlobalAndProps)
             {
-                if (targets == null || !targets.ContainsKey(id))
+                foreach (ulong id in SacsRecorder.Props.Keys)
                 {
-                    AddTransform(id, lines);
+                    if (targets == null || !targets.ContainsKey(id))
+                    {
+                        AddTransform(id, lines);
+                    }
                 }
             }
 
@@ -299,10 +368,11 @@ namespace SimsOnlineServerHost
                 }
 
                 string[] auFields = kind == "Au" ? line.Split('|') : null;
-                bool relevant = targets == null || kind == "Wl" || kind == "En" || targets.ContainsKey(obj)
-                    || (SacsRecorder.Props.ContainsKey(obj) && IsValidObject(obj))
-                    || ((kind == "Vp" || kind == "Vs") && VehicleRecorder.Concerns(obj, targets))
-                    || (auFields != null && AudioSyncProtocol.AnyChildIn(auFields, 0, targets, SacsRecorder.Props));
+                bool isPropValid = includeGlobalAndProps && SacsRecorder.Props.ContainsKey(obj) && IsValidObject(obj);
+                bool vehicleConcerns = (kind == "Vp" || kind == "Vs") && VehicleRecorder.Concerns(obj, targets);
+                bool audioChild = auFields != null && AudioSyncProtocol.AnyChildIn(auFields, 0, targets, includeGlobalAndProps ? SacsRecorder.Props : null);
+                bool relevant = BoundarySnapshotScope.ShouldIncludeRememberedKind(
+                    kind, obj, targets, includeGlobalAndProps, isPropValid, vehicleConcerns, audioChild);
                 if (!relevant)
                 {
                     continue;
@@ -329,19 +399,25 @@ namespace SimsOnlineServerHost
                 lines.Add("0|" + line);
             }
 
-            // Last-change order can put a nested owner before its parent. Replay the current inventory tree in
-            // parent-first order, and never revive a cached smaller set after the owner's inventory overflowed.
-            List<string> inventories = ServerHostMain.InventorySnapshotLines(targets);
-            for (int i = 0; i < inventories.Count; i++)
+            if (includeGlobalAndProps)
             {
-                SacsRecorder.AnnounceInventoryObjects(inventories[i], lines, announcedObjects);
-                lines.Add("0|" + inventories[i]);
+                // Last-change order can put a nested owner before its parent. Replay the current inventory tree in
+                // parent-first order, and never revive a cached smaller set after the owner's inventory overflowed.
+                List<string> inventories = ServerHostMain.InventorySnapshotLines(targets);
+                for (int i = 0; i < inventories.Count; i++)
+                {
+                    SacsRecorder.AnnounceInventoryObjects(inventories[i], lines, announcedObjects);
+                    lines.Add("0|" + inventories[i]);
+                }
             }
 
             List<string> effects = VfxRecorder.LiveLines(targets);
             for (int i = 0; i < effects.Count; i++)
             {
-                lines.Add("0|" + effects[i]);
+                if (includeGlobalAndProps || BoundarySnapshotScope.IsTargetEffectLine(effects[i], targets))
+                {
+                    lines.Add("0|" + effects[i]);
+                }
             }
 
             return lines;
@@ -441,4 +517,5 @@ namespace SimsOnlineServerHost
             get { return sOrder.Count; }
         }
     }
+#endif
 }

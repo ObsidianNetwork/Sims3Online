@@ -23,8 +23,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\SimsOnlineServerHostMod\AnimationSafety.cs" Link="Linked\AnimationSafety.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\SacsRecorder.cs" Link="Linked\SacsRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\BoundaryState.cs" Link="Linked\BoundaryState.cs" />
     <Compile Include="AnimationSafetyTests.cs" />
     <Compile Include="RustAuthoritySidecarTests.cs" />
+    <Compile Include="Wave6StreamScopeTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DedicatedServer\SimsOnline.DedicatedServer.csproj" />
