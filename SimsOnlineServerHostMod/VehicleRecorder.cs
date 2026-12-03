@@ -70,6 +70,10 @@ namespace SimsOnlineServerHost
             {
                 SittingInVehicle posture = sim.Posture as SittingInVehicle;
                 Vehicle vehicle = posture == null ? null : posture.Container as Vehicle;
+                if (vehicle != null && vehicle.HasBeenDestroyed)
+                {
+                    vehicle = null;
+                }
                 // GetInVehicleRouteAction is internal in the shipped gameplay assembly.
                 RouteAction action = sim.RoutingComponent == null ? null : sim.RoutingComponent.GetCurrentRouteAction();
                 bool entering = action != null
@@ -162,7 +166,11 @@ namespace SimsOnlineServerHost
 
                 moving.Route = new WeakReference(route);
                 moving.Handle = route.Handle;
-            moving.LastPosition = vehicle.Position;
+                Vector3 startPos = vehicle.Position;
+                if (!VehicleTravel.IsOutOfWorldPosition(startPos.x, startPos.y, startPos.z))
+                {
+                    moving.LastPosition = startPos;
+                }
                 Vector3 goal = route.PlanResult.mDestination;
                 string line = "Vs|" + id.ToString(C) + "|"
                     + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(C)

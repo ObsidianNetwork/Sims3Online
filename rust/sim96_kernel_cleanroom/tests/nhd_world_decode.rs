@@ -374,3 +374,78 @@ fn nhd_decoder_fuzz_never_panics() {
         }
     }
 }
+
+#[test]
+fn nhd_decoder_scales_cleanly_to_92_lots_and_341_rooms() {
+    let mut lots = BTreeMap::new();
+    let mut total_rooms = 0usize;
+    for idx in 0..92u64 {
+        let rooms_here = if idx < 65 { 4 } else { 3 };
+        let rooms = (1..=rooms_here)
+            .map(|r| NhdLotRoom {
+                room_id: r,
+                flags: u32::from(r),
+            })
+            .collect();
+        total_rooms += usize::from(rooms_here);
+        let lot_id = 0x2000_0000_0000_0000 + idx;
+        lots.insert(
+            lot_id,
+            NhdLotRecord {
+                lot_id,
+                version: 69,
+                name: format!("ScaleLot{idx:02}"),
+                address: format!("{idx} Scale Way"),
+                description: "Synthetic 92-lot scale fixture".into(),
+                origin_xz_mm: [(idx as i32 % 10) * 80_000, (idx as i32 / 10) * 80_000],
+                elevation_mm: 30_000 + (idx as i32 % 5) * 1_500,
+                rotation_millirad: ((idx as i32) % 4) * 1_571,
+                width_tiles: 30,
+                depth_tiles: 20,
+                level_count: if idx % 6 == 0 { 2 } else { 1 },
+                rooms,
+            },
+        );
+    }
+    assert_eq!(total_rooms, 341);
+
+    let snap = NhdWorldSnapshot {
+        stream_info: Some(WorldStreamInfo {
+            stream_version: 1,
+            engine_tag: "0.Cleanroom-1.0".into(),
+            content_tag: "1.Scale.1".into(),
+            world_file: "CleanroomScale92.world".into(),
+            world_seed: 0x92_0000_0341,
+        }),
+        save_meta: None,
+        world_grid: Some(WorldGridSummary {
+            version: 1,
+            declared_lot_count: 92,
+            residential_lot_count: 63,
+            commercial_lot_count: 29,
+            household_count: 26,
+            world_width: 2048,
+            world_depth: 2048,
+        }),
+        lots,
+        layers: Vec::new(),
+        world_object_index: Vec::new(),
+        script_object_count: 1883,
+        sim_description_ids: (1000..1066).collect(),
+        door_portal_state_count: 200,
+        decoded_record_count: 0,
+        unrecognized_record_count: 0,
+        fingerprint: 0,
+    };
+
+    let bytes = snap.to_dbpf_bytes(true);
+    let archive = DbpfArchive::parse(&bytes).unwrap();
+    archive.verify_all_records().unwrap();
+    let decoded = NhdWorldDecoder::decode(&archive).unwrap();
+    assert_eq!(decoded.lots.len(), 92);
+    assert_eq!(decoded.total_room_count(), 341);
+    assert_eq!(decoded.sim_description_ids.len(), 66);
+
+    let spatial = decoded.to_spatial_store().unwrap();
+    assert_eq!(spatial.lots.len(), 92);
+}

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Bounded visible, unclaimed Sim state publisher. Native IO belongs to Stream.
 
-use crate::{messages as m, DriverError};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use crate::{messages as m, snapshot::Sim as SnapshotSim, DriverError};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub(crate) const INTERVAL: u8 = 5;
 pub(crate) const MAX_CANDIDATES: usize = 48;
@@ -42,6 +42,20 @@ pub(crate) struct Sample {
     buffs: BTreeSet<(u64, u64)>,
 }
 impl Sample {
+    /// Construct a validated visible-state sample with finite motives and bounded buffs.
+    pub fn new(id: u64, motives: [f32; 6], buffs: BTreeSet<(u64, u64)>) -> Result<Self, DriverError> {
+        if id == 0 {
+            return Err(DriverError("visible state sample requires nonzero Sim ID".into()));
+        }
+        if motives.iter().any(|value| !value.is_finite()) {
+            return Err(DriverError("visible state sample contains non-finite motive".into()));
+        }
+        if buffs.len() > MAX_BUFFS {
+            return Err(DriverError("visible state sample exceeds max buff cap".into()));
+        }
+        Ok(Self { id, motives, buffs })
+    }
+
     pub fn fields(&self) -> Vec<String> {
         vec![
             self.id.to_string(),
@@ -113,6 +127,89 @@ pub(crate) fn parse(report: &str, requested: &[u64]) -> Result<Vec<Sample>, Driv
         samples.push(Sample { id, motives, buffs });
     }
     Ok(samples)
+}
+
+/// Encode up to [`PROBE_BATCH`] validated [`Sample`] records into the strict
+/// `PROBE_SIM_STATE` wire report consumed by [`parse`].
+pub(crate) fn encode_report(samples: &[Sample]) -> Result<String, DriverError> {
+    if samples.len() > PROBE_BATCH {
+        return Err(DriverError("visible state report exceeds probe batch limit".into()));
+    }
+    if samples.is_empty() {
+        return Ok("-".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::with_capacity(samples.len());
+    for sample in samples {
+        if sample.id == 0 || !seen.insert(sample.id) {
+            return Err(DriverError("visible state report contains invalid or duplicate Sim ID".into()));
+        }
+        if sample.motives.iter().any(|value| !value.is_finite()) || sample.buffs.len() > MAX_BUFFS {
+            return Err(DriverError("visible state report contains invalid motives or buffs".into()));
+        }
+        let motives = sample.motives.map(|v| v.to_string()).join(",");
+        let buffs = if sample.buffs.is_empty() {
+            "-".to_owned()
+        } else {
+            sample
+                .buffs
+                .iter()
+                .map(|(guid, origin)| format!("{guid}/{origin}"))
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+        entries.push(format!("{}:{motives}:{buffs}", sample.id));
+    }
+    let encoded = entries.join(";");
+    if encoded.len() > 64 * 1024 {
+        return Err(DriverError("visible state report exceeds wire byte cap".into()));
+    }
+    Ok(encoded)
+}
+
+/// Bounded summary of unclaimed visible-Sim posture telemetry observed in snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PostureSummary {
+    pub unclaimed_count: usize,
+    pub postured_count: usize,
+    pub posture_types: BTreeMap<String, usize>,
+}
+
+impl PostureSummary {
+    /// Compact deterministic operator summary line.
+    pub fn summary_line(&self) -> String {
+        let postures = if self.posture_types.is_empty() {
+            "-".to_owned()
+        } else {
+            self.posture_types
+                .iter()
+                .map(|(kind, count)| format!("{kind}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "visible_unclaimed={}|visible_postured={}|visible_postures={postures}",
+            self.unclaimed_count, self.postured_count
+        )
+    }
+}
+
+/// Summarize posture state across at most [`MAX_CANDIDATES`] unclaimed visible Sims.
+pub(crate) fn summarize_unclaimed_postures(sims: &[SnapshotSim], claimed_sims: &[u64]) -> PostureSummary {
+    let claimed: HashSet<u64> = claimed_sims.iter().copied().collect();
+    let mut summary = PostureSummary::default();
+    for sim in sims
+        .iter()
+        .filter(|sim| !claimed.contains(&sim.object_id))
+        .take(MAX_CANDIDATES)
+    {
+        summary.unclaimed_count += 1;
+        if let Some(posture) = sim.posture_type.as_deref().filter(|s| !s.is_empty()) {
+            summary.postured_count += 1;
+            *summary.posture_types.entry(posture.to_owned()).or_default() += 1;
+        }
+    }
+    summary
 }
 
 #[derive(Clone)]
@@ -457,5 +554,43 @@ mod tests {
         p.failed(&captured, &ids);
         assert_eq!(p.request().unwrap().1, vec![30]);
         assert_eq!(p.errors, 1);
+    }
+
+    #[test]
+    fn encode_report_and_unclaimed_posture_summary_stay_bounded_and_roundtrip() {
+        let sample = Sample::new(
+            1003,
+            [75.0, 80.5, 60.0, 90.0, 85.0, 70.0],
+            BTreeSet::from([(0x5001, 1003)]),
+        )
+        .unwrap();
+        let report = encode_report(std::slice::from_ref(&sample)).unwrap();
+        let parsed = parse(&report, &[1003]).unwrap();
+        assert_eq!(parsed, vec![sample]);
+        assert_eq!(encode_report(&[]).unwrap(), "-");
+
+        let mk_sim = |id: u64, posture: Option<&str>| SnapshotSim {
+            object_id: id,
+            name: format!("Sim{id}"),
+            household_id: 1,
+            position: [1.0, 0.0, 1.0],
+            interaction_id: None,
+            owning_player_id: None,
+            interaction_key: None,
+            lot_id: Some(100),
+            queue_count: Some(0),
+            posture_container: posture.map(|_| id),
+            posture_type: posture.map(str::to_owned),
+            description_id: Some(id),
+        };
+        let mut sims = vec![mk_sim(1001, Some("StandingPosture"))];
+        for id in 2000..2060u64 {
+            sims.push(mk_sim(id, Some("StandingPosture")));
+        }
+        let summary = summarize_unclaimed_postures(&sims, &[1001]);
+        assert_eq!(summary.unclaimed_count, MAX_CANDIDATES);
+        assert_eq!(summary.postured_count, MAX_CANDIDATES);
+        assert_eq!(summary.posture_types.get("StandingPosture"), Some(&MAX_CANDIDATES));
+        assert!(summary.summary_line().contains("visible_unclaimed=48|visible_postured=48"));
     }
 }

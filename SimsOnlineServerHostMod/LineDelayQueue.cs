@@ -4,6 +4,7 @@
 // Therefore: NO var, NO LINQ, NO lambdas, NO C#3+ syntax, NO engine types.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace SimsOnlineServerHost
 {
@@ -212,6 +213,156 @@ namespace SimsOnlineServerHost
 
             int end = line.IndexOf('|', start);
             return end < 0 ? line.Substring(start) : line.Substring(start, end - start);
+        }
+
+        private static bool IsInWorldSetTransform(string matText)
+        {
+            if (matText == null)
+            {
+                return false;
+            }
+
+            string[] p = matText.Split('~');
+            if (p.Length < 15)
+            {
+                return false;
+            }
+
+            float x, y, z;
+            CultureInfo c = CultureInfo.InvariantCulture;
+            if (!float.TryParse(p[12], NumberStyles.Float, c, out x)
+                || !float.TryParse(p[13], NumberStyles.Float, c, out y)
+                || !float.TryParse(p[14], NumberStyles.Float, c, out z))
+            {
+                return false;
+            }
+
+            return !VehicleTravel.IsOutOfWorldPosition(x, y, z);
+        }
+
+        private static bool IsInWorldVehiclePose(string line)
+        {
+            string xText = Field(line, 4);
+            string yText = Field(line, 5);
+            string zText = Field(line, 6);
+            if (xText == null || yText == null || zText == null)
+            {
+                return false;
+            }
+
+            float x, y, z;
+            CultureInfo c = CultureInfo.InvariantCulture;
+            if (!float.TryParse(xText, NumberStyles.Float, c, out x)
+                || !float.TryParse(yText, NumberStyles.Float, c, out y)
+                || !float.TryParse(zText, NumberStyles.Float, c, out z))
+            {
+                return false;
+            }
+
+            return !VehicleTravel.IsOutOfWorldPosition(x, y, z);
+        }
+
+        private static void ClearPoseBarriers(Dictionary<string, bool> seenPose, string id)
+        {
+            if (id == null || id.Length == 0 || seenPose.Count == 0)
+            {
+                return;
+            }
+
+            seenPose.Remove("Vp|" + id);
+            seenPose.Remove("Ob|" + id);
+            seenPose.Remove("Pz|" + id);
+        }
+
+        // Coalesces redundant intermediate pose lines (Vp, in-world Ob|SetTransform:m, Pz) and
+        // adjacent Ck ticks during backlog drain while preserving every lifecycle, SACS, attachment,
+        // posture, route, and out-of-world barrier in exact order.
+        internal static string[] CoalesceBacklogLines(IList<string> lines)
+        {
+            if (lines == null || lines.Count <= 1)
+            {
+                if (lines == null)
+                {
+                    return new string[0];
+                }
+
+                string[] single = new string[lines.Count];
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    single[i] = lines[i];
+                }
+                return single;
+            }
+
+            Dictionary<string, bool> seenPose = new Dictionary<string, bool>();
+            List<string> reversed = new List<string>(lines.Count);
+            bool hasKeptCkSinceContent = false;
+
+            for (int i = lines.Count - 1; i >= 0; i--)
+            {
+                string line = lines[i];
+                if (line == null)
+                {
+                    continue;
+                }
+
+                string kind = Field(line, 1);
+                if (kind == "Ck")
+                {
+                    if (!hasKeptCkSinceContent)
+                    {
+                        reversed.Add(line);
+                        hasKeptCkSinceContent = true;
+                    }
+                    continue;
+                }
+
+                string obj = Field(line, 2);
+                bool isPose = false;
+                if (kind == "Vp" && obj != null && obj != "rt" && IsInWorldVehiclePose(line))
+                {
+                    isPose = true;
+                }
+                else if (kind == "Ob" && obj != null && Field(line, 3) == "SetTransform:m"
+                    && IsInWorldSetTransform(Field(line, 4)))
+                {
+                    isPose = true;
+                }
+                else if (kind == "Pz" && obj != null)
+                {
+                    isPose = true;
+                }
+
+                if (isPose)
+                {
+                    string key = kind + "|" + obj;
+                    if (seenPose.ContainsKey(key))
+                    {
+                        continue;
+                    }
+
+                    seenPose[key] = true;
+                    reversed.Add(line);
+                    hasKeptCkSinceContent = false;
+                    continue;
+                }
+
+                reversed.Add(line);
+                hasKeptCkSinceContent = false;
+                ClearPoseBarriers(seenPose, obj);
+                if (kind == "T" || kind == "Tx" || kind == "B" || kind == "U" || kind == "Vh")
+                {
+                    ClearPoseBarriers(seenPose, Field(line, 3));
+                }
+            }
+
+            string[] result = new string[reversed.Count];
+            for (int i = 0; i < reversed.Count; i++)
+            {
+                result[i] = reversed[reversed.Count - 1 - i];
+            }
+
+            return result;
         }
     }
 }

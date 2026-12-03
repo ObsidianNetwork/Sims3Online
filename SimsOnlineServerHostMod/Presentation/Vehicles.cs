@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.Objects.Vehicles;
@@ -23,7 +24,71 @@ namespace SimsOnline.Presentation
         private static readonly VehicleTravel sTravel = new VehicleTravel();
         private static readonly Dictionary<ulong, Attachment> sAttached = new Dictionary<ulong, Attachment>();
         private static readonly Dictionary<ulong, VehicleTravel.Pose> sApplied = new Dictionary<ulong, VehicleTravel.Pose>();
+        private static readonly Dictionary<ulong, long> sExternallyDetachedTicks = new Dictionary<ulong, long>();
         private static long sErrors;
+
+        private static class PlayoutHooks
+        {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static bool TryTakeVehiclePose(string[] fields)
+            {
+                return VehiclePlayoutBridge.TryTakeVehiclePose(fields, new Converter<ulong, ObjectGuid>(PresentationApi.ReplayObject));
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static bool OwnsVehicle(ulong localVehicle)
+            {
+                return localVehicle != 0uL && VehiclePlayoutBridge.OwnsObject(localVehicle);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static void Barrier(ObjectGuid localVehicle)
+            {
+                VehiclePlayoutBridge.BarrierForObject(localVehicle);
+            }
+        }
+
+        private static bool TryTakePlayoutVehiclePose(string[] fields)
+        {
+            try
+            {
+                return PlayoutHooks.TryTakeVehiclePose(fields);
+            }
+            catch (Exception)
+            {
+                // Older shell without VehiclePlayoutBridge: fall back to direct Vehicles.Tick placement.
+                return false;
+            }
+        }
+
+        private static bool PlayoutOwnsVehicle(ulong localVehicle)
+        {
+            try
+            {
+                return PlayoutHooks.OwnsVehicle(localVehicle);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static void PlayoutBarrier(ObjectGuid localVehicle)
+        {
+            if (!localVehicle.IsValid)
+            {
+                return;
+            }
+
+            try
+            {
+                PlayoutHooks.Barrier(localVehicle);
+            }
+            catch (Exception)
+            {
+                // Older shell without VehiclePlayoutBridge: no-op.
+            }
+        }
 
         internal static bool HoldsPosition(ulong localSim)
         {
@@ -132,6 +197,27 @@ namespace SimsOnline.Presentation
 
         internal static bool Replay(string[] fields)
         {
+            if (fields == null || fields.Length < 3)
+            {
+                return false;
+            }
+
+            if (fields[1] == "Vp" && fields[2] != "rt")
+            {
+                if (!sTravel.Apply(fields))
+                {
+                    return false;
+                }
+
+                if (TryTakePlayoutVehiclePose(fields))
+                {
+                    return true;
+                }
+
+                Tick();
+                return true;
+            }
+
             if (!sTravel.Apply(fields))
             {
                 return false;
@@ -139,13 +225,43 @@ namespace SimsOnline.Presentation
 
             if (fields[1] == "Vh")
             {
-                ulong localSim = PresentationApi.ReplayObject(ulong.Parse(fields[2], CultureInfo.InvariantCulture)).Value;
+                ulong serverSim = ulong.Parse(fields[2], CultureInfo.InvariantCulture);
+                ulong localSim = PresentationApi.ReplayObject(serverSim).Value;
+                long detachedTick;
+                if (fields[5] != "release" && sExternallyDetachedTicks.TryGetValue(serverSim, out detachedTick))
+                {
+                    long vhTick;
+                    if (long.TryParse(fields[6], NumberStyles.None, CultureInfo.InvariantCulture, out vhTick)
+                        && vhTick > detachedTick)
+                    {
+                        sExternallyDetachedTicks.Remove(serverSim);
+                    }
+                }
+
                 Walks.ForgetMirror(localSim);
-                if (sTravel.Holds(ulong.Parse(fields[2], CultureInfo.InvariantCulture)))
+                if (sTravel.Holds(serverSim))
                 {
                     Walks.TakeVehicleOwnership(localSim);
                 }
+
+                if (fields[5] == "release")
+                {
+                    ulong serverVehicle = ulong.Parse(fields[3], CultureInfo.InvariantCulture);
+                    if (serverVehicle != 0uL)
+                    {
+                        PlayoutBarrier(PresentationApi.ReplayObject(serverVehicle));
+                    }
+                }
             }
+            else if (fields[1] == "Ve")
+            {
+                ulong serverVehicle = ulong.Parse(fields[2], CultureInfo.InvariantCulture);
+                if (serverVehicle != 0uL)
+                {
+                    PlayoutBarrier(PresentationApi.ReplayObject(serverVehicle));
+                }
+            }
+
             Tick();
             if (fields[1] == "Vh" && fields[5] == "release")
             {
@@ -224,11 +340,18 @@ namespace SimsOnline.Presentation
             {
                 try
                 {
-                    GameObject vehicle = PresentationApi.ReplayObject(pair.Key).ObjectFromId<GameObject>();
+                    ObjectGuid localVehObj = PresentationApi.ReplayObject(pair.Key);
+                    GameObject vehicle = localVehObj.ObjectFromId<GameObject>();
                     VehicleTravel.Pose applied;
                     if (vehicle == null || vehicle.HasBeenDestroyed
                         || (sApplied.TryGetValue(pair.Key, out applied) && ReferenceEquals(applied, pair.Value)))
                     {
+                        continue;
+                    }
+
+                    if (PlayoutOwnsVehicle(localVehObj.Value))
+                    {
+                        sApplied[pair.Key] = pair.Value;
                         continue;
                     }
 
@@ -319,6 +442,31 @@ namespace SimsOnline.Presentation
                     // A pre-existing streamed slot attachment is also ours to release, and a stranded
                     // parent (missing, -20000, or hidden vehicle) must not block the ride or trap the copy.
                     ObjectGuid parent = Slots.GetParentId(localSim);
+                    if (old != null && old.Vehicle == localVehicle && parent != localVehicle)
+                    {
+                        // U| / external detach already dismounted this copy from its vehicle before Vh|release.
+                        long prevDetached;
+                        if (!sExternallyDetachedTicks.TryGetValue(rider.Sim, out prevDetached) || rider.Tick > prevDetached)
+                        {
+                            sExternallyDetachedTicks[rider.Sim] = rider.Tick;
+                        }
+                        sAttached.Remove(rider.Sim);
+                        old = null;
+                        if (PresentationApi.ServerSimStanding(localSim.Value) || !PresentationApi.ServerSimOnObject(localSim.Value))
+                        {
+                            sTravel.ForceRelease(rider.Sim);
+                            Walks.ReleaseVehicleOwnership(localSim.Value);
+                            continue;
+                        }
+                    }
+
+                    long detachedTickForRide;
+                    bool hasDetachedForRide = sExternallyDetachedTicks.TryGetValue(rider.Sim, out detachedTickForRide);
+                    if (VehicleTravel.ShouldSkipReattachAfterDetach(hasDetachedForRide, detachedTickForRide, rider.Tick))
+                    {
+                        continue;
+                    }
+
                     if (parent.IsValid && parent != localVehicle)
                     {
                         if (EscapeStrandedParent(localSim, ObjectGuid.InvalidObjectGuid, false))
@@ -374,6 +522,7 @@ namespace SimsOnline.Presentation
 
             sAttached.Clear();
             sApplied.Clear();
+            sExternallyDetachedTicks.Clear();
             sTravel.Clear();
         }
 

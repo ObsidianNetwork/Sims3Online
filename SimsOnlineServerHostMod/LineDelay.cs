@@ -163,8 +163,9 @@ namespace SimsOnlineServerHost
                     {
                         sWalkersInBatch[obj] = true;
                     }
-                    else if (kind == "Ob" && obj != null && LineDelayQueue.Field(line, 3) == "SetTransform:m"
+                    else if (obj != null && ((kind == "Ob" && LineDelayQueue.Field(line, 3) == "SetTransform:m"
                         && !sQueue.WalkPending(obj) && !sWalkersInBatch.ContainsKey(obj))
+                        || (kind == "Vp" && obj != "rt")))
                     {
                         // A Sim whose walk line still waits is about to walk: its transform is left to the walk.
                         string clean = WireNumbers.Clean(line);
@@ -271,6 +272,56 @@ namespace SimsOnlineServerHost
                     }
 
                     continue;
+                }
+
+                if (!on && (sQueue.Waiting >= 16 || now - batch.DueMs > 500L))
+                {
+                    LineDelayQueue.Batch nextDue = sQueue.Peek(now);
+                    if (nextDue != null && nextDue.Generation == batch.Generation)
+                    {
+                        List<string> merged = new List<string>(batch.Lines);
+                        long maxArrived = batch.ArrivedMs;
+                        long earliestDue = batch.DueMs;
+                        int mergedBatches = 1;
+                        while (mergedBatches < 32 && merged.Count < 256)
+                        {
+                            nextDue = sQueue.Peek(now);
+                            if (nextDue == null || nextDue.Generation != batch.Generation)
+                            {
+                                break;
+                            }
+
+                            LineDelayQueue.Batch extra = sQueue.Next(now);
+                            if (extra == null)
+                            {
+                                break;
+                            }
+
+                            if (extra.Lines != null && extra.Lines.Length > 0)
+                            {
+                                merged.AddRange(extra.Lines);
+                            }
+
+                            if (extra.ArrivedMs > maxArrived)
+                            {
+                                maxArrived = extra.ArrivedMs;
+                            }
+
+                            if (extra.DueMs < earliestDue)
+                            {
+                                earliestDue = extra.DueMs;
+                            }
+
+                            mergedBatches++;
+                        }
+
+                        if (mergedBatches > 1)
+                        {
+                            batch.Lines = LineDelayQueue.CoalesceBacklogLines(merged);
+                            batch.ArrivedMs = maxArrived;
+                            batch.DueMs = earliestDue;
+                        }
+                    }
                 }
 
                 // With the budget on the spread holds announcements even when announce-budget is 0 (time only).

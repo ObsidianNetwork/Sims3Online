@@ -26,7 +26,11 @@ try:
         parse_front_door_report,
         parse_host_port,
         parse_nav_targets,
+        parse_nav_legs,
+        collect_walk_animation,
         parse_sim_animation,
+        parse_sim_state_changed,
+        parse_snapshot_postures,
         parse_vp_rt,
         parse_world_meta,
         resolve_connect_endpoint,
@@ -42,7 +46,11 @@ except ImportError:
         parse_front_door_report,
         parse_host_port,
         parse_nav_targets,
+        parse_nav_legs,
+        collect_walk_animation,
         parse_sim_animation,
+        parse_sim_state_changed,
+        parse_snapshot_postures,
         parse_vp_rt,
         parse_world_meta,
         resolve_connect_endpoint,
@@ -336,6 +344,56 @@ class DemoHeadlessWalkTests(unittest.TestCase):
             self.assertEqual(payload["goal_lot_id"], 502)
             self.assertEqual(payload["simnav_files_written"], 0)
             self.assertEqual(payload["plans_served"], 2)
+            self.assertGreaterEqual(payload["posture_sims"], 3)
+            self.assertGreaterEqual(payload["unclaimed_snapshot_sims"], 1)
+            self.assertIn("StandingPosture", payload["posture_types"])
+            self.assertNotIn(payload["visible_state_sim_id"], (1001, 1002))
+            self.assertEqual(len(payload["visible_state_motives"]), 6)
+            self.assertGreaterEqual(payload["visible_state_delivered"], 1)
+            self.assertEqual(payload["visible_state_errors"], 0)
+
+    def test_parse_snapshot_postures_and_sim_state_changed(self) -> None:
+        standing = "StandingPosture".encode("utf-8").hex()
+        snap = (
+            f"(1;537461746963;537461746963;Normal;["
+            f"(1001;416c696365;1;(1;0;1);~;1;~;501;0;1001;{standing};1001),"
+            f"(1003;436861726c6965;3;(5;0;1);~;~;~;501;0;1003;{standing};1003)"
+            f"];[])"
+        )
+        postures = parse_snapshot_postures(snap)
+        self.assertEqual(postures["snapshot_sims"], 2)
+        self.assertEqual(postures["unclaimed_snapshot_sims"], 1)
+        self.assertEqual(postures["posture_sims"], 2)
+        self.assertEqual(postures["posture_types"], ["StandingPosture"])
+
+        parsed_state = parse_sim_state_changed(
+            ["1003", "[74,68,79,76,82,71]", "[(1342177283;1003)]"]
+        )
+        self.assertEqual(parsed_state["sim_id"], 1003)
+        self.assertEqual(len(parsed_state["motives"]), 6)
+        self.assertEqual(parsed_state["buffs"], [[1342177283, 1003]])
+        with self.assertRaises(ValueError):
+            parse_sim_state_changed(["1003", "[1,2,3]", "[]"])
+
+    def test_collect_walk_animation_reassembles_multichunk_route(self) -> None:
+        rt = "0|Rt|5|1001|205|0123456789abcdef|10000"
+        vps = [f"0|Vp|rt|5|1001|{i}|0|100|0|100" for i in range(205)]
+        chunk1 = [rt] + vps[:199]
+        chunk2 = vps[199:]
+        ev1 = "EV|1|1|5|SimAnimation|[" + ",".join(x.encode("utf-8").hex() for x in chunk1) + "]"
+        ev2 = "EV|2|1|5|SimAnimation|[" + ",".join(x.encode("utf-8").hex() for x in chunk2) + "]"
+        self.assertEqual(parse_nav_legs("ACK|5|NavigateAStar|legs=205|cost_mm=10000"), 205)
+
+        class FakePeer(demo_module.LineClient):
+            def __init__(self, pending: list[str]) -> None:
+                self.pending = pending
+                self.buf = bytearray()
+
+        fake = FakePeer([ev1, ev2])
+        assembled = collect_walk_animation(fake, 205, 10**12)
+        self.assertEqual(len(assembled), 206)
+        self.assertEqual(assembled[0], rt)
+        self.assertEqual(assembled[-1], vps[-1])
 
 
 if __name__ == "__main__":

@@ -711,7 +711,8 @@ internal static class Program
             SelfPlayerId: playerId,
             MaxFoldPerCycle: maxFoldPerCycle,
             ResyncCooldown: TimeSpan.FromSeconds(resyncCooldownSeconds),
-            InteractionBatchReadAhead: InteractionBatchReadAhead));
+            InteractionBatchReadAhead: InteractionBatchReadAhead,
+            BacklogMaxFoldPerCycle: Math.Max(maxFoldPerCycle, 512)));
         s_readBookFlushTimers = new CoordinatorTimers<ulong>(work => coordinator.Post(dispatchQueue.TryWrite, work));
         using CancellationTokenSource receiveCts = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
         Task receiveTask = Task.Run(async () =>
@@ -3270,6 +3271,8 @@ internal static class Program
     // Ring mode, once no bridge-routed animation is in flight: the held lines go into the ring, in order. When the ring
     // cannot take them (stuck, or no room) they come back as one bridge event for the dispatch queue. Null when nothing
     // was held or the ring took it.
+    private const int RingHoldChunkSize = 64;
+
     private static string? FlushRingHold(bool lifecycleBlocked)
     {
         lock (s_ringHoldGate)
@@ -3279,11 +3282,54 @@ internal static class Program
                 return null;
             }
 
-            List<string> lines = new(s_ringHold);
+            List<string> raw = new(s_ringHold);
             s_ringHold.Clear();
-            if (s_clientShadow is { } shadow && shadow.TryRoute(lines))
+            IReadOnlyList<string> lines = raw.Count > RingHoldChunkSize
+                ? StreamLineCoalescer.CoalesceBacklog(raw)
+                : raw;
+            if (s_clientShadow is { } shadow)
             {
-                return null;
+                if (shadow.TryRoute(lines))
+                {
+                    return null;
+                }
+
+                if (lines.Count > RingHoldChunkSize)
+                {
+                    int routed = 0;
+                    while (routed < lines.Count)
+                    {
+                        int count = Math.Min(RingHoldChunkSize, lines.Count - routed);
+                        string[] chunk = new string[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            chunk[i] = lines[routed + i];
+                        }
+
+                        if (!shadow.TryRoute(chunk))
+                        {
+                            break;
+                        }
+
+                        routed += count;
+                    }
+
+                    if (routed >= lines.Count)
+                    {
+                        return null;
+                    }
+
+                    if (routed > 0)
+                    {
+                        List<string> remaining = new(lines.Count - routed);
+                        for (int i = routed; i < lines.Count; i++)
+                        {
+                            remaining.Add(lines[i]);
+                        }
+
+                        lines = remaining;
+                    }
+                }
             }
 
             return TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(lines)));
@@ -3296,7 +3342,10 @@ internal static class Program
         lock (s_ringHoldGate)
         {
             if (s_ringHold.Count == 0) return null;
-            string line = TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(s_ringHold.ToArray())));
+            IReadOnlyList<string> lines = s_ringHold.Count > RingHoldChunkSize
+                ? StreamLineCoalescer.CoalesceBacklog(s_ringHold)
+                : s_ringHold.ToArray();
+            string line = TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(lines)));
             s_ringHold.Clear();
             return line;
         }

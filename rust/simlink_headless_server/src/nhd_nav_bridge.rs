@@ -294,20 +294,87 @@ fn quantize_axis_mm(v_mm: i32) -> i32 {
     Snapshot::quantize_mm([v_mm, 0, 0])[0]
 }
 
-fn lot_rect_cm(lot: &LotSpatial) -> Result<RectCm, NhdNavBridgeError> {
-    let x0 = quantize_axis_mm(lot.origin_xz_mm[0]);
-    let z0 = quantize_axis_mm(lot.origin_xz_mm[1]);
+fn lot_rect_cm(lot: &LotSpatial, rotation_millirad: i32) -> Result<RectCm, NhdNavBridgeError> {
+    let tile_mm = i64::from(lot.tile_size_mm.max(10));
     let tile_cm = i64::from((lot.tile_size_mm / 10).max(1));
-    let span_x = i64::from(lot.width_tiles)
-        .checked_mul(tile_cm)
+    let span_x_mm = i64::from(lot.width_tiles)
+        .checked_mul(tile_mm)
         .ok_or(NhdNavBridgeError::InvalidBounds("lot width overflow"))?;
-    let span_z = i64::from(lot.depth_tiles)
-        .checked_mul(tile_cm)
+    let span_z_mm = i64::from(lot.depth_tiles)
+        .checked_mul(tile_mm)
         .ok_or(NhdNavBridgeError::InvalidBounds("lot depth overflow"))?;
-    let x1 = i32::try_from(i64::from(x0) + span_x)
-        .map_err(|_| NhdNavBridgeError::InvalidBounds("lot max X overflow"))?;
-    let z1 = i32::try_from(i64::from(z0) + span_z)
-        .map_err(|_| NhdNavBridgeError::InvalidBounds("lot max Z overflow"))?;
+
+    if rotation_millirad == 0 {
+        let x0 = quantize_axis_mm(lot.origin_xz_mm[0]);
+        let z0 = quantize_axis_mm(lot.origin_xz_mm[1]);
+        let span_x = i64::from(lot.width_tiles)
+            .checked_mul(tile_cm)
+            .ok_or(NhdNavBridgeError::InvalidBounds("lot width overflow"))?;
+        let span_z = i64::from(lot.depth_tiles)
+            .checked_mul(tile_cm)
+            .ok_or(NhdNavBridgeError::InvalidBounds("lot depth overflow"))?;
+        let x1 = i32::try_from(i64::from(x0) + span_x)
+            .map_err(|_| NhdNavBridgeError::InvalidBounds("lot max X overflow"))?;
+        let z1 = i32::try_from(i64::from(z0) + span_z)
+            .map_err(|_| NhdNavBridgeError::InvalidBounds("lot max Z overflow"))?;
+        return RectCm::new(x0, x1, z0, z1)
+            .ok_or(NhdNavBridgeError::InvalidBounds("non-positive lot bounds"));
+    }
+
+    // Rotate local [0..w] x [0..d] around origin_xz_mm (Y-up clockwise: X'=(cos,-sin), Z'=(sin,cos))
+    // and select an axis-aligned rectangle inside the true oriented lot footprint.
+    let theta = f64::from(rotation_millirad) / 1000.0;
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    let w_mm = span_x_mm as f64;
+    let d_mm = span_z_mm as f64;
+    let ox = f64::from(lot.origin_xz_mm[0]);
+    let oz = f64::from(lot.origin_xz_mm[1]);
+    let cx = ox + 0.5 * (w_mm * cos_t + d_mm * sin_t);
+    let cz = oz + 0.5 * (-w_mm * sin_t + d_mm * cos_t);
+
+    let ac = cos_t.abs();
+    let as_ = sin_t.abs();
+    let hw = 0.5 * w_mm;
+    let hd = 0.5 * d_mm;
+    let (hx, hz) = if as_ < 2e-3 {
+        (hw, hd)
+    } else if ac < 2e-3 {
+        (hd, hw)
+    } else {
+        let h_sq = hw.min(hd) / (ac + as_);
+        let mut best = (h_sq, h_sq);
+        let det = ac * ac - as_ * as_;
+        if det.abs() > 0.05 {
+            let hx_i = (ac * hw - as_ * hd) / det;
+            let hz_i = (ac * hd - as_ * hw) / det;
+            if hx_i > 200.0 && hz_i > 200.0 && hx_i * hz_i > best.0 * best.1 {
+                best = (hx_i, hz_i);
+            }
+        }
+        // Keep 1 cm inward margin against cm quantization rounding at oblique angles.
+        ((best.0 - 10.0).max(20.0), (best.1 - 10.0).max(20.0))
+    };
+
+    let min_x_mm = (cx - hx).round();
+    let max_x_mm = (cx + hx).round();
+    let min_z_mm = (cz - hz).round();
+    let max_z_mm = (cz + hz).round();
+    if !min_x_mm.is_finite()
+        || !max_x_mm.is_finite()
+        || !min_z_mm.is_finite()
+        || !max_z_mm.is_finite()
+        || min_x_mm < f64::from(i32::MIN)
+        || max_x_mm > f64::from(i32::MAX)
+        || min_z_mm < f64::from(i32::MIN)
+        || max_z_mm > f64::from(i32::MAX)
+    {
+        return Err(NhdNavBridgeError::InvalidBounds("rotated lot bounds overflow"));
+    }
+    let x0 = quantize_axis_mm(min_x_mm as i32);
+    let x1 = quantize_axis_mm(max_x_mm as i32);
+    let z0 = quantize_axis_mm(min_z_mm as i32);
+    let z1 = quantize_axis_mm(max_z_mm as i32);
     RectCm::new(x0, x1, z0, z1)
         .ok_or(NhdNavBridgeError::InvalidBounds("non-positive lot bounds"))
 }
@@ -716,7 +783,11 @@ pub fn project_nhd_to_simnav(
 
     let mut placed_lots: Vec<PlacedLot> = Vec::new();
     for lot_spatial in spatial.lots.values() {
-        let raw_rect = lot_rect_cm(lot_spatial)?;
+        let rotation_millirad = snapshot
+            .lots
+            .get(&lot_spatial.lot_id)
+            .map_or(0, |l| l.rotation_millirad);
+        let raw_rect = lot_rect_cm(lot_spatial, rotation_millirad)?;
         let Some(rect) = trim_non_overlapping(raw_rect, &placed_lots) else {
             continue;
         };

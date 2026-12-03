@@ -6,6 +6,7 @@ import argparse
 import base64
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -38,6 +39,84 @@ def _hex_decode(field: str) -> str:
     return bytes.fromhex(field).decode("utf-8")
 
 
+def _split_top_level(inner: str, sep: str) -> list[str]:
+    if not inner:
+        return []
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(inner):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == sep and depth == 0:
+            parts.append(inner[start:idx])
+            start = idx + 1
+    parts.append(inner[start:])
+    return parts
+
+
+def parse_snapshot_postures(snap_body: str) -> dict[str, object]:
+    """Parse FullSnapshot/SnapshotDelta wire body for visible Sim + posture telemetry."""
+    if not (snap_body.startswith("(") and snap_body.endswith(")")):
+        raise ValueError(f"malformed snapshot record: {snap_body!r}")
+    top = _split_top_level(snap_body[1:-1], ";")
+    if len(top) < 6:
+        raise ValueError(f"expected >= 6 snapshot fields, got {len(top)}")
+    sims_field = top[4]
+    if not (sims_field.startswith("[") and sims_field.endswith("]")):
+        raise ValueError(f"malformed snapshot sims list: {sims_field!r}")
+    sims_raw = _split_top_level(sims_field[1:-1], ",")
+    unclaimed = 0
+    postured = 0
+    posture_types: set[str] = set()
+    for raw_sim in sims_raw:
+        if not (raw_sim.startswith("(") and raw_sim.endswith(")")):
+            raise ValueError(f"malformed snapshot sim record: {raw_sim!r}")
+        fields = _split_top_level(raw_sim[1:-1], ";")
+        if len(fields) < 12:
+            raise ValueError(f"expected 12 snapshot sim fields, got {len(fields)}")
+        owner = fields[5]
+        posture_container = fields[9]
+        posture_type_hex = fields[10]
+        if owner == "~":
+            unclaimed += 1
+        if posture_container != "~" and posture_type_hex != "~":
+            postured += 1
+            posture_types.add(_hex_decode(posture_type_hex))
+    return {
+        "snapshot_sims": len(sims_raw),
+        "unclaimed_snapshot_sims": unclaimed,
+        "posture_sims": postured,
+        "posture_types": sorted(posture_types),
+    }
+
+
+def parse_sim_state_changed(fields: list[str]) -> dict[str, object]:
+    """Parse a 3-field SimStateChanged event into validated Sim ID, motives, and buffs."""
+    if len(fields) != 3:
+        raise ValueError(f"expected 3 SimStateChanged fields, got {len(fields)}: {fields!r}")
+    sim_id = int(fields[0])
+    raw_motives, raw_buffs = fields[1], fields[2]
+    if not (raw_motives.startswith("[") and raw_motives.endswith("]")):
+        raise ValueError(f"malformed SimStateChanged motives: {raw_motives!r}")
+    motives = [float(v) for v in raw_motives[1:-1].split(",") if v]
+    if len(motives) != 6 or any(not math.isfinite(v) for v in motives):
+        raise ValueError(f"expected 6 finite motives, got {motives!r}")
+    if not (raw_buffs.startswith("[") and raw_buffs.endswith("]")):
+        raise ValueError(f"malformed SimStateChanged buffs: {raw_buffs!r}")
+    buffs: list[list[int]] = []
+    inner_buffs = raw_buffs[1:-1]
+    if inner_buffs:
+        for item in _split_top_level(inner_buffs, ","):
+            if not (item.startswith("(") and item.endswith(")")):
+                raise ValueError(f"malformed SimStateChanged buff record: {item!r}")
+            g_s, o_s = item[1:-1].split(";", 1)
+            buffs.append([int(g_s), int(o_s)])
+    return {"sim_id": sim_id, "motives": motives, "buffs": buffs}
+
+
 def parse_sim_animation(fields: list[str]) -> list[str]:
     """Decode a SimAnimation EV's bracketed hex list into inner presentation lines."""
     raw = fields[0]
@@ -47,6 +126,31 @@ def parse_sim_animation(fields: list[str]) -> list[str]:
     if not inner:
         return []
     return [_hex_decode(item) for item in inner.split(",")]
+
+
+def parse_nav_legs(ack_line: str) -> int:
+    """Extract `legs=<N>` from an `ACK|<corr>|NavigateAStar|legs=<N>|...` reply."""
+    for token in ack_line.split("|")[3:]:
+        if token.startswith("legs="):
+            return int(token.split("=", 1)[1])
+    raise ValueError(f"missing legs= field in NavigateAStar ACK: {ack_line!r}")
+
+
+def collect_walk_animation(peer: LineClient, expected_legs: int, deadline: float) -> list[str]:
+    """Assemble one complete walk's `Rt` + `Vp|rt` lines across MAX_LINES-chunked SimAnimation events."""
+    lines: list[str] = []
+    expected_total = expected_legs + 1
+    while len(lines) < expected_total:
+        fields, _ = peer.next_event("SimAnimation", deadline)
+        chunk = parse_sim_animation(fields)
+        if not chunk:
+            continue
+        lines.extend(chunk)
+    if len(lines) != expected_total:
+        raise AssertionError(
+            f"expected {expected_total} SimAnimation lines for {expected_legs} legs, got {len(lines)}"
+        )
+    return lines
 
 
 def parse_vp_rt(line: str) -> dict[str, object]:
@@ -269,6 +373,41 @@ class LineClient:
             self.pending.append(line)
         raise TimeoutError(f"timed out waiting for event {kind}")
 
+    def read_bulk_bytes(self, bulk_ref: str, deadline: float) -> bytes:
+        if not bulk_ref.startswith("b") or not bulk_ref[1:].isdigit():
+            raise ValueError(f"invalid bulk ref: {bulk_ref!r}")
+        bulk_id = bulk_ref[1:]
+        chunks: dict[int, str] = {}
+        total: int | None = None
+
+        def _consume_line(line: str) -> bool:
+            nonlocal total
+            parts = line.split("|", 4)
+            if len(parts) == 5 and parts[0] == "BULK" and parts[1] == bulk_id:
+                idx = int(parts[2])
+                cnt = int(parts[3])
+                total = cnt
+                chunks[idx] = parts[4]
+                return True
+            return False
+
+        remaining: list[str] = []
+        for queued in self.pending:
+            if not _consume_line(queued):
+                remaining.append(queued)
+        self.pending = remaining
+
+        while (total is None or len(chunks) < total) and time.monotonic() < deadline:
+            line = self.read_line()
+            if not _consume_line(line):
+                self.pending.append(line)
+        if total is None or len(chunks) < total:
+            raise TimeoutError(f"timed out waiting for BULK {bulk_id}")
+        raw = bytearray()
+        for i in range(total):
+            raw.extend(base64.b64decode(chunks[i]))
+        return bytes(raw)
+
 
 def _matches_reply(reply: str, request: str, corr: str | None) -> bool:
     if request.startswith("HELLO|"):
@@ -375,11 +514,7 @@ def _verify_client_sessions(
         c1 = peers[0]
         assert c1.exchange("CMD|1|RequestWorld|1|1") == "ACK|1|RequestWorld"
         world_fields, _ = c1.next_event("WorldFile", time.monotonic() + timeout)
-        bulk_line = c1.read_line()
-        bulk_parts = bulk_line.split("|")
-        if len(bulk_parts) != 5 or bulk_parts[0] != "BULK":
-            raise AssertionError(f"unexpected bulk frame: {bulk_line!r}")
-        world_meta = base64.b64decode(bulk_parts[4]).decode("utf-8")
+        world_meta = c1.read_bulk_bytes(world_fields[5], time.monotonic() + timeout).decode("utf-8")
         if "mode=static-bootstrap" not in world_meta:
             raise AssertionError(f"unexpected world meta: {world_meta!r}")
         meta = parse_world_meta(world_meta)
@@ -394,9 +529,17 @@ def _verify_client_sessions(
             role = "Server" if idx == 0 else "Client"
             assert peer.exchange(f"CMD|{corr + 1}|SetClientRole|{corr + 1}|{player_id}|{role}") == f"ACK|{corr + 1}|SetClientRole"
 
+        snap_fields, _ = c1.next_event("FullSnapshot", time.monotonic() + timeout)
+        snap_body = c1.read_bulk_bytes(snap_fields[0], time.monotonic() + timeout).decode("utf-8")
+        posture_telemetry = parse_snapshot_postures(snap_body)
+        if int(posture_telemetry["unclaimed_snapshot_sims"]) < 1 or int(posture_telemetry["posture_sims"]) < 1:
+            raise AssertionError(f"expected unclaimed visible Sim posture in FullSnapshot: {posture_telemetry!r}")
+
         assert c1.exchange(f"CMD|4|ClaimSim|4|1|{DEFAULT_ACTOR_ALICE}") == f"ACK|4|ClaimSim|{DEFAULT_ACTOR_ALICE}"
+        claimed_ids = {DEFAULT_ACTOR_ALICE}
         if client_count >= 2:
             assert peers[1].exchange(f"CMD|3|ClaimSim|3|2|{DEFAULT_ACTOR_BOB}") == f"ACK|3|ClaimSim|{DEFAULT_ACTOR_BOB}"
+            claimed_ids.add(DEFAULT_ACTOR_BOB)
 
         if "nhd_lots" in meta and "nav_targets" in meta:
             targets = parse_nav_targets(meta["nav_targets"])
@@ -413,7 +556,11 @@ def _verify_client_sessions(
             walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|{goal_cell}|0")
             if not walk1_ack.startswith("ACK|5|NavigateAStar|legs="):
                 raise AssertionError(f"unexpected DBPF walk1 ACK: {walk1_ack!r}")
-            anim1_list = [parse_sim_animation(p.next_event("SimAnimation", time.monotonic() + timeout)[0]) for p in peers]
+            walk1_expected_legs = parse_nav_legs(walk1_ack)
+            anim1_list = [
+                collect_walk_animation(p, walk1_expected_legs, time.monotonic() + timeout)
+                for p in peers
+            ]
             lines1_c1 = anim1_list[0]
             for other_lines in anim1_list[1:]:
                 if other_lines != lines1_c1:
@@ -427,7 +574,11 @@ def _verify_client_sessions(
             walk2_ack = c1.exchange(f"CMD|6|NavigateAStar|6|1|{DEFAULT_ACTOR_ALICE}|{sx}|{sy}|{sz}|0")
             if not walk2_ack.startswith("ACK|6|NavigateAStar|legs="):
                 raise AssertionError(f"unexpected DBPF walk2 ACK: {walk2_ack!r}")
-            anim2_list = [parse_sim_animation(p.next_event("SimAnimation", time.monotonic() + timeout)[0]) for p in peers]
+            walk2_expected_legs = parse_nav_legs(walk2_ack)
+            anim2_list = [
+                collect_walk_animation(p, walk2_expected_legs, time.monotonic() + timeout)
+                for p in peers
+            ]
             lines2_c1 = anim2_list[0]
             for other_lines in anim2_list[1:]:
                 if other_lines != lines2_c1:
@@ -449,6 +600,11 @@ def _verify_client_sessions(
             if refused != "ERR|8|StaticBootstrapUnsupported|QueueInteraction|":
                 raise AssertionError(f"unexpected refusal for unsupported verb: {refused!r}")
 
+            state_fields, _ = c1.next_event("SimStateChanged", time.monotonic() + timeout)
+            visible_state = parse_sim_state_changed(state_fields)
+            if int(visible_state["sim_id"]) in claimed_ids:
+                raise AssertionError(f"visible_state emitted claimed Sim {visible_state['sim_id']}")
+
             return {
                 "world_folder": _hex_decode(world_fields[0]),
                 "dbpf_world": True,
@@ -469,6 +625,10 @@ def _verify_client_sessions(
                 "walk2_last_cm": [waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]],
                 "walk2_pose_ack": pose_ack,
                 "unsupported_refusal": refused,
+                **posture_telemetry,
+                "visible_state_sim_id": visible_state["sim_id"],
+                "visible_state_motives": visible_state["motives"],
+                "visible_state_buffs": visible_state["buffs"],
             }
 
         walk1_ack = c1.exchange(f"CMD|5|NavigateAStar|5|1|{DEFAULT_ACTOR_ALICE}|5|0")
@@ -506,6 +666,11 @@ def _verify_client_sessions(
         if refused != "ERR|8|StaticBootstrapUnsupported|QueueInteraction|":
             raise AssertionError(f"unexpected refusal for TS3W verb: {refused!r}")
 
+        state_fields, _ = c1.next_event("SimStateChanged", time.monotonic() + timeout)
+        visible_state = parse_sim_state_changed(state_fields)
+        if int(visible_state["sim_id"]) in claimed_ids:
+            raise AssertionError(f"visible_state emitted claimed Sim {visible_state['sim_id']}")
+
         return {
             "world_folder": _hex_decode(world_fields[0]),
             "walk1_rt": lines1_c1[0].removeprefix("0|"),
@@ -516,6 +681,10 @@ def _verify_client_sessions(
             "walk2_last_cm": [waypoints2[-1]["x_cm"], waypoints2[-1]["y_cm"], waypoints2[-1]["z_cm"]],
             "walk2_pose_ack": pose_ack,
             "unsupported_refusal": refused,
+            **posture_telemetry,
+            "visible_state_sim_id": visible_state["sim_id"],
+            "visible_state_motives": visible_state["motives"],
+            "visible_state_buffs": visible_state["buffs"],
         }
     finally:
         for peer in peers:
@@ -586,6 +755,10 @@ def run_demo(
                     "joins_completed": int(metrics.get("joins_completed", "0")),
                     "navigate_requests": int(metrics.get("navigate_requests", "0")),
                     "plans_served": int(metrics.get("plans_served", "0")),
+                    "visible_state_candidates": int(metrics.get("candidates", "0")),
+                    "visible_state_probes": int(metrics.get("probes", "0")),
+                    "visible_state_delivered": int(metrics.get("delivered", "0")),
+                    "visible_state_errors": int(metrics.get("errors", "0")),
                     "status_report": status_report,
                 }
             )
@@ -608,10 +781,12 @@ def run_demo(
         admin_bind,
         "--serve",
         "--static-bootstrap",
+        "--sync-broadcast-seconds",
+        "1",
     ]
     if world_dbpf is not None:
         cmd_args.extend(["--world-dbpf", str(world_dbpf.resolve())])
-    with tempfile.TemporaryDirectory(prefix="demo-sb01-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="demo-sb01-", ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp)
         proc = subprocess.Popen(
             cmd_args,
@@ -709,6 +884,10 @@ def run_demo(
                 "joins_completed": int(metrics.get("joins_completed", "0")),
                 "navigate_requests": int(metrics.get("navigate_requests", "0")),
                 "plans_served": int(metrics.get("plans_served", "0")),
+                "visible_state_candidates": int(metrics.get("candidates", "0")),
+                "visible_state_probes": int(metrics.get("probes", "0")),
+                "visible_state_delivered": int(metrics.get("delivered", "0")),
+                "visible_state_errors": int(metrics.get("errors", "0")),
             }
             if clients > 0:
                 summary.update(walk)

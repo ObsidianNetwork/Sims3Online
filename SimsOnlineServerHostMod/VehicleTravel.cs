@@ -73,6 +73,52 @@ namespace SimsOnlineServerHost
                 || x <= OutOfWorldCoordFloor || y <= OutOfWorldCoordFloor || z <= OutOfWorldCoordFloor;
         }
 
+        public static bool TryParseVehiclePose(string[] f, out ulong vehicleId, out long tick,
+            out float x, out float y, out float z, out float fx, out float fz)
+        {
+            vehicleId = 0uL;
+            tick = 0L;
+            x = 0f;
+            y = 0f;
+            z = 0f;
+            fx = 0f;
+            fz = 0f;
+            if (f == null || f.Length != 9 || f[1] != "Vp" || f[2] == "rt")
+            {
+                return false;
+            }
+
+            return U(f[2], out vehicleId) && vehicleId != 0uL && L(f[3], out tick)
+                && F(f[4], out x) && F(f[5], out y) && F(f[6], out z)
+                && F(f[7], out fx) && F(f[8], out fz);
+        }
+
+        public static bool NormalizeHeading(float fx, float fz, out float nfx, out float nfz)
+        {
+            nfx = 0f;
+            nfz = 1f;
+            if (float.IsNaN(fx) || float.IsInfinity(fx) || float.IsNaN(fz) || float.IsInfinity(fz))
+            {
+                return false;
+            }
+
+            double lenSq = (double)fx * fx + (double)fz * fz;
+            if (lenSq <= 1e-12)
+            {
+                return false;
+            }
+
+            double inv = 1.0 / Math.Sqrt(lenSq);
+            nfx = (float)(fx * inv);
+            nfz = (float)(fz * inv);
+            return true;
+        }
+
+        public static bool ShouldSkipReattachAfterDetach(bool hasDetachedTick, long detachedRideTick, long currentRideTick)
+        {
+            return hasDetachedTick && currentRideTick <= detachedRideTick;
+        }
+
         // Detach any Sim copy whose parent is missing/destroyed, out-of-world (<= -10000),
         // a hidden vehicle, or a hidden/vehicle/Sim/stale parent once the server released or stood the Sim.
         public static bool IsStrandedParent(bool hasParent, bool parentValid, bool parentOutOfWorld,
@@ -320,6 +366,7 @@ namespace SimsOnlineServerHost
 
                 Rider old;
                 if (mRiders.TryGetValue(id, out old) && (tick < old.Tick
+                    || (tick == old.Tick && old.Phase == "release" && f[5] != "release")
                     || (f[5] == "release" && old.Vehicle != 0uL && old.Vehicle != vehicle)))
                 {
                     return false;

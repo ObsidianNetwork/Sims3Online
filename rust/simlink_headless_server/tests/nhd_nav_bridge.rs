@@ -296,3 +296,113 @@ fn tcp_server_booted_from_multilot_dbpf_walks_between_lots_and_coordinates_doors
 
     server.shutdown().unwrap();
 }
+
+#[test]
+fn synthetic_92_lot_rotated_world_projects_all_lots_and_routes_cross_world() {
+    // Cleanroom synthetic 92-lot world exercising grid spacing, varied terrain elevations,
+    // multi-room/multi-story lots, and 0/90/180/270 + oblique rotations whose unrotated
+    // axis-aligned bounds would overlap neighbors if rotation were ignored.
+    let mut lots = BTreeMap::new();
+    let rotations = [0i32, 1_571, 3_142, 4_712, 349, 1_396, 5_061];
+    for idx in 0..92u64 {
+        let row = (idx / 10) as i32;
+        let col = (idx % 10) as i32;
+        let rot = rotations[(idx as usize) % rotations.len()];
+        // Place corner origin so rotated [0..w] x [0..d] stays strictly disjoint
+        // on 80 m grid cells while unrotated boxes at rot=180/270/oblique overlap.
+        let ox = 100_000 + col * 80_000 + if rot == 3_142 { 30_000 } else { 0 };
+        let oz = 100_000 + row * 80_000 + if rot == 1_571 || rot == 3_142 { 30_000 } else { 0 };
+        let room_count = 1 + (idx % 5) as u16;
+        let rooms = (1..=room_count)
+            .map(|r| NhdLotRoom {
+                room_id: r,
+                flags: u32::from(r),
+            })
+            .collect();
+        let lot_id = 10_000 + idx;
+        lots.insert(
+            lot_id,
+            NhdLotRecord {
+                lot_id,
+                version: 69,
+                name: format!("CleanroomLot{idx:02}"),
+                address: format!("{idx} Cleanroom Blvd"),
+                description: "Synthetic 92-lot stress lot".into(),
+                origin_xz_mm: [ox, oz],
+                elevation_mm: 30_000 + (row % 4) * 2_000,
+                rotation_millirad: rot,
+                width_tiles: 30,
+                depth_tiles: 20,
+                level_count: if idx % 7 == 0 { 2 } else { 1 },
+                rooms,
+            },
+        );
+    }
+
+    let snap = NhdWorldSnapshot {
+        stream_info: Some(WorldStreamInfo {
+            stream_version: 1,
+            engine_tag: "0.Cleanroom-1.0".into(),
+            content_tag: "1.Stress.1".into(),
+            world_file: "Cleanroom92.world".into(),
+            world_seed: 0x9292_0000_0000_0092,
+        }),
+        save_meta: None,
+        world_grid: Some(WorldGridSummary {
+            version: 1,
+            declared_lot_count: 92,
+            residential_lot_count: 63,
+            commercial_lot_count: 29,
+            household_count: 26,
+            world_width: 2048,
+            world_depth: 2048,
+        }),
+        lots,
+        layers: Vec::new(),
+        world_object_index: Vec::new(),
+        script_object_count: 920,
+        sim_description_ids: (50_001..=50_066).collect(),
+        door_portal_state_count: 180,
+        decoded_record_count: 0,
+        unrecognized_record_count: 0,
+        fingerprint: 0,
+    };
+
+    let spatial = snap.to_spatial_store().unwrap();
+    assert_eq!(spatial.lots.len(), 92);
+    let actors = [(DEFAULT_ACTOR_ALICE, SimId(2)), (DEFAULT_ACTOR_BOB, SimId(3))];
+    let proj = project_nhd_to_simnav(&snap, &spatial, 1, 1, &actors, &[]).unwrap();
+
+    assert_eq!(proj.stats.lot_count, 92, "no lot may be dropped");
+    assert_eq!(proj.lot_targets.len(), 92);
+    assert!(SimNav::load(&proj.simnav_bytes).is_ok());
+
+    for (lot_id, nhd_lot) in &snap.lots {
+        assert!(proj.first_cell_for_lot(*lot_id).is_some(), "missing lot {lot_id}");
+        for r in &nhd_lot.rooms {
+            assert!(
+                proj.cell_for_lot_room(*lot_id, u64::from(r.room_id), 0).is_some(),
+                "missing room {} on lot {lot_id}",
+                r.room_id
+            );
+        }
+    }
+
+    let start = proj.lot_targets[0].entry_cell_id;
+    for target in &proj.lot_targets {
+        let plan = proj
+            .plan_cell_route(SimId(2), start, target.entry_cell_id, 0)
+            .expect("every lot in 92-lot world must be reachable via A*");
+        assert_eq!(plan.cells.last().copied(), Some(target.entry_cell_id));
+    }
+
+    // Verify end-to-end DBPF serialization -> StaticBootstrapDriver load and cross-world walk.
+    let dbpf_bytes = snap.to_dbpf_bytes(true);
+    let driver = StaticBootstrapDriver::from_dbpf_bytes(&dbpf_bytes).unwrap();
+    assert_eq!(driver.lot_targets().len(), 92);
+    let far_target = driver.lot_targets().last().unwrap();
+    let far_plan = driver
+        .plan_route_cells(SimId(2), start, far_target.entry_cell_id, 0)
+        .expect("cross-world 92-lot route succeeds");
+    assert!(far_plan.legs.len() >= 10, "{:?}", far_plan.legs.len());
+}

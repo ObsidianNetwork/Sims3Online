@@ -44,6 +44,7 @@ namespace SimsOnlineServerHost
             public bool Playing;
             public long LastArrivalMs;
             public long LastStampMs;       // when the last pose counts as having arrived (its stamp with playout.stamped)
+            public long LastVpTick;        // last Vp server tick applied/queued on this track (monotone guard)
             public readonly long[] Arrivals = new long[ArrivalWindow];
             public int ArrivalCount;
         }
@@ -154,8 +155,8 @@ namespace SimsOnlineServerHost
         // Further behind than this the shown time does jump: a backlog this long is not worth playing.
         private const long CatchUpMostMs = PlayoutClock.CatchUpMostMs;
         // Piece 7 part 2: 1 lets a frame stall be played through and starved input resume from its last pose, with the
-        // stamps in use; 0 (the default) is the behaviour before piece 7. The measurement series runs 0.
-        private static bool StallResume { get { return Tunables.Get("playout.stall-resume", 0.0) > 0.0; } }
+        // stamps in use; 0 turns that off. Default 1 so vehicle drives play smoothly across brief client frame stalls.
+        private static bool StallResume { get { return Tunables.Get("playout.stall-resume", 1.0) > 0.0; } }
         // How long after the last pose a starved track may still resume (the catch-up limit).
         private static double ResumeMs { get { return Tunables.Get("playout.resume-ms", 1500.0); } }
 
@@ -190,34 +191,73 @@ namespace SimsOnlineServerHost
             sLineArrivedMs = 0L;
         }
 
-        // An Ob line. True when the buffer took it (a transform of an object in motion); false when the caller applies it
-        // as before, after anything it has to follow was brought up to date.
+        // An Ob or Vp line. True when the buffer took it (a transform or vehicle pose of an object in motion);
+        // false when the caller applies it as before, after anything it has to follow was brought up to date.
         internal static bool Take(string[] f, Converter<ulong, ObjectGuid> alias, Predicate<ulong> walking)
         {
+            return TakeCore(f, alias, walking, false);
+        }
+
+        internal static bool TakeVehiclePoseFromModule(string[] f, Converter<ulong, ObjectGuid> alias)
+        {
+            return TakeCore(f, alias, null, true);
+        }
+
+        internal static bool OwnsObject(ulong localObjectId)
+        {
+            Track track;
+            return HoldMs > 0.0 && sTracks.TryGetValue(localObjectId, out track) && Admit(track);
+        }
+
+        internal static void BarrierForObject(ObjectGuid obj)
+        {
+            if (obj.IsValid && sTracks.Count > 0)
+            {
+                Barrier(obj);
+            }
+        }
+
+        private static bool TakeCore(string[] f, Converter<ulong, ObjectGuid> alias, Predicate<ulong> walking, bool allowDelayed)
+        {
             double hold = HoldMs;
-            if ((hold <= 0.0 && sTracks.Count == 0) || f.Length < 5)
+            if (f == null || f.Length < 3 || alias == null)
+            {
+                return false;
+            }
+
+            bool isVp = f[1] == "Vp";
+            if ((hold <= 0.0 && sTracks.Count == 0) || (!isVp && f.Length < 5))
             {
                 return false;
             }
 
             try
             {
-                ulong serverId = ulong.Parse(f[2], CultureInfo.InvariantCulture);
+                ulong serverId;
+                long vpTick = 0L;
+                float vx = 0f, vy = 0f, vz = 0f, vfx = 0f, vfz = 0f;
+                if (isVp)
+                {
+                    if (!VehicleTravel.TryParseVehiclePose(f, out serverId, out vpTick, out vx, out vy, out vz, out vfx, out vfz))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    serverId = ulong.Parse(f[2], CultureInfo.InvariantCulture);
+                }
+
                 ObjectGuid obj = alias(serverId);
                 if (!obj.IsValid)
                 {
                     return false;
                 }
 
-                if (f[3] != "SetTransform:m")
+                if (!isVp && f[3] != "SetTransform:m")
                 {
                     Barrier(obj); // some other placement of it, or of something riding in a buffered object
                     return false;
-                }
-
-                if (sDelayed)
-                {
-                    return false; // offered when it arrived (LineDelay.Arrive) and left to the caller then
                 }
 
                 Track track;
@@ -226,6 +266,41 @@ namespace SimsOnlineServerHost
                 {
                     known = false; // rejected and removed: this pose begins a new track under the current binding
                     track = null;
+                }
+
+                Matrix44 transform;
+                if (isVp)
+                {
+                    if (!PlayoutClock.IsValidTransformPos(vx, vy, vz))
+                    {
+                        Barrier(obj);
+                        return false;
+                    }
+
+                    transform = BuildVehicleMatrix(vx, vy, vz, vfx, vfz, known ? track : null);
+                }
+                else
+                {
+                    if (!ParseTransform(f[4], out transform))
+                    {
+                        if (known)
+                        {
+                            Finish(track);
+                        }
+
+                        return false;
+                    }
+
+                    if (!PlayoutClock.IsValidTransformPos(transform.pos.x, transform.pos.y, transform.pos.z))
+                    {
+                        Barrier(obj); // out-of-world teleport (-20000): flush buffered poses and let BoundaryReplay move & detach
+                        return false;
+                    }
+                }
+
+                if (sDelayed && !allowDelayed)
+                {
+                    return false; // offered when it arrived (LineDelay.Arrive) and left to the caller then
                 }
 
                 if (hold <= 0.0 || (walking != null && walking(obj.Value)))
@@ -239,19 +314,14 @@ namespace SimsOnlineServerHost
                     return false;
                 }
 
-                Matrix44 transform;
-                if (!ParseTransform(f[4], out transform))
+                if (isVp && known && track.LastVpTick > 0L && vpTick <= track.LastVpTick)
                 {
-                    if (known)
-                    {
-                        Finish(track);
-                    }
-
-                    return false;
+                    return true;
                 }
 
                 long now = NowMs;
-                long at = LineClock.Effective(now); // now, or with playout.stamped the pose's stamp plus the offset
+                long baseMs = (sDelayed && allowDelayed && sLineArrivedMs > 0L) ? sLineArrivedMs : now;
+                long at = LineClock.Effective(baseMs); // now, or with playout.stamped the pose's stamp plus the offset
                 if (!known)
                 {
                     track = new Track();
@@ -299,6 +369,10 @@ namespace SimsOnlineServerHost
                     track.Progress = 0.0;
                     track.Playing = false;
                     track.ArrivalCount = 0;
+                    if (isVp)
+                    {
+                        track.LastVpTick = vpTick;
+                    }
                     NoteArrival(track, now, at);
                     sDirect++;
                     Schedule();
@@ -318,10 +392,23 @@ namespace SimsOnlineServerHost
                     return true;
                 }
 
-                Pose pose = new Pose();
-                pose.Transform = transform;
-                pose.ArrivedMs = at;
-                track.Queue.Add(pose);
+                if (isVp)
+                {
+                    track.LastVpTick = vpTick;
+                }
+
+                if (track.Queue.Count > 0 && track.Queue[track.Queue.Count - 1].ArrivedMs == at)
+                {
+                    track.Queue[track.Queue.Count - 1].Transform = transform;
+                }
+                else
+                {
+                    Pose pose = new Pose();
+                    pose.Transform = transform;
+                    pose.ArrivedMs = at;
+                    track.Queue.Add(pose);
+                }
+
                 NoteArrival(track, now, at);
                 BoundaryReplay.Objects.Applied++;
                 sTaken++;
@@ -334,6 +421,34 @@ namespace SimsOnlineServerHost
                 SwallowedErrors.Note();
                 return false;
             }
+        }
+
+        private static Matrix44 BuildVehicleMatrix(float x, float y, float z, float fx, float fz, Track previous)
+        {
+            float nfx;
+            float nfz;
+            if (VehicleTravel.NormalizeHeading(fx, fz, out nfx, out nfz))
+            {
+                return new Matrix44(
+                    new Vector4(nfz, 0f, -nfx, 0f),
+                    new Vector4(0f, 1f, 0f, 0f),
+                    new Vector4(nfx, 0f, nfz, 0f),
+                    new Vector4(x, y, z, 1f));
+            }
+
+            if (previous != null)
+            {
+                Matrix44 refMat = previous.Queue.Count > 0
+                    ? previous.Queue[previous.Queue.Count - 1].Transform
+                    : previous.From;
+                return new Matrix44(refMat.right, refMat.up, refMat.at, new Vector4(x, y, z, 1f));
+            }
+
+            return new Matrix44(
+                new Vector4(1f, 0f, 0f, 0f),
+                new Vector4(0f, 1f, 0f, 0f),
+                new Vector4(0f, 0f, 1f, 0f),
+                new Vector4(x, y, z, 1f));
         }
 
         // A Sim position line (Pz). True when it now waits for the object the Sim rides in.
@@ -483,6 +598,10 @@ namespace SimsOnlineServerHost
 
             track.From = track.Queue[count - 1].Transform;
             track.FromMs = track.Queue[count - 1].ArrivedMs;
+            if (track.ShownMs != 0L && track.ShownMs < track.FromMs)
+            {
+                track.ShownMs = track.FromMs;
+            }
             track.Queue.RemoveRange(0, count);
             track.Progress = 0.0;
             Place(track.Object, track.From);
@@ -917,6 +1036,26 @@ namespace SimsOnlineServerHost
                     Simulator.DestroyObject(ObjectId);
                 }
             }
+        }
+    }
+
+    // Public bridge for the reloadable Presentation assembly (Presentation/Vehicles.cs) to feed Vp
+    // poses into TransformPlayout and coordinate barriers without duplicating playout state.
+    public static class VehiclePlayoutBridge
+    {
+        public static bool TryTakeVehiclePose(string[] fields, Converter<ulong, ObjectGuid> alias)
+        {
+            return TransformPlayout.TakeVehiclePoseFromModule(fields, alias);
+        }
+
+        public static bool OwnsObject(ulong localObjectId)
+        {
+            return TransformPlayout.OwnsObject(localObjectId);
+        }
+
+        public static void BarrierForObject(ObjectGuid obj)
+        {
+            TransformPlayout.BarrierForObject(obj);
         }
     }
 }

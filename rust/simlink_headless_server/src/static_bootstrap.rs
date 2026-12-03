@@ -7,7 +7,7 @@
 //! public session, world bootstrap, Sim claim, client role, and `NavigateAStar`
 //! walk verbs while failing closed on TS3W-only verbs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -46,26 +46,72 @@ pub const STATIC_WORLD_NAME: &str = "StaticBootstrap";
 pub const STATIC_SAVE_NAME: &str = "StaticBootstrap";
 pub const DEFAULT_ACTOR_ALICE: u64 = 1001;
 pub const DEFAULT_ACTOR_BOB: u64 = 1002;
+pub const DEFAULT_UNCLAIMED_CHARLIE: u64 = 1003;
+pub const DEFAULT_VISIBLE_UNCLAIMED_BASE: u64 = 20_001;
 pub const DOOR_LIVING_TO_HALLWAY: u64 = 7001;
 pub const DOOR_HALLWAY_TO_STUDY: u64 = 7002;
 const STATIC_NAV_EPOCH: u64 = 1;
+const MAX_DBPF_SEEDED_UNCLAIMED: usize = 16;
+const DEFAULT_POSTURE_STANDING: &str = "StandingPosture";
+const DEFAULT_POSTURE_WALKING: &str = "WalkingPosture";
+const SYNTHETIC_VISIBLE_BUFF_GUID: u64 = 0x5000_0001;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SimPose {
     xyz_mm: [i32; 3],
     identity: (u64, u64, i16),
     name: String,
     household_id: u64,
+    description_id: u64,
+    posture_container: u64,
+    posture_type: String,
+    motives: [f32; 6],
+    buffs: BTreeSet<(u64, u64)>,
 }
 
 impl SimPose {
-    fn from_spawn(wire_sim: u64, xyz_mm: [i32; 3], identity: (u64, u64, i16)) -> Self {
+    fn new_resident(
+        wire_sim: u64,
+        description_id: u64,
+        name: String,
+        household_id: u64,
+        xyz_mm: [i32; 3],
+        identity: (u64, u64, i16),
+        variant: usize,
+    ) -> Self {
+        let delta = ((variant % 5) as f32) * 3.0;
+        let motives = [
+            80.0 - delta,
+            75.0 - delta,
+            85.0 - delta,
+            70.0 + delta,
+            90.0 - delta,
+            65.0 + delta,
+        ];
+        let buffs = BTreeSet::from([(SYNTHETIC_VISIBLE_BUFF_GUID + variant as u64, wire_sim)]);
         Self {
             xyz_mm,
             identity,
-            name: format!("Sim{wire_sim}"),
-            household_id: 1,
+            name,
+            household_id,
+            description_id,
+            posture_container: wire_sim,
+            posture_type: DEFAULT_POSTURE_STANDING.into(),
+            motives,
+            buffs,
         }
+    }
+
+    fn from_spawn(wire_sim: u64, xyz_mm: [i32; 3], identity: (u64, u64, i16)) -> Self {
+        Self::new_resident(
+            wire_sim,
+            wire_sim,
+            format!("Sim{wire_sim}"),
+            1,
+            xyz_mm,
+            identity,
+            0,
+        )
     }
 
     fn position_m(&self) -> [f32; 3] {
@@ -271,6 +317,8 @@ pub struct StaticBootstrapDriver {
     request_connection: Option<crate::ConnId>,
     kernel_corr: u64,
     observed_tick: u64,
+    snapshot_tick: i64,
+    visible_probe_seq: u64,
     walk_mode: WalkExecutionMode,
     portal_yields_total: u64,
     external_slot_claims: BTreeMap<(u64, u32), SlotReservation>,
@@ -360,14 +408,22 @@ impl StaticBootstrapDriver {
                     } else {
                         format!("Sim{}", spawn.wire_sim)
                     };
+                    let desc_id = nhd
+                        .sim_description_ids
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(spawn.wire_sim);
                     sim_poses.insert(
                         spawn.wire_sim,
-                        SimPose {
-                            xyz_mm: spawn.xyz_mm,
-                            identity: spawn.identity,
+                        SimPose::new_resident(
+                            spawn.wire_sim,
+                            desc_id,
                             name,
-                            household_id: (idx as u64) + 1,
-                        },
+                            (idx as u64) + 1,
+                            spawn.xyz_mm,
+                            spawn.identity,
+                            idx,
+                        ),
                     );
                 }
                 let default_spawn = projection
@@ -376,6 +432,53 @@ impl StaticBootstrapDriver {
                     .map_or(([0, 0, 0], (projection.default_lot_id, 0, 0)), |s| {
                         (s.xyz_mm, s.identity)
                     });
+                // Always seed an unclaimed visible Sim on the default lot, plus bounded
+                // residents across lots so attached clients observe live visible-Sim state.
+                let default_desc = nhd
+                    .sim_description_ids
+                    .get(2)
+                    .copied()
+                    .unwrap_or(DEFAULT_UNCLAIMED_CHARLIE);
+                sim_poses.insert(
+                    DEFAULT_UNCLAIMED_CHARLIE,
+                    SimPose::new_resident(
+                        DEFAULT_UNCLAIMED_CHARLIE,
+                        default_desc,
+                        "Charlie".to_owned(),
+                        3,
+                        default_spawn.0,
+                        default_spawn.1,
+                        2,
+                    ),
+                );
+                let extra_count = nhd
+                    .sim_description_ids
+                    .len()
+                    .saturating_sub(3)
+                    .min(MAX_DBPF_SEEDED_UNCLAIMED.saturating_sub(1));
+                for extra_idx in 0..extra_count {
+                    let wire_sim = DEFAULT_VISIBLE_UNCLAIMED_BASE + extra_idx as u64;
+                    let desc_id = nhd.sim_description_ids[3 + extra_idx];
+                    let target = if !projection.lot_targets.is_empty() {
+                        let lot_idx = (extra_idx + 1) % projection.lot_targets.len();
+                        let t = projection.lot_targets[lot_idx];
+                        (t.centroid_mm, (t.lot_id, t.room_id, t.level))
+                    } else {
+                        default_spawn
+                    };
+                    sim_poses.insert(
+                        wire_sim,
+                        SimPose::new_resident(
+                            wire_sim,
+                            desc_id,
+                            format!("Resident{}", extra_idx + 1),
+                            4 + extra_idx as u64,
+                            target.0,
+                            target.1,
+                            3 + extra_idx,
+                        ),
+                    );
+                }
                 (
                     projection.nav,
                     projection.simnav_bytes,
@@ -395,21 +498,39 @@ impl StaticBootstrapDriver {
                 let mut sim_poses = BTreeMap::new();
                 sim_poses.insert(
                     DEFAULT_ACTOR_ALICE,
-                    SimPose {
-                        xyz_mm: [1_000, 0, 1_000],
-                        identity: (STATIC_LOT_ID, 0, 0),
-                        name: "Alice".into(),
-                        household_id: 1,
-                    },
+                    SimPose::new_resident(
+                        DEFAULT_ACTOR_ALICE,
+                        DEFAULT_ACTOR_ALICE,
+                        "Alice".into(),
+                        1,
+                        [1_000, 0, 1_000],
+                        (STATIC_LOT_ID, 0, 0),
+                        0,
+                    ),
                 );
                 sim_poses.insert(
                     DEFAULT_ACTOR_BOB,
-                    SimPose {
-                        xyz_mm: [3_000, 0, 1_000],
-                        identity: (STATIC_LOT_ID, 0, 0),
-                        name: "Bob".into(),
-                        household_id: 2,
-                    },
+                    SimPose::new_resident(
+                        DEFAULT_ACTOR_BOB,
+                        DEFAULT_ACTOR_BOB,
+                        "Bob".into(),
+                        2,
+                        [3_000, 0, 1_000],
+                        (STATIC_LOT_ID, 0, 0),
+                        1,
+                    ),
+                );
+                sim_poses.insert(
+                    DEFAULT_UNCLAIMED_CHARLIE,
+                    SimPose::new_resident(
+                        DEFAULT_UNCLAIMED_CHARLIE,
+                        DEFAULT_UNCLAIMED_CHARLIE,
+                        "Charlie".into(),
+                        3,
+                        [5_000, 0, 1_000],
+                        (STATIC_LOT_ID, 1, 0),
+                        2,
+                    ),
                 );
                 let door_objects = vec![
                     (DOOR_LIVING_TO_HALLWAY, [4.0, 0.0, 1.0], STATIC_LOT_ID),
@@ -449,6 +570,8 @@ impl StaticBootstrapDriver {
             request_connection: None,
             kernel_corr: 0,
             observed_tick: 1,
+            snapshot_tick: 1,
+            visible_probe_seq: 0,
             walk_mode: WalkExecutionMode::Immediate,
             portal_yields_total: 0,
             external_slot_claims: BTreeMap::new(),
@@ -680,9 +803,8 @@ impl StaticBootstrapDriver {
         });
     }
 
-    fn snapshot_model(&self) -> WorldSnapshot {
-        let sims = self
-            .sim_poses
+    fn snapshot_sims(&self) -> Vec<SnapshotSim> {
+        self.sim_poses
             .iter()
             .map(|(&wire_sim, pose)| SnapshotSim {
                 object_id: wire_sim,
@@ -694,11 +816,15 @@ impl StaticBootstrapDriver {
                 interaction_key: None,
                 lot_id: Some(pose.identity.0),
                 queue_count: Some(0),
-                posture_container: None,
-                posture_type: None,
-                description_id: Some(wire_sim),
+                posture_container: Some(pose.posture_container),
+                posture_type: Some(pose.posture_type.clone()),
+                description_id: Some(pose.description_id),
             })
-            .collect();
+            .collect()
+    }
+
+    fn snapshot_model(&self) -> WorldSnapshot {
+        let sims = self.snapshot_sims();
         let objects = self
             .door_objects
             .iter()
@@ -710,13 +836,24 @@ impl StaticBootstrapDriver {
             })
             .collect();
         WorldSnapshot {
-            tick: self.observed_tick as i64,
+            tick: self.snapshot_tick,
             world_name: STATIC_WORLD_NAME.into(),
             save_name: STATIC_SAVE_NAME.into(),
             speed: "Normal".into(),
             sims,
             objects,
         }
+    }
+
+    fn walk_step_budget(&self) -> usize {
+        self.nav.cells.len().saturating_mul(4).max(256)
+    }
+
+    /// Bounded summary of unclaimed visible-Sim posture telemetry on this driver.
+    #[must_use]
+    pub fn unclaimed_posture_summary_line(&self) -> String {
+        let sims = self.snapshot_sims();
+        crate::visible_state::summarize_unclaimed_postures(&sims, &self.claimed_sims()).summary_line()
     }
 
     fn cell_target(&self, cell_id: u32) -> Option<([i32; 3], (u64, u64, i16))> {
@@ -823,7 +960,9 @@ impl StaticBootstrapDriver {
                         if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
                             pose.xyz_mm = *xyz_mm;
                             pose.identity = identity;
+                            pose.posture_type = DEFAULT_POSTURE_WALKING.into();
                         }
+                        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
                         if emit_progress {
                             self.emit(
                                 *ev_corr,
@@ -851,7 +990,9 @@ impl StaticBootstrapDriver {
                         if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
                             pose.xyz_mm = *xyz_mm;
                             pose.identity = identity;
+                            pose.posture_type = DEFAULT_POSTURE_STANDING.into();
                         }
+                        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
                         if emit_progress {
                             self.emit(
                                 *ev_corr,
@@ -871,6 +1012,12 @@ impl StaticBootstrapDriver {
                 }
                 WalkStepEvent::WalkCancelled { sim, corr: ev_corr, tick } => {
                     self.observed_tick = self.observed_tick.max(*tick);
+                    if let Some(wire_sim) = self.ids.kernel_to_wire(*sim) {
+                        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+                            pose.posture_type = DEFAULT_POSTURE_STANDING.into();
+                        }
+                        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
+                    }
                     if emit_progress {
                         self.emit(
                             *ev_corr,
@@ -919,6 +1066,7 @@ impl StaticBootstrapDriver {
                 })
         });
         if let Some((wire, player)) = wire_and_owner {
+            self.snapshot_tick = self.snapshot_tick.saturating_add(1);
             self.emit(corr, "SimReleased", vec![player.to_string(), wire.to_string()], requester);
             self.emit(corr, "SimAutonomyChanged", vec![wire.to_string(), "0".into()], requester);
         }
@@ -1026,7 +1174,7 @@ impl StaticBootstrapDriver {
                 let targets: Vec<String> = self
                     .lot_targets
                     .iter()
-                    .take(16)
+                    .take(256)
                     .map(|t| {
                         format!(
                             "{}@{}:{},{},{},{},{}",
@@ -1103,6 +1251,7 @@ impl StaticBootstrapDriver {
             return Err(code);
         }
         if prior_owner.is_none() {
+            self.snapshot_tick = self.snapshot_tick.saturating_add(1);
             self.emit(
                 cmd.corr,
                 "SimClaimed",
@@ -1291,9 +1440,14 @@ impl StaticBootstrapDriver {
         }
 
         let emit_progress = self.walk_mode != WalkExecutionMode::Immediate;
+        if let Some(pose) = self.sim_poses.get_mut(&wire_sim) {
+            pose.posture_type = DEFAULT_POSTURE_WALKING.into();
+        }
+        self.snapshot_tick = self.snapshot_tick.saturating_add(1);
         self.apply_walk_events(cmd.corr, &start_events, emit_progress);
         if self.walk_mode == WalkExecutionMode::Immediate {
-            let step_events = self.world.step_coordinated_walks_until_idle(256);
+            let budget = self.walk_step_budget();
+            let step_events = self.world.step_coordinated_walks_until_idle(budget);
             let blocked = step_events
                 .iter()
                 .any(|ev| matches!(ev, WalkStepEvent::WalkYielded { .. }));
@@ -1326,7 +1480,8 @@ impl StaticBootstrapDriver {
         };
         self.walk_mode = mode;
         if mode == WalkExecutionMode::Immediate && !self.world.walk_coordinator.is_empty() {
-            let events = self.world.step_coordinated_walks_until_idle(256);
+            let budget = self.walk_step_budget();
+            let events = self.world.step_coordinated_walks_until_idle(budget);
             self.apply_walk_events(cmd.corr, &events, true);
         }
         encode_ack(cmd.corr, &cmd.verb, vec![mode_s.clone()])
@@ -1387,7 +1542,8 @@ impl StaticBootstrapDriver {
             }
             self.external_slot_claims.remove(&(object_id, slot_id));
             if self.walk_mode == WalkExecutionMode::Immediate && !self.world.walk_coordinator.is_empty() {
-                let events = self.world.step_coordinated_walks_until_idle(256);
+                let budget = self.walk_step_budget();
+                let events = self.world.step_coordinated_walks_until_idle(budget);
                 self.apply_walk_events(cmd.corr, &events, true);
             }
             return encode_ack(
@@ -1555,7 +1711,7 @@ impl GameDriver for StaticBootstrapDriver {
 
     fn routing_state(&self) -> Option<String> {
         Some(format!(
-            "navigate_requests={}|plans_served={}|native_oracle_owned={}|road_place_requests={}|road_place_served={}|road_load_failures={}|active_walks={}|portal_yields={}",
+            "navigate_requests={}|plans_served={}|native_oracle_owned={}|road_place_requests={}|road_place_served={}|road_load_failures={}|active_walks={}|portal_yields={}|{}",
             self.world.navigate_requests,
             self.world.plans_served,
             self.world.native_oracle_owned_text(),
@@ -1563,8 +1719,53 @@ impl GameDriver for StaticBootstrapDriver {
             self.world.road_place_served,
             self.world.road_load_failures,
             self.world.walk_coordinator.active_count(),
-            self.portal_yields_total
+            self.portal_yields_total,
+            self.unclaimed_posture_summary_line(),
         ))
+    }
+
+    fn snapshot(&mut self, since: i64) -> Result<Option<WorldSnapshot>, DriverError> {
+        if since < 0 || since < self.snapshot_tick {
+            return Ok(Some(self.snapshot_model()));
+        }
+        Ok(Some(WorldSnapshot {
+            tick: self.snapshot_tick,
+            world_name: STATIC_WORLD_NAME.into(),
+            save_name: STATIC_SAVE_NAME.into(),
+            speed: "Normal".into(),
+            sims: Vec::new(),
+            objects: Vec::new(),
+        }))
+    }
+
+    fn probe_sim_state(&mut self, ids: &[u64]) -> Result<String, DriverError> {
+        if ids.is_empty() {
+            return Ok("-".into());
+        }
+        if ids.len() > crate::visible_state::PROBE_BATCH {
+            return Err(DriverError(
+                "visible state probe exceeds PROBE_BATCH limit".into(),
+            ));
+        }
+        self.visible_probe_seq = self.visible_probe_seq.saturating_add(1);
+        let mut samples = Vec::with_capacity(ids.len());
+        for &wire_sim in ids {
+            let Some(pose) = self.sim_poses.get_mut(&wire_sim) else {
+                continue;
+            };
+            if self.visible_probe_seq > 1 {
+                let next_hunger = pose.motives[0] - 0.75;
+                pose.motives[0] = if next_hunger < 20.0 { 85.0 } else { next_hunger };
+                let next_fun = pose.motives[5] - 0.6;
+                pose.motives[5] = if next_fun < 20.0 { 80.0 } else { next_fun };
+            }
+            samples.push(crate::visible_state::Sample::new(
+                wire_sim,
+                pose.motives,
+                pose.buffs.clone(),
+            )?);
+        }
+        crate::visible_state::encode_report(&samples)
     }
 
     fn release_player(&mut self, public: i32) {
