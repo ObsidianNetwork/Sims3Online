@@ -6279,6 +6279,7 @@ class ScenarioCatalogIntegrityTests(unittest.TestCase):
         specs = sc.load([])
         self.assertGreaterEqual(len(specs), 50)
         known_failing: set[str] = set()
+        has_ticket_refs = (sc.ROOT / "scripts" / "export_public_mirror.py").is_file()
         for spec in specs:
             name = spec["name"]
             self.assertTrue(isinstance(spec.get("summary"), str) and spec["summary"], f"{name}: missing summary")
@@ -6290,7 +6291,14 @@ class ScenarioCatalogIntegrityTests(unittest.TestCase):
             )
             if expect.startswith("known-failing:"):
                 known_failing.add(name)
-                self.assertRegex(expect, r"\bSIM-\d+\b", f"{name}: known-failing must name its SIM-* ticket")
+                if has_ticket_refs:
+                    self.assertRegex(expect, r"\bSIM-\d+\b", f"{name}: known-failing must name its internal ticket")
+                else:
+                    self.assertTrue(
+                        expect.split(":", 1)[1].strip(),
+                        f"{name}: known-failing must include rationale in public mirror",
+                    )
+                    self.assertNotRegex(expect, r"\bSIM-\d+\b", f"{name}: public mirror must omit internal ticket IDs")
 
             if "start" in spec:
                 spots = sc.start_spots(spec["start"], spec.get("household", sc.HOUSEHOLD))
