@@ -46,6 +46,30 @@ namespace SimsOnline.Presentation
             {
                 VehiclePlayoutBridge.BarrierForObject(localVehicle);
             }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static void EndVehicleRoute(ObjectGuid localVehicle, long endTick)
+            {
+                VehiclePlayoutBridge.EndVehicleRoute(localVehicle, endTick);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static void NoteRiderVehicle(ulong localSim, ulong localVehicle)
+            {
+                VehiclePlayoutBridge.NoteRiderVehicle(localSim, localVehicle);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static void SetRiderActive(ulong localSim, bool active)
+            {
+                VehiclePlayoutBridge.SetRiderActive(localSim, active);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static void ClearRiders()
+            {
+                VehiclePlayoutBridge.ClearRiders();
+            }
         }
 
         private static bool TryTakePlayoutVehiclePose(string[] fields)
@@ -83,6 +107,69 @@ namespace SimsOnline.Presentation
             try
             {
                 PlayoutHooks.Barrier(localVehicle);
+            }
+            catch (Exception)
+            {
+                // Older shell without VehiclePlayoutBridge: no-op.
+            }
+        }
+
+        private static void PlayoutEndVehicleRoute(ObjectGuid localVehicle, long endTick)
+        {
+            if (!localVehicle.IsValid)
+            {
+                return;
+            }
+
+            try
+            {
+                PlayoutHooks.EndVehicleRoute(localVehicle, endTick);
+            }
+            catch (Exception)
+            {
+                PlayoutBarrier(localVehicle);
+            }
+        }
+
+        private static void PlayoutNoteRiderVehicle(ulong localSim, ulong localVehicle)
+        {
+            if (localSim == 0uL)
+            {
+                return;
+            }
+
+            try
+            {
+                PlayoutHooks.NoteRiderVehicle(localSim, localVehicle);
+            }
+            catch (Exception)
+            {
+                // Older shell without VehiclePlayoutBridge: no-op.
+            }
+        }
+
+        private static void PlayoutSetRiderActive(ulong localSim, bool active)
+        {
+            if (localSim == 0uL)
+            {
+                return;
+            }
+
+            try
+            {
+                PlayoutHooks.SetRiderActive(localSim, active);
+            }
+            catch (Exception)
+            {
+                // Older shell without VehiclePlayoutBridge: no-op.
+            }
+        }
+
+        private static void PlayoutClearRiders()
+        {
+            try
+            {
+                PlayoutHooks.ClearRiders();
             }
             catch (Exception)
             {
@@ -227,6 +314,10 @@ namespace SimsOnline.Presentation
             {
                 ulong serverSim = ulong.Parse(fields[2], CultureInfo.InvariantCulture);
                 ulong localSim = PresentationApi.ReplayObject(serverSim).Value;
+                ulong serverVehicle = ulong.Parse(fields[3], CultureInfo.InvariantCulture);
+                ObjectGuid localVehicle = serverVehicle != 0uL
+                    ? PresentationApi.ReplayObject(serverVehicle)
+                    : ObjectGuid.InvalidObjectGuid;
                 long detachedTick;
                 if (fields[5] != "release" && sExternallyDetachedTicks.TryGetValue(serverSim, out detachedTick))
                 {
@@ -242,14 +333,19 @@ namespace SimsOnline.Presentation
                 if (sTravel.Holds(serverSim))
                 {
                     Walks.TakeVehicleOwnership(localSim);
+                    PlayoutSetRiderActive(localSim, true);
+                    if (localVehicle.IsValid)
+                    {
+                        PlayoutNoteRiderVehicle(localSim, localVehicle.Value);
+                    }
                 }
 
                 if (fields[5] == "release")
                 {
-                    ulong serverVehicle = ulong.Parse(fields[3], CultureInfo.InvariantCulture);
-                    if (serverVehicle != 0uL)
+                    PlayoutSetRiderActive(localSim, false);
+                    if (localVehicle.IsValid)
                     {
-                        PlayoutBarrier(PresentationApi.ReplayObject(serverVehicle));
+                        PlayoutBarrier(localVehicle);
                     }
                 }
             }
@@ -258,14 +354,18 @@ namespace SimsOnline.Presentation
                 ulong serverVehicle = ulong.Parse(fields[2], CultureInfo.InvariantCulture);
                 if (serverVehicle != 0uL)
                 {
-                    PlayoutBarrier(PresentationApi.ReplayObject(serverVehicle));
+                    long endTick;
+                    long.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out endTick);
+                    PlayoutEndVehicleRoute(PresentationApi.ReplayObject(serverVehicle), endTick);
                 }
             }
 
             Tick();
             if (fields[1] == "Vh" && fields[5] == "release")
             {
-                Walks.ReleaseVehicleOwnership(PresentationApi.ReplayObject(ulong.Parse(fields[2], CultureInfo.InvariantCulture)).Value);
+                ulong releasedLocalSim = PresentationApi.ReplayObject(ulong.Parse(fields[2], CultureInfo.InvariantCulture)).Value;
+                PlayoutNoteRiderVehicle(releasedLocalSim, 0uL);
+                Walks.ReleaseVehicleOwnership(releasedLocalSim);
             }
             return true;
         }
@@ -330,6 +430,8 @@ namespace SimsOnline.Presentation
             }
 
             Walks.ReleaseVehicleOwnership(localSim);
+            PlayoutSetRiderActive(localSim, false);
+            PlayoutNoteRiderVehicle(localSim, 0uL);
             return true;
         }
 
@@ -406,6 +508,8 @@ namespace SimsOnline.Presentation
 
                     if (releasedStale && localSim.IsValid)
                     {
+                        PlayoutSetRiderActive(localSim.Value, false);
+                        PlayoutNoteRiderVehicle(localSim.Value, 0uL);
                         Walks.ReleaseVehicleOwnership(localSim.Value);
                     }
 
@@ -413,14 +517,27 @@ namespace SimsOnline.Presentation
                     // even if the vehicle object was destroyed/hidden or moved out of world (-20000).
                     if (rider.Phase == "release" && localSim.IsValid)
                     {
+                        PlayoutSetRiderActive(localSim.Value, false);
+                        PlayoutNoteRiderVehicle(localSim.Value, 0uL);
                         EscapeStrandedParent(localSim, localVehicle, true);
                         continue;
                     }
 
                     if (rider.Phase != "ride" || !localSim.IsValid || !localVehicle.IsValid)
                     {
+                        if (rider.Phase == "enter" && localSim.IsValid)
+                        {
+                            PlayoutSetRiderActive(localSim.Value, true);
+                            if (localVehicle.IsValid)
+                            {
+                                PlayoutNoteRiderVehicle(localSim.Value, localVehicle.Value);
+                            }
+                        }
                         continue;
                     }
+
+                    PlayoutSetRiderActive(localSim.Value, true);
+                    PlayoutNoteRiderVehicle(localSim.Value, localVehicle.Value);
 
                     Sim sim = localSim.ObjectFromId<Sim>();
                     GameObject vehicleObj;
@@ -454,6 +571,9 @@ namespace SimsOnline.Presentation
                         old = null;
                         if (PresentationApi.ServerSimStanding(localSim.Value) || !PresentationApi.ServerSimOnObject(localSim.Value))
                         {
+                            PlayoutBarrier(localVehicle);
+                            PlayoutSetRiderActive(localSim.Value, false);
+                            PlayoutNoteRiderVehicle(localSim.Value, 0uL);
                             sTravel.ForceRelease(rider.Sim);
                             Walks.ReleaseVehicleOwnership(localSim.Value);
                             continue;
@@ -524,6 +644,7 @@ namespace SimsOnline.Presentation
             sApplied.Clear();
             sExternallyDetachedTicks.Clear();
             sTravel.Clear();
+            PlayoutClearRiders();
         }
 
         internal static string Report()

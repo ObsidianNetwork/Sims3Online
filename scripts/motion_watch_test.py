@@ -587,5 +587,74 @@ class RouteFieldsTest(unittest.TestCase):
         self.assertEqual(mw.route_fields([(1, "state R 1:2 by game")]), [])
 
 
+class VehicleRideWatchTest(unittest.TestCase):
+    def test_riding_in_vehicle_avoids_false_slides_and_rest_drift(self) -> None:
+        walk_state = "0102030405060708:1"
+        ride_state = f"{mw.SITTING_IN_VEHICLE_MACHINE}577793763"
+        idle_state = "1111222233334444:9"
+        t0 = 10_000
+        dt = 33
+        samples = []
+        # 1.2s foot walk at 1.5 m/s
+        for i in range(36):
+            t = t0 + i * dt
+            x = (i * dt / 1000.0) * 1.5
+            samples.append((t, x, 0.0, 0.0, 1.0, 0.0, True, walk_state, 0))
+        kerb_x = samples[-1][1]
+        kerb_t = samples[-1][0] + dt
+        # Brief standing pause at kerb before boarding
+        for i in range(6):
+            samples.append((kerb_t + i * dt, kerb_x, 0.0, 0.0, 1.0, 0.0, False, idle_state, 0))
+        ride_t = samples[-1][0] + dt
+        # 3s smooth vehicle ride at 4.5 m/s (0.15 m/tick -> > 0.2 m/500ms slide threshold if walking=0, < 6.0 m/s teleport threshold)
+        for i in range(90):
+            t = ride_t + i * dt
+            x = kerb_x + ((i + 1) * dt / 1000.0) * 4.5
+            samples.append((t, x, 0.0, 0.0, 1.0, 0.0, True, ride_state, 0))
+        end_x = samples[-1][1]
+        post_t = samples[-1][0] + dt
+        for i in range(6):
+            samples.append((post_t + i * dt, end_x, 0.0, 0.0, 1.0, 0.0, False, idle_state, 0))
+
+        self.assertEqual([k for _, k, _ in mw.events(samples)], [])
+        runs = mw.walk_runs(samples)
+        self.assertEqual(len(runs), 1)
+        speeds = mw.walking_speeds(samples)
+        self.assertTrue(speeds)
+        self.assertTrue(all(abs(v - 1.5) < 0.05 for _, _, _, v in speeds))
+        windows = mw.pace_windows(samples, samples, 0)
+        self.assertTrue(windows)
+        self.assertTrue(all(0.95 <= (c / s) <= 1.05 for _, c, s in windows))
+
+        # Server boards vehicle slightly earlier than client stops at kerb -> rest compares against kerb, not destination
+        server = list(samples)
+        # Keep client at kerb one sample longer than server stays idle before boarding
+        client = list(samples[:41]) + [(samples[41][0], kerb_x, 0.0, 0.0, 1.0, 0.0, False, idle_state, 0)] + [
+            (s[0] + dt, s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]) for s in samples[41:]
+        ]
+        rests = mw.walk_rests(client, server)
+        self.assertEqual(len(rests), 1)
+        self.assertLess(rests[0][1], 0.05)
+
+    def test_real_snap_during_vehicle_ride_and_non_walking_slide_still_flag(self) -> None:
+        ride_state = f"{mw.SITTING_IN_VEHICLE_MACHINE}577793763"
+        idle_state = "1111222233334444:9"
+        # Mid-ride teleport (> 0.25 m and > 6.0 m/s) must still flag teleport even while riding.
+        ride_with_snap = [
+            (1000, 0.0, 0.0, 0.0, 1.0, 0.0, True, ride_state, 0),
+            (1033, 0.15, 0.0, 0.0, 1.0, 0.0, True, ride_state, 0),
+            (1066, 15.15, 0.0, 0.0, 1.0, 0.0, True, ride_state, 0),
+            (1099, 15.30, 0.0, 0.0, 1.0, 0.0, True, ride_state, 0),
+        ]
+        self.assertEqual([k for _, k, _ in mw.events(ride_with_snap)], ["teleport"])
+
+        # Client moving in idle without walking=True must still flag slide.
+        idle_slide = [
+            (1000 + i * 33, i * 0.12, 0.0, 0.0, 1.0, 0.0, False, idle_state, 0)
+            for i in range(12)
+        ]
+        self.assertIn("slide", [k for _, k, _ in mw.events(idle_slide)])
+
+
 if __name__ == "__main__":
     unittest.main()

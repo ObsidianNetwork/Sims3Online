@@ -619,10 +619,21 @@ namespace SimsOnline.Presentation
                 curFwd.x, curFwd.z, pending.Forward.x, pending.Forward.z, FacingApplyCos);
             if (move || turn)
             {
-                ApplyPlacementAndFacing(localSim, sim, pending, move, turn);
+                bool standingCopy = sim.Posture == null || sim.Posture == sim.Standing;
+                float off = pending.HasPosition ? (curPos - pending.Position).Length() : 0f;
+                if (standingCopy && move && off >= MirrorWalkMin && off <= MirrorWalkMax
+                    && StartMirrorWalk(localSim, sim, pending.Position, false, Vector3.Zero))
+                {
+                    pending.CopyMovedUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    ApplyPlacementAndFacing(localSim, sim, pending, move, turn);
+                }
+
+                sVehicleDismounts.MarkApplied(localSim, nowMs);
             }
 
-            sVehicleDismounts.MarkApplied(localSim, nowMs);
             return true;
         }
 

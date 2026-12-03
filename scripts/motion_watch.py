@@ -505,8 +505,18 @@ PACE_WINDOW_MS = 1000
 PACE_MIN_SERVER_SPEED = 1.0
 
 
+SITTING_IN_VEHICLE_MACHINE = "f974c01809e2e249:"
+
+
+def is_vehicle_sample(s: tuple) -> bool:
+    """True when the sample's SACS state is SittingInVehicle (server IsRouting and client vehicle rides both set walking=1)."""
+    return len(s) > 7 and isinstance(s[7], str) and (
+        s[7].startswith(SITTING_IN_VEHICLE_MACHINE) or state_name(s[7]).startswith("SittingInVehicle:")
+    )
+
+
 def walking_speeds(samples: list[tuple]) -> list[tuple[int, float, float, float]]:
-    """(ms, x, z, m/s) at each walking sample: the distance over the samples within +-PACE_HALF_MS, all of them walking."""
+    """(ms, x, z, m/s) at each walking sample: the distance over the samples within +-PACE_HALF_MS, all of them walking on foot."""
     out = []
     j = k = 0
     n = len(samples)
@@ -516,7 +526,8 @@ def walking_speeds(samples: list[tuple]) -> list[tuple[int, float, float, float]
             j += 1
         while k + 1 < n and samples[k + 1][0] <= t + PACE_HALF_MS:
             k += 1
-        if k <= j or samples[k][0] - samples[j][0] < PACE_HALF_MS * 1.5 or not all(s[6] for s in samples[j:k + 1]):
+        if (k <= j or samples[k][0] - samples[j][0] < PACE_HALF_MS * 1.5
+                or not all(s[6] and not is_vehicle_sample(s) for s in samples[j:k + 1])):
             continue
         a, b = samples[j], samples[k]
         out.append((t, samples[i][1], samples[i][3], math.hypot(b[1] - a[1], b[3] - a[3]) / ((b[0] - a[0]) / 1000.0)))
@@ -592,16 +603,17 @@ WALK_STEP_MOVED = 0.005  # metres a tick: less is standing (a turn in place)
 
 
 def walk_runs(samples: list[tuple]) -> list[list[tuple]]:
-    """Each stretch of consecutive walking samples."""
+    """Each stretch of consecutive foot-walking samples (excludes SittingInVehicle rides)."""
     runs: list[list[tuple]] = []
     walking = False
     for s in samples:
-        if s[6]:
+        on_foot = bool(s[6]) and not is_vehicle_sample(s)
+        if on_foot:
             if walking:
                 runs[-1].append(s)
             else:
                 runs.append([s])
-        walking = bool(s[6])
+        walking = on_foot
     return runs
 
 
@@ -702,13 +714,16 @@ def walk_rests(client: list[tuple], server: list[tuple], lag: int = 0) -> list[t
         if j >= len(server):
             continue
         walked_on = None
-        if server[j][6]:
+        if server[j][6] and not is_vehicle_sample(server[j]):
             k = j
-            while k < len(server) and server[k][6]:
+            while k < len(server) and server[k][6] and not is_vehicle_sample(server[k]):
                 k += 1
             if k >= len(server):
                 continue
-            walked_on, j = server[k][0] - server[j][0], k
+            rest_idx = k - 1 if is_vehicle_sample(server[k]) and k > j else k
+            walked_on, j = server[rest_idx][0] - server[j][0], rest_idx
+        elif server[j][6] and is_vehicle_sample(server[j]) and j > 0:
+            j -= 1
         rest = server[j]
         off = math.hypot(end[1] - rest[1], end[3] - rest[3])
         until = end[0] + REST_SETTLE_MS

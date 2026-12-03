@@ -898,6 +898,11 @@ internal static class Program
             }
             telemetry.AddBreadcrumb("client.session_joined");
 
+            if (sSimLinkShadowRequested && ownedClientHost != null && s_clientShadow == null)
+            {
+                await EnsureClientShadowStartedAsync(ownedClientHost, shutdown.Token);
+            }
+
             // P5.2: arm capture forwarding only after join baseline mirror completes so
             // SET_GAME_SPEED / APPLY_POSITION churn does not emit spurious speed intents.
             if (ownedClientHost != null && intentHandler != null)
@@ -3180,6 +3185,32 @@ internal static class Program
     // route the whole event through the ring and hand the dispatcher an empty SimAnimation instead (MirrorEngine still
     // sees one, and has nothing to send over the bridge). Returns what the reader enqueues. A failed start retries
     // after 30 s.
+    private static async Task EnsureClientShadowStartedAsync(HeadlessSims3Host host, CancellationToken cancellationToken)
+    {
+        if (s_clientShadow != null || Interlocked.CompareExchange(ref s_clientShadowStarting, 1, 0) != 0)
+        {
+            return;
+        }
+
+        s_clientShadow = await SimsOnline.DedicatedServer.HostBridge.SimLinkClientShadowSession.TryStartAsync(
+            host.HostProcessId,
+            host.SandboxieBoxName,
+            (subcommand, token) => host.SacsRecorderAsync(new[] { subcommand }, token),
+            Console.WriteLine,
+            cancellationToken,
+            sSimLinkClientRing
+                ? SimsOnline.DedicatedServer.HostBridge.SimLinkClientMode.Ring
+                : SimsOnline.DedicatedServer.HostBridge.SimLinkClientMode.Shadow);
+        if (s_clientShadow == null)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30));
+                Interlocked.Exchange(ref s_clientShadowStarting, 0);
+            });
+        }
+    }
+
     private static string SimLinkClientShadowObserve(string received, bool lifecyclePending)
     {
         try
@@ -3188,25 +3219,9 @@ internal static class Program
             if (shadow == null)
             {
                 HeadlessSims3Host? host = s_ownedClientHost;
-                if (host != null && Interlocked.CompareExchange(ref s_clientShadowStarting, 1, 0) == 0)
+                if (host != null)
                 {
-                    _ = Task.Run(async () =>
-                    {
-                        s_clientShadow = await SimsOnline.DedicatedServer.HostBridge.SimLinkClientShadowSession.TryStartAsync(
-                            host.HostProcessId,
-                            host.SandboxieBoxName,
-                            (subcommand, token) => host.SacsRecorderAsync(new[] { subcommand }, token),
-                            Console.WriteLine,
-                            CancellationToken.None,
-                            sSimLinkClientRing
-                                ? SimsOnline.DedicatedServer.HostBridge.SimLinkClientMode.Ring
-                                : SimsOnline.DedicatedServer.HostBridge.SimLinkClientMode.Shadow);
-                        if (s_clientShadow == null)
-                        {
-                            await Task.Delay(TimeSpan.FromSeconds(30));
-                            Interlocked.Exchange(ref s_clientShadowStarting, 0);
-                        }
-                    });
+                    _ = Task.Run(() => EnsureClientShadowStartedAsync(host, CancellationToken.None));
                 }
 
                 return TrackBridgeAnimation(received);

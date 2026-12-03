@@ -293,7 +293,7 @@ namespace SimsOnlineServerHost
                     }
 
                     Sim sim = id.ObjectFromId<Sim>();
-                    bool walking = sim != null && sim.IsRouting;
+                    bool walking = (sim != null && sim.IsRouting) || VehiclePlayoutBridge.IsRiderActive(sObjects[i]);
                     string state = "-";
                     long sequence = 0L;
                     SacsRecorder.ActorState actor;
