@@ -2178,5 +2178,120 @@ namespace SimsOnlineServerHost
             return isHistoryLine && bridge == 0u && serverOnSeat
                 && postureMachineDriver != 0u && postureMachineDriver == serverDriver;
         }
+
+        // Extended seated late-join decision: when Po has not yet arrived in the session (snapshot
+        // history precedes the live Po ring), a seat posture machine's non-Exit/non-Enter history
+        // state still enters directly so sit-down entry root motion does not slide the copy off its seat.
+        public static bool ShouldEnterSeatedJoinState(bool isHistoryLine, uint bridge, bool serverOnSeat,
+            uint postureMachineDriver, uint serverDriver,
+            bool postureKnownForJoin, bool isSeatPostureMachine, bool isExitOrEnterState)
+        {
+            if (!isHistoryLine || bridge != 0u || serverDriver == 0u)
+            {
+                return false;
+            }
+
+            if (postureKnownForJoin)
+            {
+                return serverOnSeat && postureMachineDriver != 0u && postureMachineDriver == serverDriver;
+            }
+
+            return isSeatPostureMachine && !isExitOrEnterState;
+        }
+    }
+
+    // Pure presentation settle rules shared across the host shell, presentation module, and unit tests.
+    public static class SettlePolicy
+    {
+        // Defers join settle on a seated copy while the server posture change window is still settling.
+        public static bool ShouldDeferSeatedJoinSettle(bool onSeat, bool serverRecentlyPostured)
+        {
+            return onSeat && serverRecentlyPostured;
+        }
+
+        // Skips join settle position/facing snaps when a copy is already seated on its container within
+        // posture-snap tolerance, leaving fine slot alignment to the seat settle path.
+        public static bool ShouldSkipSeatedJoinSettle(bool onSeat, bool copySeated, float offsetMeters, float postureSnapDistance)
+        {
+            if (!onSeat || !copySeated)
+            {
+                return false;
+            }
+
+            if (float.IsNaN(offsetMeters) || float.IsInfinity(offsetMeters)
+                || float.IsNaN(postureSnapDistance) || float.IsInfinity(postureSnapDistance))
+            {
+                return false;
+            }
+
+            return offsetMeters <= postureSnapDistance;
+        }
+
+        // Advances planar (XZ) facing toward target by at most maxStepDegrees per tick so facing
+        // corrections never exceed the single-frame snap-turn threshold. Returns true when target is reached.
+        public static bool StepPlanarFacing(
+            float curFx, float curFz,
+            float targetFx, float targetFz,
+            double maxStepDegrees,
+            out float outFx, out float outFz)
+        {
+            if (float.IsNaN(targetFx) || float.IsInfinity(targetFx)
+                || float.IsNaN(targetFz) || float.IsInfinity(targetFz))
+            {
+                outFx = curFx;
+                outFz = curFz;
+                return true;
+            }
+
+            double targetLenSq = (double)targetFx * targetFx + (double)targetFz * targetFz;
+            if (targetLenSq <= 1e-6)
+            {
+                outFx = curFx;
+                outFz = curFz;
+                return true;
+            }
+
+            double targetLen = Math.Sqrt(targetLenSq);
+            double tx = targetFx / targetLen;
+            double tz = targetFz / targetLen;
+
+            if (float.IsNaN(curFx) || float.IsInfinity(curFx)
+                || float.IsNaN(curFz) || float.IsInfinity(curFz))
+            {
+                outFx = (float)tx;
+                outFz = (float)tz;
+                return true;
+            }
+
+            double curLenSq = (double)curFx * curFx + (double)curFz * curFz;
+            if (curLenSq <= 1e-6)
+            {
+                outFx = (float)tx;
+                outFz = (float)tz;
+                return true;
+            }
+
+            double curLen = Math.Sqrt(curLenSq);
+            double cx = curFx / curLen;
+            double cz = curFz / curLen;
+
+            double cross = cx * tz - cz * tx;
+            double dot = cx * tx + cz * tz;
+            double angle = Math.Atan2(cross, dot);
+            if (maxStepDegrees <= 0.0 || Math.Abs(angle) <= maxStepDegrees * Math.PI / 180.0)
+            {
+                outFx = (float)tx;
+                outFz = (float)tz;
+                return true;
+            }
+
+            double maxStepRad = maxStepDegrees * Math.PI / 180.0;
+            double step = angle > 0.0 ? maxStepRad : -maxStepRad;
+            double cos = Math.Cos(step);
+            double sin = Math.Sin(step);
+            outFx = (float)(cx * cos - cz * sin);
+            outFz = (float)(cx * sin + cz * cos);
+            return false;
+        }
     }
 }

@@ -7825,7 +7825,45 @@ namespace SimsOnlineServerHost
 
             uint postureDriver;
             sPostureMachineDrivers.TryGetValue(localActorId, out postureDriver);
-            return CopyReconcile.ShouldEnterSeatedJoinState(true, bridge, ServerSimOnSeat(localActorId), postureDriver, serverDriver);
+            bool serverOnSeat = ServerSimOnSeat(localActorId);
+            DateTime joinAt;
+            DateTime postureAt;
+            sJoinResetUtc.TryGetValue(localActorId, out joinAt);
+            sPostureChangedUtc.TryGetValue(localActorId, out postureAt);
+            bool postureKnownForJoin = false;
+            if (postureDriver != 0u)
+            {
+                postureKnownForJoin = postureDriver == serverDriver || sReplayDrivers.ContainsKey(postureDriver);
+            }
+            else if (sServerPostures.ContainsKey(localActorId))
+            {
+                postureKnownForJoin = joinAt == DateTime.MinValue || postureAt >= joinAt;
+            }
+
+            bool isSeatPostureMachine = false;
+            string acquireLine;
+            if (!postureKnownForJoin && sReplayAcquireLines.TryGetValue(serverDriver, out acquireLine) && acquireLine != null)
+            {
+                string[] acquireFields = acquireLine.Split('|');
+                ulong machineInstanceId;
+                if (acquireFields.Length > 6
+                    && ulong.TryParse(acquireFields[6], NumberStyles.None, CultureInfo.InvariantCulture, out machineInstanceId))
+                {
+                    isSeatPostureMachine = machineInstanceId == ResourceUtils.HashString64("sit_template");
+                }
+            }
+
+            bool isExitOrEnterState = false;
+            uint stateHash;
+            if (uint.TryParse(f[4], NumberStyles.None, CultureInfo.InvariantCulture, out stateHash))
+            {
+                isExitOrEnterState = stateHash == ResourceUtils.HashString32("Exit")
+                    || stateHash == ResourceUtils.HashString32("Enter");
+            }
+
+            return CopyReconcile.ShouldEnterSeatedJoinState(
+                true, bridge, serverOnSeat, postureDriver, serverDriver,
+                postureKnownForJoin, isSeatPostureMachine, isExitOrEnterState);
         }
         // STOPGAP(boundary-recording): posture-enter-clip a 3 s guess at the enter clip's length; wait for the copy's machine to reach the server's state instead.
         private static TimeSpan PostureEnterClip { get { return Tunables.Seconds("posture.enter-clip", 3.0); } }

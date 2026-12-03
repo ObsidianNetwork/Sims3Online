@@ -270,6 +270,8 @@ namespace SimsOnline.Presentation
             ExpireClientRoutes();
             PresentationApi.Stage("walks:recover");
             RecoverCopies();
+            PresentationApi.Stage("walks:facing");
+            StepPendingFacings();
             PresentationApi.Stage("walks:mirror");
             SettleMirror();
             PresentationApi.Stage("walks:reconcile");
@@ -300,6 +302,7 @@ namespace SimsOnline.Presentation
 
             sClientRoutes.Clear();
             sMirrorTargets.Clear();
+            sPendingFacingTurns.Clear();
             sJoinSettledUtc.Clear();
             sVehiclePendingRoutes.Clear();
             sVehicleDismounts.Clear();
@@ -420,19 +423,149 @@ namespace SimsOnline.Presentation
             sJoinSettledUtc[localSim] = joined;
         }
 
+        private const double MaxFacingStepDegrees = 25.0;
+
+        private sealed class PendingFacingTurn
+        {
+            public Vector3 Target;
+            public long LastStepTick;
+        }
+
+        private static readonly Dictionary<ulong, PendingFacingTurn> sPendingFacingTurns = new Dictionary<ulong, PendingFacingTurn>();
+
         private static void ApplyFacing(Sim sim, Vector3 forward)
         {
+            ulong id = sim.ObjectId.Value;
+            long currentTick = Simulator.TicksElapsed();
+            PendingFacingTurn pendingTurn;
+            if (sPendingFacingTurns.TryGetValue(id, out pendingTurn) && pendingTurn.LastStepTick == currentTick)
+            {
+                pendingTurn.Target = forward;
+                return;
+            }
+
+            Vector3 current = sim.ForwardVector;
+            float stepFx;
+            float stepFz;
+            bool reached = SettlePolicy.StepPlanarFacing(
+                current.x, current.z, forward.x, forward.z, MaxFacingStepDegrees, out stepFx, out stepFz);
+            Vector3 applied = reached ? forward : new Vector3(stepFx, 0f, stepFz);
             string context = PresentationApi.LocalContext;
             try
             {
                 PresentationApi.LocalContext = "facing settle";
-                sim.SetForward(forward);
+                sim.SetForward(applied);
                 sStreamFacings++;
                 sFacingsSettled++;
             }
             finally
             {
                 PresentationApi.LocalContext = context;
+            }
+
+            if (reached)
+            {
+                sPendingFacingTurns.Remove(id);
+                return;
+            }
+
+            if (pendingTurn == null)
+            {
+                pendingTurn = new PendingFacingTurn();
+                sPendingFacingTurns[id] = pendingTurn;
+            }
+
+            pendingTurn.Target = forward;
+            pendingTurn.LastStepTick = currentTick;
+        }
+
+        private static void StepPendingFacings()
+        {
+            if (sPendingFacingTurns.Count == 0)
+            {
+                return;
+            }
+
+            long currentTick = Simulator.TicksElapsed();
+            List<ulong> ids = new List<ulong>(sPendingFacingTurns.Keys);
+            for (int i = 0; i < ids.Count; i++)
+            {
+                ulong id = ids[i];
+                PendingFacingTurn turn;
+                if (!sPendingFacingTurns.TryGetValue(id, out turn) || turn.LastStepTick == currentTick)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
+                    if (sim == null || sim.HasBeenDestroyed || Reconcile.RebuildRetired(id)
+                        || Vehicles.HoldsPosition(id) || IsWalking(id) || sim.IsRouting
+                        || PresentationApi.ServerSimOnObject(id) || !RootPlacementAllowed(id, sim)
+                        || Attachments.Order.HasRuns(id) || sOnRails.ContainsKey(id))
+                    {
+                        sPendingFacingTurns.Remove(id);
+                        continue;
+                    }
+
+                    MirrorTarget pending;
+                    sMirrorTargets.TryGetValue(id, out pending);
+                    Vector3 target = (pending != null && pending.HasForward) ? pending.Forward : turn.Target;
+                    if (FacingCos(sim.ForwardVector, target) >= FacingApplyCos)
+                    {
+                        sPendingFacingTurns.Remove(id);
+                        if (pending != null)
+                        {
+                            ReportSettled(sim, pending);
+                        }
+                        continue;
+                    }
+
+                    Vector3 cur = sim.ForwardVector;
+                    float stepFx;
+                    float stepFz;
+                    bool reached = SettlePolicy.StepPlanarFacing(
+                        cur.x, cur.z, target.x, target.z, MaxFacingStepDegrees, out stepFx, out stepFz);
+                    Vector3 applied = reached ? target : new Vector3(stepFx, 0f, stepFz);
+                    string context = PresentationApi.LocalContext;
+                    try
+                    {
+                        PresentationApi.LocalContext = "facing settle";
+                        sim.SetForward(applied);
+                        sStreamFacings++;
+                        sFacingsSettled++;
+                    }
+                    finally
+                    {
+                        PresentationApi.LocalContext = context;
+                    }
+
+                    if (pending != null)
+                    {
+                        pending.CopyPosition = sim.Position;
+                        pending.CopyForward = sim.ForwardVector;
+                        pending.CopyMovedUtc = DateTime.UtcNow;
+                    }
+
+                    if (reached)
+                    {
+                        sPendingFacingTurns.Remove(id);
+                        if (pending != null)
+                        {
+                            ReportSettled(sim, pending);
+                        }
+                    }
+                    else
+                    {
+                        turn.Target = target;
+                        turn.LastStepTick = currentTick;
+                    }
+                }
+                catch (Exception)
+                {
+                    sPendingFacingTurns.Remove(id);
+                }
             }
         }
 
@@ -496,6 +629,7 @@ namespace SimsOnline.Presentation
         internal static void ForgetMirror(ulong localSim)
         {
             sMirrorTargets.Remove(localSim);
+            sPendingFacingTurns.Remove(localSim);
         }
 
         private static bool RouteTurnsOn { get { return Tunables.Get("mirror.route-turn", 1.0) > 0.5; } }
@@ -2135,6 +2269,11 @@ namespace SimsOnline.Presentation
                         continue;
                     }
 
+                    if (sPendingFacingTurns.ContainsKey(pair.Key))
+                    {
+                        continue;
+                    }
+
                     DateTime joined = PresentationApi.JoinResetUtc(pair.Key);
                     long ticks = Simulator.TicksElapsed();
                     if (joined > pending.JoinSeenUtc)
@@ -2213,12 +2352,26 @@ namespace SimsOnline.Presentation
                             continue;
                         }
 
+                        if (SettlePolicy.ShouldDeferSeatedJoinSettle(onSeat, PresentationApi.ServerSimRecentlyPostured(pair.Key)))
+                        {
+                            sJoinWaits++;
+                            continue;
+                        }
+
                         MarkJoinSettled(pair.Key, pending, joined);
                         if (onObject)
                         {
                             if (!JoinSettleSeats && onSeat)
                             {
                                 sJoinSeatsLeft++; // the fork's seat settle owns a seated copy (mirror.join-seats)
+                                continue;
+                            }
+
+                            bool copySeated = sim.Posture != null && sim.Posture != sim.Standing && sim.Posture.Container != null;
+                            float joinOff = pending.HasPosition ? (position - pending.Position).Length() : 0f;
+                            if (SettlePolicy.ShouldSkipSeatedJoinSettle(onSeat, copySeated, joinOff, PostureSnapDistance))
+                            {
+                                sJoinSeatsLeft++;
                                 continue;
                             }
 
@@ -2330,6 +2483,14 @@ namespace SimsOnline.Presentation
 
             CultureInfo c = CultureInfo.InvariantCulture;
             float off = pending.HasPosition ? (sim.Position - pending.Position).Length() : 0f;
+            bool onSeat = PresentationApi.ServerSimOnSeat(localSim);
+            bool copySeated = sim.Posture != null && sim.Posture != sim.Standing && sim.Posture.Container != null;
+            if (SettlePolicy.ShouldSkipSeatedJoinSettle(onSeat, copySeated, off, PostureSnapDistance))
+            {
+                sJoinSeatsLeft++;
+                return;
+            }
+
             string context = PresentationApi.LocalContext;
             try
             {
@@ -2341,7 +2502,14 @@ namespace SimsOnline.Presentation
 
                 if (facingOff)
                 {
-                    sim.SetForward(pending.Forward);
+                    if (!PresentationApi.ServerSimOnObject(localSim))
+                    {
+                        ApplyFacing(sim, pending.Forward);
+                    }
+                    else
+                    {
+                        sim.SetForward(pending.Forward);
+                    }
                 }
             }
             finally
@@ -3324,6 +3492,8 @@ namespace SimsOnline.Presentation
             {
                 return false; // a walk on rails: its position lines place the copy until its end
             }
+
+            sPendingFacingTurns.Remove(id);
 
             ClientRoute entry;
             if (!sClientRoutes.TryGetValue(id, out entry))
