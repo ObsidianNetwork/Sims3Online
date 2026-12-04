@@ -333,6 +333,7 @@ namespace SimsOnline.Presentation
             sTrackIds.Clear();
             sPaceHooks.Clear();
             sTrackBuffers.Clear();
+            sRouteMotionSeen = false;
             sTrackGeneration++;
         }
 
@@ -900,7 +901,9 @@ namespace SimsOnline.Presentation
             }
 
             pending.SampleMs = sampleMs;
-            if (TrackOn)
+            // Once the server records its walks where the native follower reports them (Rm, ReplayRouteMotion), the
+            // tracker takes its points from there only: one source, with facing, at the follower's own rate.
+            if (TrackOn && !sRouteMotionSeen)
             {
                 TrackRecord(simId.Value, sampleMs, target);
             }
@@ -1681,6 +1684,42 @@ namespace SimsOnline.Presentation
             sTrackTurnMax = 0f; sTrackDriftMax = 0f; sTrackTurnDriftMax = 0f;
         }
 
+        // Rm|<sim>|<x>|<y>|<z>|<fx>|<fz>: the server's Sim where its native route follower put it, every
+        // RouteMotionRecorder.IntervalSeconds of a walk (the IWorld seam, ). Applied by the line delay at the
+        // server's own spacing (LineClock), so the time it is applied is the point's time on this client's timeline.
+        // The facing it carries is not applied mid-walk: set every update, the walk clip's root motion carried the copy
+        // along it against its own route (live 2026-12-04, motion 233314-c2: movement reversed 14 to 20 times a second,
+        // path error p95 0.29 / 0.59 m; without it 233511-c2: none, p95 0.070 / 0.051 m). The copy faces the way the
+        // tracker moves it, as before.
+        private static bool sRouteMotionSeen;
+        private static long sRouteMotionLines;
+
+        internal static bool ReplayRouteMotion(string[] f)
+        {
+            if (f.Length < 8)
+            {
+                return false;
+            }
+
+            CultureInfo c = CultureInfo.InvariantCulture;
+            ObjectGuid simId = PresentationApi.ReplayObject(ulong.Parse(f[2], c));
+            if (!simId.IsValid)
+            {
+                return false;
+            }
+
+            sRouteMotionSeen = true;
+            sRouteMotionLines++;
+            if (TrackOn)
+            {
+                long ms = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                Vector3 place = new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c));
+                TrackRecord(simId.Value, ms, place);
+            }
+
+            return true;
+        }
+
         private static void TrackRecord(ulong id, long ms, Vector3 place)
         {
             if (!WalkTrack.IsValidWorldPoint(place.x, place.y, place.z))
@@ -2084,6 +2123,7 @@ namespace SimsOnline.Presentation
                 + " jumps " + sTrackJumps.ToString(c) + " stands " + sTrackStands.ToString(c) + " restamps " + sTrackRestamps.ToString(c)
                 + " walks seeded " + sTrackSeeded.ToString(c) + " kept " + sTrackKept.ToString(c) + " pruned " + sTrackPruned.ToString(c) + " reseeded " + sTrackReseeded.ToString(c)
                 + " turns " + sTrackTurns.ToString(c) + " turnMaxDeg " + sTrackTurnMax.ToString("F1", c)
+                + " routeMotion " + sRouteMotionLines.ToString(c)
                 + " drift n " + sTrackDriftN.ToString(c) + " over1cm " + sTrackDriftTicks.ToString(c)
                 + " meanCm " + (sTrackDriftN == 0 ? 0.0 : sTrackDriftSum / sTrackDriftN * 100.0).ToString("F1", c)
                 + " maxCm " + (sTrackDriftMax * 100f).ToString("F1", c)

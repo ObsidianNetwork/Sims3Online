@@ -2579,6 +2579,11 @@ namespace SimsOnlineServerHost
                     SacsRecorder.Install();
                 }
 
+                if (!RouteMotionRecorder.Installed)
+                {
+                    RouteMotionRecorder.Install();
+                }
+
                 if (!SlotsRecorder.Installed)
                 {
                     SlotsRecorder.Install();

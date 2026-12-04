@@ -7617,6 +7617,8 @@ namespace SimsOnlineServerHost
                         continue;
                     }
 
+                    RouteMotionRecorder.Arm(id); // its walks are recorded where the native follower reports them (Rm)
+
                     bool vehicleReleased = VehicleRecorder.Observe(sim);
                     string posture = sim.Posture == null ? "-" : sim.Posture.GetType().Name;
                     ulong container = 0uL;
@@ -14425,7 +14427,7 @@ namespace SimsOnlineServerHost
                 + "/absenceDetached:" + sAbsenceDetached.ToString(c) + "/absenceLast:" + sAbsenceLast
                 + ",placements:" + sPlacementsApplied.ToString(c) + "/failed:" + sPlacementsFailed.ToString(c)
                 + ",simulator:" + (SimulatorRecorder.Installed ? "on" : "off") + "/creates:" + SimulatorRecorder.Creates.ToString(c) + "/kept:" + SimulatorRecorder.Count.ToString(c)
-                + "/scriptlessCopies:" + sScriptlessCreated.ToString(c) + ",route:" + RouteRecorder.Report().Replace(',', '/')
+                + "/scriptlessCopies:" + sScriptlessCreated.ToString(c) + ",route:" + RouteRecorder.Report().Replace(',', '/') + ",routeMotion:" + RouteMotionRecorder.Report()
                 + "/clientSeamInstalls:" + sClientRouteSeamInstalls.ToString(c)
                 + ",events:" + EventQueueRecorder.Report().Replace(',', '/') + "/notes:" + SacsRecorder.EventNotes.ToString(c)
                 + ",catchup:" + StateCatchUp.Report().Replace(',', '/')

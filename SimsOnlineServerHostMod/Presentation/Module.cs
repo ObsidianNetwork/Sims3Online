@@ -27,6 +27,7 @@ namespace SimsOnline.Presentation
             PresentationModules.Register("Vp", new PresentationLineHandler(ReplayVp));
             PresentationModules.Register("Rh", new PresentationLineHandler(Walks.ReplayRouteHalt));
             PresentationModules.Register("Ru", new PresentationLineHandler(Walks.ReplayRouteStyle));
+            PresentationModules.Register("Rm", new PresentationLineHandler(Walks.ReplayRouteMotion));
             PresentationModules.Register("Vh", new PresentationLineHandler(Vehicles.Replay));
             PresentationModules.Register("Vs", new PresentationLineHandler(Vehicles.Replay));
             PresentationModules.Register("Ve", new PresentationLineHandler(Vehicles.Replay));

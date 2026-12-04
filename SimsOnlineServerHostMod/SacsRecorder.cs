@@ -908,7 +908,7 @@ namespace SimsOnlineServerHost
 
                 // item 4: slot attach / detach (SlotsRecorder) and prop visibility (H). Relevant when the
                 // object or its new parent is a target, or the object is a prop a target held.
-                if (f[1] == "T" || f[1] == "Tx" || f[1] == "B" || f[1] == "U" || f[1] == "H" || f[1] == "Hd" || f[1] == "Ou" || f[1] == "Qu" || f[1] == "Rt" || f[1] == "Rte" || f[1] == "Pz" || f[1] == "Po" || f[1] == "Pl" || f[1] == "Bf" || f[1] == "Rl" || f[1] == "Cv" || f[1] == "Vx" || f[1] == "An" || f[1] == "Wd" || f[1] == "Ob" || f[1] == "Rs" || f[1] == "Rx" || f[1] == "Rh" || f[1] == "Ru" || f[1] == "Rn" || f[1] == "Au" || f[1] == "Rg" || f[1] == "Ci" || f[1] == "Iv" || f[1] == "Rf" || f[1] == "Us" || f[1] == "Lk")
+                if (f[1] == "T" || f[1] == "Tx" || f[1] == "B" || f[1] == "U" || f[1] == "H" || f[1] == "Hd" || f[1] == "Ou" || f[1] == "Qu" || f[1] == "Rt" || f[1] == "Rte" || f[1] == "Pz" || f[1] == "Po" || f[1] == "Pl" || f[1] == "Bf" || f[1] == "Rl" || f[1] == "Cv" || f[1] == "Vx" || f[1] == "An" || f[1] == "Wd" || f[1] == "Ob" || f[1] == "Rs" || f[1] == "Rx" || f[1] == "Rm" || f[1] == "Rh" || f[1] == "Ru" || f[1] == "Rn" || f[1] == "Au" || f[1] == "Rg" || f[1] == "Ci" || f[1] == "Iv" || f[1] == "Rf" || f[1] == "Us" || f[1] == "Lk")
                 {
                     ulong obj;
                     ulong parent = 0uL;
@@ -918,7 +918,7 @@ namespace SimsOnlineServerHost
                     }
 
                     // T / Tx / B: the new parent; U: the parent it left. (Hd: f[2] is the Sim.)
-                    if (f[1] != "H" && f[1] != "Hd" && f[1] != "Ou" && f[1] != "Qu" && f[1] != "Rt" && f[1] != "Rte" && f[1] != "Pz" && f[1] != "Po" && f[1] != "Pl" && f[1] != "Bf" && f[1] != "Rl" && f[1] != "Cv" && f[1] != "Vx" && f[1] != "An" && f[1] != "Wd" && f[1] != "Ob" && f[1] != "Rs" && f[1] != "Rx" && f[1] != "Rh" && f[1] != "Ru" && f[1] != "Rn" && f[1] != "Au" && f[1] != "Rg" && f[1] != "Ci" && f[1] != "Iv" && f[1] != "Rf" && f[1] != "Us" && f[1] != "Lk" && f.Length > 3)
+                    if (f[1] != "H" && f[1] != "Hd" && f[1] != "Ou" && f[1] != "Qu" && f[1] != "Rt" && f[1] != "Rte" && f[1] != "Pz" && f[1] != "Po" && f[1] != "Pl" && f[1] != "Bf" && f[1] != "Rl" && f[1] != "Cv" && f[1] != "Vx" && f[1] != "An" && f[1] != "Wd" && f[1] != "Ob" && f[1] != "Rs" && f[1] != "Rx" && f[1] != "Rm" && f[1] != "Rh" && f[1] != "Ru" && f[1] != "Rn" && f[1] != "Au" && f[1] != "Rg" && f[1] != "Ci" && f[1] != "Iv" && f[1] != "Rf" && f[1] != "Us" && f[1] != "Lk" && f.Length > 3)
                     {
                         ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out parent);
                     }
