@@ -62,6 +62,11 @@ class DocGapsTests(unittest.TestCase):
         self.assertEqual(report["undocumented"], ["scripts/hidden.py", "tools/lost"])
         self.assertEqual(report["units"], 4)
 
+    def test_a_mirror_private_tool_is_documented_by_a_private_page_only(self):
+        self.repo.commit({".github/public-mirror-manifest.json": json.dumps({"deny_files": ["scripts/hidden.py"]}),
+                          "AGENTS.md": "Run `scripts/hidden.py` and `tools/lost/`.\n"})
+        self.assertEqual(doc_gaps.collect(self.repo.root)["undocumented"], ["tools/lost"])
+
     def test_a_package_readme_or_its_path_in_a_page_documents_it(self):
         self.repo.commit({"README.md": "See hidden.py and the lost tools."})
         self.assertEqual(doc_gaps.collect(self.repo.root)["undocumented"], ["tools/lost"])

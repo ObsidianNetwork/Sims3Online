@@ -24,6 +24,10 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOC_ROOTS = ("docs/", "README.md", "CONTRIBUTING.md")
+# A tool the public mirror leaves out (manifest deny_files) is documented by a private page: docs/ is published, and a
+# public page naming a file the mirror drops would point readers at nothing.
+PRIVATE_PAGES = ("AGENTS.md",)
+MANIFEST = ".github/public-mirror-manifest.json"
 STALE_DAYS = 14
 LIST_LIMIT = 15
 FLAG_RE = re.compile(r"""add_argument\(\s*["'](--[a-z0-9][a-z0-9-]*)["']""")
@@ -67,6 +71,15 @@ def unit_of(path: str, text: str | None) -> str | None:
     if name.endswith(".py") and text is not None and ("__main__" in text or "argparse" in text):
         return path
     return None
+
+
+def private_units(root: Path) -> set[str]:
+    """Files the public mirror denies by name; their pages may be private."""
+    try:
+        manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return set(manifest.get("deny_files") or []) if isinstance(manifest, dict) else set()
 
 
 def mentioned(unit: str, doc_text: str) -> bool:
@@ -128,7 +141,8 @@ def count_drift(docs: dict[str, str], tracked: set[str]) -> list[dict[str, Any]]
     return rows
 
 
-def branch_gaps(root: Path, base: str, units: dict[str, str], doc_text: str, docs: dict[str, str]) -> dict[str, Any]:
+def branch_gaps(root: Path, base: str, units: dict[str, str], doc_text: str, docs: dict[str, str],
+                private: tuple[set[str], str] = (set(), "")) -> dict[str, Any]:
     """What base...HEAD adds that no page mentions: new tools, and new command-line flags of documented ones."""
     try:
         status = git(root, "diff", "--name-status", "--no-renames", f"{base}...HEAD")
@@ -141,7 +155,9 @@ def branch_gaps(root: Path, base: str, units: dict[str, str], doc_text: str, doc
         changed.add(path)
         if code == "A":
             added.add(path)
+    private_set, private_text = private
     new_units = sorted({units[path] for path in added if path in units and not mentioned(units[path], doc_text)
+                        and not (units[path] in private_set and mentioned(units[path], private_text))
                         and f"{units[path]}/README.md" not in added})
     new_flags: list[dict[str, Any]] = []
     current = ""
@@ -174,6 +190,9 @@ def collect(root: Path, base: str | None = None, days: int = STALE_DAYS) -> dict
     tracked = set(git(root, "ls-files").splitlines())
     docs = {path: read(root, path) or "" for path in sorted(tracked) if is_doc(path)}
     doc_text = "\n".join(docs.values())
+    private_set = private_units(root)
+    private_text = "\n".join(read(root, path) or "" for path in sorted(tracked)
+                             if path.endswith(".md") and path.startswith(PRIVATE_PAGES))
     units: dict[str, str] = {}
     for path in sorted(tracked):
         if path.startswith(("scripts/", "tools/")):
@@ -184,7 +203,8 @@ def collect(root: Path, base: str | None = None, days: int = STALE_DAYS) -> dict
     all_units = sorted(set(units.values()))
     # A package with its own README is documented by it.
     undocumented = [unit for unit in all_units
-                    if not mentioned(unit, doc_text) and f"{unit}/README.md" not in tracked]
+                    if not mentioned(unit, doc_text) and f"{unit}/README.md" not in tracked
+                    and not (unit in private_set and mentioned(unit, private_text))]
     shallow = git(root, "rev-parse", "--is-shallow-repository").strip() == "true"
     report = {
         "generated": int(time.time()),
@@ -194,7 +214,7 @@ def collect(root: Path, base: str | None = None, days: int = STALE_DAYS) -> dict
         "stale": None if shallow else stale_pages(docs, tracked, last_commit_times(root), days),
         "stale_days": days,
         "count_drift": count_drift(docs, tracked),
-        "branch": branch_gaps(root, base, units, doc_text, docs) if base else None,
+        "branch": branch_gaps(root, base, units, doc_text, docs, (private_set, private_text)) if base else None,
     }
     report["totals"] = {
         "undocumented": len(undocumented),
