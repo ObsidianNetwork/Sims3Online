@@ -520,7 +520,7 @@ class RejoinWarm(unittest.TestCase):
         try:
             import crash_catch
         except ImportError:
-            raise unittest.SkipTest('internal crash_catch helper excluded in public mirror')
+            raise unittest.SkipTest('internal crash_catch helper excluded in public mirror') from None
 
         calls: list[tuple[list[str], dict | None]] = []
         with tempfile.TemporaryDirectory() as folder:
