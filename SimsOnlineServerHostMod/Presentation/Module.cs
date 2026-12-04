@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using SimsOnlineServerHost;
 
@@ -28,6 +29,7 @@ namespace SimsOnline.Presentation
             PresentationModules.Register("Rh", new PresentationLineHandler(Walks.ReplayRouteHalt));
             PresentationModules.Register("Ru", new PresentationLineHandler(Walks.ReplayRouteStyle));
             PresentationModules.Register("Rm", new PresentationLineHandler(Walks.ReplayRouteMotion));
+            PresentationModules.Register("Re", new PresentationLineHandler(Walks.ReplayRouteMotionEnd));
             PresentationModules.Register("Vh", new PresentationLineHandler(Vehicles.Replay));
             PresentationModules.Register("Vs", new PresentationLineHandler(Vehicles.Replay));
             PresentationModules.Register("Ve", new PresentationLineHandler(Vehicles.Replay));
@@ -68,6 +70,15 @@ namespace SimsOnline.Presentation
                 // An older shell has no OnHoldFence: its CopyRecovery has no fence clock, and nothing else changes.
             }
 
+            try
+            {
+                ShellHooks.OnArrival();
+            }
+            catch (Exception)
+            {
+                // An older shell has no RegisterArrival: Rm waits the line delay and ReplayRouteMotion takes it, as before.
+            }
+
             PresentationModules.OnReset(new PresentationReset(Reset));
             PresentationModules.OnReport(new PresentationReport(Report));
         }
@@ -94,6 +105,27 @@ namespace SimsOnline.Presentation
         {
             [MethodImpl(MethodImplOptions.NoInlining)]
             internal static void OnHoldFence() { PresentationModules.OnHoldFence(new PresentationHoldFence(Walks.HoldFence)); }
+
+            // By reflection, with no compile-time reference to the newer type: a direct `new PresentationArrivalHandler`
+            // here failed the whole Start in an older shell (MissingMethodException on its .ctor, 2026-12-05), so TS3's
+            // Mono resolved it while compiling Start despite NoInlining. An older shell finds no type and skips.
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static void OnArrival()
+            {
+                Assembly shell = typeof(PresentationModules).Assembly;
+                Type handler = shell.GetType("SimsOnlineServerHost.PresentationArrivalHandler", false);
+                MethodInfo register = typeof(PresentationModules).GetMethod("RegisterArrival", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo take = typeof(Walks).GetMethod("TakeRouteMotion", BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo takeEnd = typeof(Walks).GetMethod("TakeRouteMotionEnd", BindingFlags.NonPublic | BindingFlags.Static);
+                if (handler == null || register == null || take == null || takeEnd == null)
+                {
+                    return;
+                }
+
+                // Rm and Re on one timeline: a walk's end must not land a line delay after the trajectory it ends.
+                register.Invoke(null, new object[] { "Rm", Delegate.CreateDelegate(handler, take) });
+                register.Invoke(null, new object[] { "Re", Delegate.CreateDelegate(handler, takeEnd) });
+            }
         }
 
         // False on a shell without the piece-3 API. ResultHandlers is the only code that names RegisterResult,

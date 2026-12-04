@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Sims3.Gameplay;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
@@ -334,6 +335,8 @@ namespace SimsOnline.Presentation
             sPaceHooks.Clear();
             sTrackBuffers.Clear();
             sRouteMotionSeen = false;
+            sRouteMotionOnArrival = false;
+            sRouteMotionPauses = 0;
             sTrackGeneration++;
         }
 
@@ -1636,7 +1639,13 @@ namespace SimsOnline.Presentation
         // point for part of every cycle and the copy stands still there (the review of b3e12add: 100 ms gave stutter five
         // times a second in motion_watch). The cost: the copy is 350 ms behind the playout, and the walk's end 350 ms later.
         private static bool TrackOn { get { return WalkTrack.On(Tunables.Get("walk.track", 0.0)); } }
-        private static float TrackDelayMs { get { return Tunables.Get("walk.track-delay-ms", WalkTrack.DefaultDelayMs); } }
+        // Once the record of the walk (Rm) is taken on arrival (TakeRouteMotion), its points are on the stream's timeline,
+        // and the copy shows them the shared line delay later, like every other line: one hold, not the line delay and
+        // then walk.track-delay-ms on top (live 2026-12-04: the copy ran 400-450 ms behind the server's 200 ms hold).
+        private static float TrackDelayMs
+        {
+            get { return sRouteMotionOnArrival ? (float)ShellLineDelay.Ms() : Tunables.Get("walk.track-delay-ms", WalkTrack.DefaultDelayMs); }
+        }
         private static float TrackMaxStep { get { return Tunables.Get("walk.track-max-step", WalkTrack.DefaultMaxStep); } }
         private static float TrackMaxGap { get { return Tunables.Get("walk.track-max-gap", WalkTrack.DefaultMaxGap); } }
         private static float TrackTurnDps { get { return Tunables.Get("walk.track-turn-dps", WalkTrack.DefaultTurnDps); } }
@@ -1661,7 +1670,7 @@ namespace SimsOnline.Presentation
         private static long sTrackPoints, sTrackTicks, sTrackMoves, sTrackHolds, sTrackSkips, sTrackClimbSkips, sTrackNoData, sTrackGiveUps, sTrackErrors;
         private static long sTrackEnds, sTrackEndSnaps, sTrackRouteEnds;
         private static long sTrackJumps, sTrackStands, sTrackRestamps, sTrackSeeded, sTrackKept, sTrackPruned, sTrackReseeded;
-        private static long sTrackDrains, sTrackDrainTimeouts, sTrackHaltsLeft, sTrackTurns;
+        private static long sTrackDrains, sTrackDrainTimeouts, sTrackHaltsLeft, sTrackTurns, sTrackRecordedEnds;
         private static long sTrackDriftN, sTrackDriftTicks, sTrackTurnDriftTicks;
         private static double sTrackErrSum, sTrackDriftSum;
         private static float sTrackStepMax, sTrackErrMax, sTrackEndOffMax, sTrackRouteEndErrMax, sTrackTurnMax, sTrackDriftMax, sTrackTurnDriftMax;
@@ -1678,7 +1687,7 @@ namespace SimsOnline.Presentation
             sTrackPoints = 0; sTrackTicks = 0; sTrackMoves = 0; sTrackHolds = 0; sTrackSkips = 0; sTrackClimbSkips = 0; sTrackNoData = 0;
             sTrackGiveUps = 0; sTrackEnds = 0; sTrackEndSnaps = 0; sTrackRouteEnds = 0;
             sTrackJumps = 0; sTrackStands = 0; sTrackRestamps = 0; sTrackSeeded = 0; sTrackKept = 0; sTrackPruned = 0; sTrackReseeded = 0;
-            sTrackDrains = 0; sTrackDrainTimeouts = 0; sTrackHaltsLeft = 0; sTrackTurns = 0;
+            sTrackDrains = 0; sTrackDrainTimeouts = 0; sTrackHaltsLeft = 0; sTrackTurns = 0; sTrackRecordedEnds = 0;
             sTrackDriftN = 0; sTrackDriftTicks = 0; sTrackTurnDriftTicks = 0; sTrackDriftSum = 0.0;
             sTrackErrSum = 0.0; sTrackStepMax = 0f; sTrackErrMax = 0f; sTrackEndOffMax = 0f; sTrackRouteEndErrMax = 0f;
             sTrackTurnMax = 0f; sTrackDriftMax = 0f; sTrackTurnDriftMax = 0f;
@@ -1692,7 +1701,45 @@ namespace SimsOnline.Presentation
         // path error p95 0.29 / 0.59 m; without it 233511-c2: none, p95 0.070 / 0.051 m). The copy faces the way the
         // tracker moves it, as before.
         private static bool sRouteMotionSeen;
-        private static long sRouteMotionLines;
+        private static bool sRouteMotionOnArrival;
+        private static long sRouteMotionLines, sRouteMotionOnArrivalLines, sRouteMotionPauses;
+        private const uint RouteEventStopped = 3u; // the native follower's route event type (RouteMotionRecorder)
+
+        // Rm as it arrives, before the line delay (the shell's RegisterArrival), with its time on the stream's timeline.
+        // The tracker needs the points ahead of the time it shows, as the playout buffer needs poses. False leaves the
+        // line to the delay and ReplayRouteMotion (walk.track 0, an unknown Sim).
+        internal static bool TakeRouteMotion(string[] f, long atMs)
+        {
+            if (f.Length < 8 || !TrackOn)
+            {
+                return false;
+            }
+
+            CultureInfo c = CultureInfo.InvariantCulture;
+            ObjectGuid simId = PresentationApi.ReplayObject(ulong.Parse(f[2], c));
+            if (!simId.IsValid)
+            {
+                return false;
+            }
+
+            sRouteMotionSeen = true;
+            sRouteMotionOnArrival = true;
+            sRouteMotionLines++;
+            sRouteMotionOnArrivalLines++;
+            TrackRecord(simId.Value, atMs, new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c)));
+            return true;
+        }
+
+        // The shell's member, in a method of its own: Mono resolves a whole method when it first runs it, and only a shell
+        // with RegisterArrival ever calls TakeRouteMotion, so an older shell never reaches it.
+        private static class ShellLineDelay
+        {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static double Ms()
+            {
+                return PresentationApi.LineDelayMs;
+            }
+        }
 
         internal static bool ReplayRouteMotion(string[] f)
         {
@@ -1717,6 +1764,128 @@ namespace SimsOnline.Presentation
                 TrackRecord(simId.Value, ms, place);
             }
 
+            return true;
+        }
+
+        // Re|<sim>|<type>|<x>|<y>|<z>|<fx>|<fz>: the server's native route follower ended this Sim's walk here (route
+        // event 3 Stopped, 5 AtDestination or 6 Failed; RouteMotionRecorder, the IWorld seam, ). Like Rm it is
+        // applied by the line delay at the server's own spacing, so now is its moment on this client's timeline. The point
+        // is the last one of the trajectory the tracker plays, and the copy's route is ended on it at that moment
+        // (TrackRecordedEnd), facing as the server's Sim did. Nothing is estimated: no halt offset, no drain tolerance
+        // and no end snap for a walk that ends this way.
+        internal static bool ReplayRouteMotionEnd(string[] f)
+        {
+            return RouteMotionEnd(f, DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond, false);
+        }
+
+        // Re as it arrives (the shell's RegisterArrival), on the same timeline as Rm taken on arrival (TakeRouteMotion):
+        // played after the line delay, its moment would be one delay behind the trajectory it ends. False leaves it to
+        // the delay and ReplayRouteMotionEnd.
+        internal static bool TakeRouteMotionEnd(string[] f, long atMs)
+        {
+            return TrackOn && RouteMotionEnd(f, atMs, true);
+        }
+
+        private static bool RouteMotionEnd(string[] f, long ms, bool onArrival)
+        {
+            if (f.Length < 9)
+            {
+                return false;
+            }
+
+            CultureInfo c = CultureInfo.InvariantCulture;
+            ObjectGuid simId = PresentationApi.ReplayObject(ulong.Parse(f[2], c));
+            if (!simId.IsValid)
+            {
+                return false;
+            }
+
+            sRouteMotionSeen = true;
+            sRouteMotionLines++;
+            if (onArrival)
+            {
+                sRouteMotionOnArrival = true;
+                sRouteMotionOnArrivalLines++;
+            }
+
+            if (!TrackOn)
+            {
+                return true;
+            }
+
+            Vector3 place = new Vector3(float.Parse(f[4], c), float.Parse(f[5], c), float.Parse(f[6], c));
+            if (!WalkTrack.IsValidWorldPoint(place.x, place.y, place.z))
+            {
+                return false;
+            }
+
+            TrackRecord(simId.Value, ms, place);
+            // Stopped (3) is a point of the trajectory, not its end: the follower also reports it for a pause that
+            // resumes with no new route start. Live 2026-12-05 (014929-c2): both Sims got Stopped where they passed
+            // each other and walked on; a copy ended there stood still until a 0.64 m slide. AtDestination and Failed
+            // end the walk; a walk that really ends on Stopped (an interruption) drains as before.
+            uint type = uint.Parse(f[3], c);
+            if (type == RouteEventStopped)
+            {
+                sRouteMotionPauses++;
+                return true;
+            }
+
+            ClientRoute entry;
+            if (sClientRoutes.TryGetValue(simId.Value, out entry) && entry.Running && TrackActive(entry))
+            {
+                entry.TrackEnd = true;
+                entry.TrackEndApplied = false;
+                entry.TrackEndMs = ms;
+                entry.TrackEndType = type;
+                entry.TrackEndX = place.x;
+                entry.TrackEndZ = place.z;
+                entry.TrackEndFx = float.Parse(f[7], c);
+                entry.TrackEndFz = float.Parse(f[8], c);
+            }
+
+            return true;
+        }
+
+        // The tracker has just put the copy at (x, z). When that is the server's recorded end at its moment, the copy's
+        // route ends here and the copy faces as the server's Sim did. True when this update ended the walk.
+        private static bool TrackRecordedEnd(ulong id, ClientRoute entry, Sim sim, long now, float delay, float x, float z)
+        {
+            if (!entry.TrackEnd || entry.TrackEndApplied || entry.StopRequested || entry.StopHeld || entry.Current == null)
+            {
+                return false;
+            }
+
+            if (!WalkTrack.AtRecordedEnd(now, delay, entry.TrackEndMs, x, z, entry.TrackEndX, entry.TrackEndZ))
+            {
+                return false;
+            }
+
+            entry.TrackEndApplied = true;
+            entry.TrackDrainStopped = true; // nothing is left for the drain to decide
+            sTrackRecordedEnds++;
+            if (WalkTrack.IsGroundDirection(entry.TrackEndFx, entry.TrackEndFz))
+            {
+                string context = PresentationApi.LocalContext;
+                try
+                {
+                    PresentationApi.LocalContext = "walk track";
+                    sim.SetForward(new Vector3(entry.TrackEndFx, 0f, entry.TrackEndFz));
+                }
+                finally
+                {
+                    PresentationApi.LocalContext = context;
+                }
+
+                entry.TrackPrevFx = entry.TrackEndFx;
+                entry.TrackPrevFz = entry.TrackEndFz;
+                entry.TrackHasFacing = true;
+                entry.TrackTurnMs = now;
+            }
+
+            Note(id, "walk track: the copy is at the server's recorded end (route event "
+                + entry.TrackEndType.ToString(CultureInfo.InvariantCulture) + "): the copy's route stops");
+            StopClientRoute(id, entry, "the server's recorded end");
             return true;
         }
 
@@ -1756,6 +1925,8 @@ namespace SimsOnline.Presentation
             entry.TrackLastError = 0f;
             entry.TrackDrainStopped = false;
             entry.TrackHaltLeft = false;
+            entry.TrackEnd = false;
+            entry.TrackEndApplied = false;
             if (!TrackOn)
             {
                 entry.TrackHasPrev = false;
@@ -2000,6 +2171,11 @@ namespace SimsOnline.Presentation
                         entry.TrackPrevFz = facing.z;
                         entry.TrackHasFacing = true;
                         entry.TrackTurnMs = now;
+                        if (TrackRecordedEnd(id, entry, sim, now, delay, here.x, here.z))
+                        {
+                            return;
+                        }
+
                         TrackDrain(id, entry, buffer, now, delay, here.x, here.z);
                         return;
                     case WalkTrackAction.Move:
@@ -2066,6 +2242,11 @@ namespace SimsOnline.Presentation
                 sTrackErrSum += step.Error;
                 if (step.Step > sTrackStepMax) sTrackStepMax = step.Step;
                 if (step.Error > sTrackErrMax) sTrackErrMax = step.Error;
+                if (TrackRecordedEnd(id, entry, sim, now, delay, step.X, step.Z))
+                {
+                    return;
+                }
+
                 TrackDrain(id, entry, buffer, now, delay, step.X, step.Z);
             }
             catch (Exception)
@@ -2091,7 +2272,8 @@ namespace SimsOnline.Presentation
             }
 
             long since = (DateTime.UtcNow - entry.ServerEndedUtc).Ticks / TimeSpan.TicksPerMillisecond;
-            bool drained = WalkTrack.Drained(buffer, now, delay, x, z);
+            // A walk with a recorded end (Re) ends on it (TrackRecordedEnd); only the bound below still applies to it.
+            bool drained = !entry.TrackEnd && WalkTrack.Drained(buffer, now, delay, x, z);
             if (!drained && !WalkTrack.DrainOverdue(since, delay, TrackDrainGraceMs))
             {
                 return;
@@ -2123,12 +2305,12 @@ namespace SimsOnline.Presentation
                 + " jumps " + sTrackJumps.ToString(c) + " stands " + sTrackStands.ToString(c) + " restamps " + sTrackRestamps.ToString(c)
                 + " walks seeded " + sTrackSeeded.ToString(c) + " kept " + sTrackKept.ToString(c) + " pruned " + sTrackPruned.ToString(c) + " reseeded " + sTrackReseeded.ToString(c)
                 + " turns " + sTrackTurns.ToString(c) + " turnMaxDeg " + sTrackTurnMax.ToString("F1", c)
-                + " routeMotion " + sRouteMotionLines.ToString(c)
+                + " routeMotion " + sRouteMotionLines.ToString(c) + " onArrival " + sRouteMotionOnArrivalLines.ToString(c) + " pauses " + sRouteMotionPauses.ToString(c)
                 + " drift n " + sTrackDriftN.ToString(c) + " over1cm " + sTrackDriftTicks.ToString(c)
                 + " meanCm " + (sTrackDriftN == 0 ? 0.0 : sTrackDriftSum / sTrackDriftN * 100.0).ToString("F1", c)
                 + " maxCm " + (sTrackDriftMax * 100f).ToString("F1", c)
                 + " turnDrift over2deg " + sTrackTurnDriftTicks.ToString(c) + " maxDeg " + sTrackTurnDriftMax.ToString("F1", c)
-                + " drains " + sTrackDrains.ToString(c) + " drainTimeouts " + sTrackDrainTimeouts.ToString(c) + " haltsLeft " + sTrackHaltsLeft.ToString(c)
+                + " recordedEnds " + sTrackRecordedEnds.ToString(c) + " drains " + sTrackDrains.ToString(c) + " drainTimeouts " + sTrackDrainTimeouts.ToString(c) + " haltsLeft " + sTrackHaltsLeft.ToString(c)
                 + " ends " + sTrackEnds.ToString(c) + " endSnaps " + sTrackEndSnaps.ToString(c) + " endOffMaxCm " + (sTrackEndOffMax * 100f).ToString("F1", c)
                 + " routeEnds " + sTrackRouteEnds.ToString(c) + " routeEndErrMaxCm " + (sTrackRouteEndErrMax * 100f).ToString("F1", c)
                 + " errors " + sTrackErrors.ToString(c) + (sTrackTask ? " task" : "");
@@ -2858,6 +3040,16 @@ namespace SimsOnline.Presentation
             public long TrackTurnMs;
             public bool TrackDrainStopped;
             public bool TrackHaltLeft; // this walk's halt (Rh) was left to the drain (counted once)
+            // Where and when the server's route follower ended this walk (Re), on this client's timeline, and whether
+            // the tracker has ended the copy's route there.
+            public bool TrackEnd;
+            public bool TrackEndApplied;
+            public long TrackEndMs;
+            public uint TrackEndType;
+            public float TrackEndX;
+            public float TrackEndZ;
+            public float TrackEndFx;
+            public float TrackEndFz;
         }
 
         private sealed class ClientRouteRunner
@@ -6215,7 +6407,8 @@ namespace SimsOnline.Presentation
                     TrackNoteEnd(off, off > ClientRouteSnapDistance);
                 }
 
-                if (off > ClientRouteSnapDistance)
+                // A walk the tracker ended on the server's recorded end (Re) is where the server's Sim stopped: no snap.
+                if (off > ClientRouteSnapDistance && !entry.TrackEndApplied)
                 {
                     bool hasDestSlot = !entry.Mirror && !entry.TurnOnly && entry.DestSlot != 0u && entry.DestObject != 0uL;
                     bool onObject = PresentationApi.ServerSimOnObject(id);

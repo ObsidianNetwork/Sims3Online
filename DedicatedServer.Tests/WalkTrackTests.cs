@@ -593,6 +593,45 @@ internal static partial class Program
         return run;
     }
 
+    [Test("WalkTrack.RecordedEndIsTheRecordsPointAtItsMoment")]
+    private static void WalkTrackRecordedEndIsTheRecordsPointAtItsMoment()
+    {
+        // The server's follower reports its place every 100 ms (Rm) and its end (Re) between two reports: 0.9 m at
+        // 1000 ms, the end at 0.93 m at 1040 ms. The copy plays it 200 ms behind.
+        WalkTrackBuffer buffer = TrackLine(0, 100, 11, 0f, 0f, 0.09f, 0f);
+        Assert(buffer.Add(1040, 0.93f, 0f) == WalkTrackAdd.Added && buffer.NewestMs == 1040 && buffer.NewestX == 0.93f,
+            "The end is the trajectory's last point.");
+        const float delay = 200f;
+        float copyX = 0f;
+        bool hasPrev = false;
+        long endedAt = -1;
+        for (long now = 200; now <= 1500 && endedAt < 0; now += 33)
+        {
+            WalkTrackStep step = WalkTrack.Decide(1.0, true, false, false, buffer, now, delay, copyX, 0f, hasPrev, copyX, 0f,
+                WalkTrack.DefaultMaxStep, WalkTrack.DefaultMaxGap);
+            if (step.Action == WalkTrackAction.Move)
+            {
+                copyX = step.X;
+                hasPrev = true;
+            }
+
+            Assert(copyX <= 0.93f + 1e-4f, "The copy never passes the server's end: " + copyX);
+            if (WalkTrack.AtRecordedEnd(now, delay, 1040, copyX, 0f, 0.93f, 0f))
+            {
+                endedAt = now;
+            }
+        }
+
+        Assert(endedAt >= 1240 && endedAt < 1240 + 2 * 33, "The walk ends in the update the delayed time reaches the end: " + endedAt);
+        Assert(Math.Abs(copyX - 0.93f) <= WalkTrack.DeadZone, "On the server's end point: " + copyX);
+        Assert(!WalkTrack.AtRecordedEnd(1239, delay, 1040, 0.93f, 0f, 0.93f, 0f), "Not before its moment, even on the point.");
+        Assert(!WalkTrack.AtRecordedEnd(5000, delay, 1040, 0.90f, 0f, 0.93f, 0f), "Not off the point, however late.");
+        Assert(!WalkTrack.AtRecordedEnd(5000, delay, 1040, float.NaN, 0f, 0.93f, 0f), "A place that is not a number is not the end.");
+        Assert(WalkTrack.IsGroundDirection(0f, 1f) && WalkTrack.IsGroundDirection(-0.6f, 0.8f), "A unit facing is used.");
+        Assert(!WalkTrack.IsGroundDirection(0f, 0f) && !WalkTrack.IsGroundDirection(float.NaN, 1f),
+            "No facing read (0,0) or not a number: the copy keeps the facing it has.");
+    }
+
     [Test("WalkTrack.InfinityInputsNeverHangOrPropagateNaN")]
     private static void WalkTrackInfinityInputsNeverHangOrPropagateNaN()
     {

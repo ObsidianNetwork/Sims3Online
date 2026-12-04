@@ -101,6 +101,7 @@ This stream is separate from the public `InteractionQueued` event. It is carried
 | `Rh` | `Rh|sim|x|y|z|route|stopMs|mode|moved|leftBefore|leftAfter|sinceMs|sinceTicks` | Report a stop and when in the walk it occurred. |
 | `Rx` | `Rx|sim|x|y|z|route|endMs|fx|fz|by|stopMode|stopAccepted|stopMs` | End the route at the observed position/facing and record why it ended. |
 | `Rm` | `Rm|sim|x|y|z|fx|fz` | Where the server's native route follower put the Sim, every 0.1 s of a walk (its travelling event, `RouteMotionRecorder`). With `walk.track` 1 the client places its copy on these points, delayed, instead of on the 4 Hz `Pz`. |
+| `Re` | `Re|sim|type|x|y|z|fx|fz` | Where and when the server's native route follower ended the walk: route event 3 (stopped), 5 (at destination) or 6 (failed), from the same recorder. It is the last point of the `Rm` trajectory. With `walk.track` 1 the client ends its copy's route on that point at that moment, facing as the server's Sim did, and skips the end snap for that walk. |
 | `Pz` | `Pz|sim|x|y|z` | Position/facing correction feed for a streamed Sim. |
 
 The exact fields are presentation bridge records, not general client API types. A route is sent only when its goal is meaningfully different from the Sim's start; `RouteRecorder` currently uses a `0.3` world-unit minimum distance. A route through a door can yield multiple route legs against one overall goal. A start for the same goal can continue the existing client walk rather than starting an unrelated one.

@@ -18,18 +18,26 @@ namespace SimsOnlineServerHost
     // Line: Rm|<sim>|<x>|<y>|<z>|<fx>|<fz> (the Sim's place and its facing at the event). The ring's clock line (Ck)
     // ahead of it carries the time, so a client plays it at the server's own spacing (LineClock.cs).
     //
+    // The same callback reports where and when the follower ended the walk: Stopped (3, a stop or an interruption),
+    // AtDestination (5) and Failed (6). Each becomes Re|<sim>|<type>|<x>|<y>|<z>|<fx>|<fz>, the last point of the walk's
+    // trajectory, so a client ends its copy's walk on the server's own stop point at the server's own time and
+    // estimates nothing.
+    //
     // The handler goes first in the multicast, so the multicast's return value stays the game's handler's. It never
     // throws into the native caller.
     internal static class RouteMotionRecorder
     {
         // 10 Hz: the spike's rate. The client tracker's delay must stay above it plus a tick (walk.track-delay-ms).
         internal const float IntervalSeconds = 0.1f;
+        private const uint Stopped = 3u;
         private const uint Travelling = 4u;
+        private const uint AtDestination = 5u;
+        private const uint Failed = 6u;
         private const int MaxArmed = 4096;
 
         private static World.OnRoutingEventHandler sHandler;
         private static readonly Dictionary<ulong, bool> sArmed = new Dictionary<ulong, bool>();
-        private static long sLines, sEvents, sErrors, sArms;
+        private static long sLines, sEnds, sEvents, sErrors, sArms;
 
         internal static bool Installed { get { return sHandler != null; } }
 
@@ -85,7 +93,14 @@ namespace SimsOnlineServerHost
             try
             {
                 sEvents++;
-                if (e == null || e.Type != Travelling || !SacsRecorder.RingEnabled)
+                if (e == null || !SacsRecorder.RingEnabled)
+                {
+                    return false;
+                }
+
+                uint type = e.Type;
+                bool end = type == Stopped || type == AtDestination || type == Failed;
+                if (type != Travelling && !end)
                 {
                     return false;
                 }
@@ -108,9 +123,18 @@ namespace SimsOnlineServerHost
                 }
 
                 CultureInfo c = CultureInfo.InvariantCulture;
-                SacsRecorder.RingLine("Rm|" + id.ToString(c) + "|" + p.x.ToString("R", c) + "|" + p.y.ToString("R", c) + "|"
-                    + p.z.ToString("R", c) + "|" + fx.ToString("R", c) + "|" + fz.ToString("R", c));
-                sLines++;
+                string place = p.x.ToString("R", c) + "|" + p.y.ToString("R", c) + "|" + p.z.ToString("R", c) + "|"
+                    + fx.ToString("R", c) + "|" + fz.ToString("R", c);
+                if (end)
+                {
+                    SacsRecorder.RingLine("Re|" + id.ToString(c) + "|" + type.ToString(c) + "|" + place);
+                    sEnds++;
+                }
+                else
+                {
+                    SacsRecorder.RingLine("Rm|" + id.ToString(c) + "|" + place);
+                    sLines++;
+                }
             }
             catch (Exception)
             {
@@ -124,7 +148,8 @@ namespace SimsOnlineServerHost
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             return (sHandler != null ? "on" : "off") + " armed " + sArmed.Count.ToString(c) + " arms " + sArms.ToString(c)
-                + " events " + sEvents.ToString(c) + " lines " + sLines.ToString(c) + " errors " + sErrors.ToString(c);
+                + " events " + sEvents.ToString(c) + " lines " + sLines.ToString(c) + " ends " + sEnds.ToString(c)
+                + " errors " + sErrors.ToString(c);
         }
     }
 }

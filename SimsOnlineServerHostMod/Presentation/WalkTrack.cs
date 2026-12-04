@@ -580,6 +580,31 @@ namespace SimsOnline.Presentation
             return nowMs - DelayOf(delayMs) >= buffer.NewestMs && Distance(copyX, copyZ, buffer.NewestX, buffer.NewestZ) <= EndTolerance;
         }
 
+        // The server's route follower ended the walk at (endX, endZ) at endMs on this client's timeline (Re, the IWorld
+        // seam): the copy's walk ends when the delayed time has come to that moment and the tracker has put the copy on
+        // that point. Both are the record's: no distance tolerance beyond DeadZone and no wait.
+        public static bool AtRecordedEnd(long nowMs, float delayMs, long endMs, float copyX, float copyZ, float endX, float endZ)
+        {
+            if (float.IsNaN(copyX) || float.IsNaN(copyZ) || float.IsNaN(endX) || float.IsNaN(endZ))
+            {
+                return false;
+            }
+
+            return nowMs - DelayOf(delayMs) >= endMs && Distance(copyX, copyZ, endX, endZ) <= DeadZone;
+        }
+
+        // A facing the record carries: a direction on the ground (the recorder sends 0,0 when it could not read one).
+        public static bool IsGroundDirection(float fx, float fz)
+        {
+            if (!IsFiniteNumber(fx) || !IsFiniteNumber(fz))
+            {
+                return false;
+            }
+
+            float length = (float)Math.Sqrt(fx * fx + fz * fz);
+            return length > 0.5f && length < 1.5f;
+        }
+
         // The drain's bound: the server's walk ended endedMs ago and the copy has not reached its end within the delay
         // and graceMs: its route is stopped anyway (a route never hangs on the tracker).
         public static bool DrainOverdue(long sinceEndMs, float delayMs, float graceMs)

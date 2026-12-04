@@ -163,6 +163,16 @@ namespace SimsOnlineServerHost
                     {
                         sWalkersInBatch[obj] = true;
                     }
+                    else if (obj != null && PresentationModules.ArrivalHandlerFor(kind) != null)
+                    {
+                        // A module that plays the kind back itself a hold later (RegisterArrival: the record of a walk).
+                        string clean = WireNumbers.Clean(line);
+                        took = PresentationModules.ArrivalHandlerFor(kind)(clean.Split('|'), at);
+                        if (took)
+                        {
+                            MotionWatch.NoteApplied(clean);
+                        }
+                    }
                     else if (obj != null && ((kind == "Ob" && LineDelayQueue.Field(line, 3) == "SetTransform:m"
                         && !sQueue.WalkPending(obj) && !sWalkersInBatch.ContainsKey(obj))
                         || (kind == "Vp" && obj != "rt")))

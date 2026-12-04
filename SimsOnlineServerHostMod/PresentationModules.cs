@@ -14,6 +14,12 @@ namespace SimsOnlineServerHost
     // Rejected(reason) or Faulted, in place of a bool the drain counted as applied. A kind registered both ways uses this.
     public delegate ApplyResult PresentationApplyHandler(string[] fields);
 
+    // A line a module takes when it ARRIVES, before the shared line delay (LineDelay.Arrive), with the time it counts as
+    // having arrived on the stream's timeline (LineClock.Effective). For a stream of points the module plays back itself
+    // a hold later, as the playout buffer does with poses: the record of a walk (Rm). True when the module took it; false
+    // leaves the line to the delay and the kind's ordinary handler.
+    public delegate bool PresentationArrivalHandler(string[] fields, long atMs);
+
     // A module's teardown (what it built for the last session goes) and its counters for SACS_REPLAY 00.
     public delegate void PresentationReset();
     public delegate string PresentationReport();
@@ -45,6 +51,7 @@ namespace SimsOnlineServerHost
 
         private static readonly Dictionary<string, PresentationLineHandler> sHandlers = new Dictionary<string, PresentationLineHandler>();
         private static readonly Dictionary<string, PresentationApplyHandler> sResultHandlers = new Dictionary<string, PresentationApplyHandler>();
+        private static readonly Dictionary<string, PresentationArrivalHandler> sArrivalHandlers = new Dictionary<string, PresentationArrivalHandler>();
         private static PresentationReset sReset;
         private static PresentationReport sReport;
         private static PresentationTick sTick;
@@ -67,6 +74,14 @@ namespace SimsOnlineServerHost
             if (kind != null && handler != null)
             {
                 sResultHandlers[kind] = handler;
+            }
+        }
+
+        public static void RegisterArrival(string kind, PresentationArrivalHandler handler)
+        {
+            if (kind != null && handler != null)
+            {
+                sArrivalHandlers[kind] = handler;
             }
         }
 
@@ -156,6 +171,12 @@ namespace SimsOnlineServerHost
         {
             PresentationApplyHandler handler;
             return sResultHandlers.Count > 0 && sResultHandlers.TryGetValue(kind, out handler) ? handler : null;
+        }
+
+        internal static PresentationArrivalHandler ArrivalHandlerFor(string kind)
+        {
+            PresentationArrivalHandler handler;
+            return sArrivalHandlers.Count > 0 && kind != null && sArrivalHandlers.TryGetValue(kind, out handler) ? handler : null;
         }
 
         // Not a stream kind: the shell's own call after it applied a server placement of an object (an Ob line:
@@ -248,6 +269,7 @@ namespace SimsOnlineServerHost
             ResetModule();
             Dictionary<string, PresentationLineHandler> previous = new Dictionary<string, PresentationLineHandler>(sHandlers);
             Dictionary<string, PresentationApplyHandler> previousResults = new Dictionary<string, PresentationApplyHandler>(sResultHandlers);
+            Dictionary<string, PresentationArrivalHandler> previousArrivals = new Dictionary<string, PresentationArrivalHandler>(sArrivalHandlers);
             PresentationReset previousReset = sReset;
             PresentationReport previousReport = sReport;
             PresentationTick previousTick = sTick;
@@ -255,6 +277,7 @@ namespace SimsOnlineServerHost
             PresentationHoldFence previousHoldFence = sHoldFence;
             sHandlers.Clear();
             sResultHandlers.Clear();
+            sArrivalHandlers.Clear();
             sReset = null;
             sReport = null;
             sTick = null;
@@ -276,6 +299,12 @@ namespace SimsOnlineServerHost
                 foreach (KeyValuePair<string, PresentationApplyHandler> entry in previousResults)
                 {
                     sResultHandlers[entry.Key] = entry.Value;
+                }
+
+                sArrivalHandlers.Clear();
+                foreach (KeyValuePair<string, PresentationArrivalHandler> entry in previousArrivals)
+                {
+                    sArrivalHandlers[entry.Key] = entry.Value;
                 }
 
                 sReset = previousReset;
@@ -356,6 +385,13 @@ namespace SimsOnlineServerHost
         }
 
         // This client's object for a server object id (its copy, or the same object under the same id).
+        // The shared line delay every delayed line waits (LineDelay.DelayMs): what a module that takes lines on arrival
+        // (RegisterArrival) waits before it shows them, so they line up with everything else.
+        public static double LineDelayMs
+        {
+            get { return LineDelay.DelayMs; }
+        }
+
         public static ObjectGuid ReplayObject(ulong serverId)
         {
             return ServerHostMain.ReplayObjectForModules(serverId);
