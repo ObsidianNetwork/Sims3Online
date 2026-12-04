@@ -48,7 +48,8 @@ The host decides gameplay outcomes; clients mirror state and show the results. R
 ## Documentation
 
 Full documentation lives in [`docs/`](docs/index.md) and is published at the
-[Sims3Online public documentation site](https://wiki.sims3online.dev/).
+[Sims3Online public documentation site](https://wiki.sims3online.dev/). The project home page is
+[sims3online.dev](https://sims3online.dev/).
 
 | I want to... | Start here |
 | --- | --- |
