@@ -37,7 +37,101 @@ namespace SimsOnlineServerHost
 
         private static World.OnRoutingEventHandler sHandler;
         private static readonly Dictionary<ulong, bool> sArmed = new Dictionary<ulong, bool>();
-        private static long sLines, sEnds, sEvents, sErrors, sArms;
+        private static long sLines, sEnds, sEvents, sErrors, sArms, sTravelling, sSamples;
+
+        // The update sampler (2026-12-05, dev-docs walking-copy-root-motion-switch): the travelling event says where the
+        // follower put the Sim every 100 ms, but nothing of the motion between two events or after the follower is done
+        // (the walk's final turn clip turns the Sim after the last event: the copies snapped 56 to 116 degrees at walk
+        // ends with their root motion off, PR 284). Clips move the root in native code, past every seam, so this samples
+        // the root itself, as VehicleRecorder does for vehicles: once per update (after the native step; scripts run
+        // last in a frame), for every Sim with an open walk (RouteRecorder, Rs to Rx), it rings Rm when the Sim's
+        // position or facing differs at all from the last Rm sent for it. Exact compare: a standing Sim sends nothing,
+        // so a pause is a stretch with no lines. Not while the Sim has a parent (a seat, a slot, a car): the slot record
+        // owns its place then.
+        private static readonly Dictionary<ulong, float[]> sSent = new Dictionary<ulong, float[]>();
+        private static readonly List<ulong> sOpen = new List<ulong>();
+        private static int sSweep;
+
+        internal static void Sample()
+        {
+            if (sHandler == null || !SacsRecorder.RingEnabled)
+            {
+                return;
+            }
+
+            try
+            {
+                RouteRecorder.OpenSims(sOpen);
+                for (int i = 0; i < sOpen.Count; i++)
+                {
+                    SampleOne(sOpen[i]);
+                }
+
+                if (++sSweep >= 600 && sSent.Count > sOpen.Count)
+                {
+                    sSweep = 0;
+                    List<ulong> closed = new List<ulong>();
+                    foreach (ulong id in sSent.Keys)
+                    {
+                        if (!sOpen.Contains(id)) closed.Add(id);
+                    }
+
+                    for (int i = 0; i < closed.Count; i++) sSent.Remove(closed[i]);
+                }
+            }
+            catch (Exception)
+            {
+                sErrors++;
+            }
+        }
+
+        // One Sim's root now, rung as Rm when it differs from the last one sent for it.
+        internal static void SampleOne(ulong id)
+        {
+            if (sHandler == null || !SacsRecorder.RingEnabled)
+            {
+                return;
+            }
+
+            try
+            {
+                Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
+                if (sim == null || sim.HasBeenDestroyed || sim.Parent != null)
+                {
+                    return;
+                }
+
+                sSamples++;
+                Vector3 p = sim.Position;
+                Vector3 f = sim.ForwardVector;
+                float[] last;
+                if (sSent.TryGetValue(id, out last) && last[0] == p.x && last[1] == p.y && last[2] == p.z && last[3] == f.x
+                    && last[4] == f.z)
+                {
+                    return;
+                }
+
+                if (last == null)
+                {
+                    last = new float[5];
+                    sSent[id] = last;
+                }
+
+                last[0] = p.x;
+                last[1] = p.y;
+                last[2] = p.z;
+                last[3] = f.x;
+                last[4] = f.z;
+                CultureInfo c = CultureInfo.InvariantCulture;
+                SacsRecorder.RingLine("Rm|" + id.ToString(c) + "|" + p.x.ToString("R", c) + "|" + p.y.ToString("R", c) + "|"
+                    + p.z.ToString("R", c) + "|" + f.x.ToString("R", c) + "|" + f.z.ToString("R", c));
+                sLines++;
+            }
+            catch (Exception)
+            {
+                sErrors++;
+            }
+        }
 
         internal static bool Installed { get { return sHandler != null; } }
 
@@ -127,13 +221,13 @@ namespace SimsOnlineServerHost
                     + fx.ToString("R", c) + "|" + fz.ToString("R", c);
                 if (end)
                 {
+                    SampleOne(id); // the pose up to the end goes out first
                     SacsRecorder.RingLine("Re|" + id.ToString(c) + "|" + type.ToString(c) + "|" + place);
                     sEnds++;
                 }
                 else
                 {
-                    SacsRecorder.RingLine("Rm|" + id.ToString(c) + "|" + place);
-                    sLines++;
+                    sTravelling++; // Rm comes from the update sampler (Sample) now
                 }
             }
             catch (Exception)
@@ -148,7 +242,8 @@ namespace SimsOnlineServerHost
         {
             CultureInfo c = CultureInfo.InvariantCulture;
             return (sHandler != null ? "on" : "off") + " armed " + sArmed.Count.ToString(c) + " arms " + sArms.ToString(c)
-                + " events " + sEvents.ToString(c) + " lines " + sLines.ToString(c) + " ends " + sEnds.ToString(c)
+                + " events " + sEvents.ToString(c) + " travelling " + sTravelling.ToString(c) + " samples " + sSamples.ToString(c)
+                + " lines " + sLines.ToString(c) + " ends " + sEnds.ToString(c)
                 + " errors " + sErrors.ToString(c);
         }
     }

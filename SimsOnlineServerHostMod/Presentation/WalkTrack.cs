@@ -76,6 +76,9 @@ namespace SimsOnline.Presentation
         private readonly long[] mMs = new long[Capacity];
         private readonly float[] mX = new float[Capacity];
         private readonly float[] mZ = new float[Capacity];
+        // The recorded facing with each point (Rm's fx, fz); NaN when the point carries none (Pz, a seed, a stand point).
+        private readonly float[] mFx = new float[Capacity];
+        private readonly float[] mFz = new float[Capacity];
         private int mStart;
         private int mCount;
 
@@ -101,6 +104,12 @@ namespace SimsOnline.Presentation
         // back in time the same way.
         public WalkTrackAdd Add(long ms, float x, float z)
         {
+            return Add(ms, x, z, float.NaN, float.NaN);
+        }
+
+        // The same with the record's facing at the point (NaN, NaN: none).
+        public WalkTrackAdd Add(long ms, float x, float z, float fx, float fz)
+        {
             if (float.IsNaN(x) || float.IsNaN(z) || float.IsInfinity(x) || float.IsInfinity(z))
             {
                 return WalkTrackAdd.Dropped;
@@ -117,7 +126,7 @@ namespace SimsOnline.Presentation
                 if (d > WalkTrack.JumpMetres && (dt <= 0L || d / (dt / 1000f) > WalkTrack.JumpSpeed))
                 {
                     Clear();
-                    Append(ms, x, z);
+                    Append(ms, x, z, fx, fz);
                     return WalkTrackAdd.Jumped;
                 }
 
@@ -126,7 +135,7 @@ namespace SimsOnline.Presentation
                     // The walk's seed (the copy's place at Rs) and the same batch's Pz: the server's Sim already walked
                     // d since its walk began, so the seed is put that walk's time earlier and the line is walked at pace.
                     mMs[last] = ms - WalkTrack.LeadMs(d);
-                    Append(ms, x, z);
+                    Append(ms, x, z, fx, fz);
                     return WalkTrackAdd.Restamped;
                 }
 
@@ -134,6 +143,8 @@ namespace SimsOnline.Presentation
                 {
                     mX[last] = x;
                     mZ[last] = z;
+                    mFx[last] = fx;
+                    mFz[last] = fz;
                     return WalkTrackAdd.Replaced;
                 }
 
@@ -142,23 +153,28 @@ namespace SimsOnline.Presentation
                     if (d > WalkTrack.JumpMetres)
                     {
                         Clear(); // stood, then somewhere else: nothing to walk between
-                        Append(ms, x, z);
+                        Append(ms, x, z, fx, fz);
                         return WalkTrackAdd.Jumped;
                     }
 
                     if (d > WalkTrack.DeadZone)
                     {
-                        Append(ms - WalkTrack.LeadMs(d), mX[last], mZ[last]);
+                        Append(ms - WalkTrack.LeadMs(d), mX[last], mZ[last], mFx[last], mFz[last]);
                         result = WalkTrackAdd.Stood;
                     }
                 }
             }
 
-            Append(ms, x, z);
+            Append(ms, x, z, fx, fz);
             return result;
         }
 
         private void Append(long ms, float x, float z)
+        {
+            Append(ms, x, z, float.NaN, float.NaN);
+        }
+
+        private void Append(long ms, float x, float z, float fx, float fz)
         {
             if (mCount == Capacity)
             {
@@ -170,6 +186,8 @@ namespace SimsOnline.Presentation
             mMs[at] = ms;
             mX[at] = x;
             mZ[at] = z;
+            mFx[at] = fx;
+            mFz[at] = fz;
             mCount++;
         }
 
@@ -233,8 +251,10 @@ namespace SimsOnline.Presentation
             long ms = mMs[last];
             float x = mX[last];
             float z = mZ[last];
+            float fx = mFx[last];
+            float fz = mFz[last];
             Clear();
-            Append(ms, x, z);
+            Append(ms, x, z, fx, fz);
         }
 
         // The server's Sim at ms: between two points, on the straight line between them by time; before the oldest,
@@ -281,6 +301,26 @@ namespace SimsOnline.Presentation
             x = mX[newest];
             z = mZ[newest];
             return true;
+        }
+
+        // The server's Sim's facing at ms: the record's facing of the newest point at or before ms that carries one
+        // (points come a simulator update apart, so no blend). False when no such point is buffered.
+        public bool FacingAt(long ms, out float fx, out float fz)
+        {
+            fx = 0f;
+            fz = 0f;
+            for (int i = mCount - 1; i >= 0; i--)
+            {
+                int at = Index(i);
+                if (mMs[at] <= ms && !float.IsNaN(mFx[at]) && !float.IsNaN(mFz[at]))
+                {
+                    fx = mFx[at];
+                    fz = mFz[at];
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 
@@ -424,6 +464,13 @@ namespace SimsOnline.Presentation
         public static bool On(double tunable)
         {
             return tunable >= 1.0;
+        }
+
+        // walk.track 2: tracking, and the copy's root motion off while the tracker plays a recorded walk (the walk window,
+        // SimLink's RootMotion; dev-docs walking-copy-root-motion-switch-2026-12-05). The copy then faces the record.
+        public static bool SwitchOn(double tunable)
+        {
+            return tunable >= 2.0;
         }
 
         public static long DelayOf(float delayMs)

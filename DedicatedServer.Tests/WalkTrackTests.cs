@@ -656,4 +656,24 @@ internal static partial class Program
             && WalkTrack.TurnDegrees(0f, 1f, float.PositiveInfinity, 1f) == 0f,
             "TurnDegrees returns 0 on NaN or Infinity inputs.");
     }
+
+    [Test("WalkTrack.FacingAtReadsTheRecordedFacing")]
+    private static void WalkTrackFacingAtReadsTheRecordedFacing()
+    {
+        WalkTrackBuffer buffer = new WalkTrackBuffer();
+        float fx;
+        float fz;
+        Assert(!buffer.FacingAt(1000L, out fx, out fz), "An empty buffer has no recorded facing.");
+        buffer.Add(1000L, 0f, 0f); // a Pz point: no facing
+        Assert(!buffer.FacingAt(1000L, out fx, out fz), "A point with no facing gives none.");
+        buffer.Add(1033L, 0.06f, 0f, 1f, 0f);
+        buffer.Add(1066L, 0.06f, 0f, 0f, 1f); // a turn in place: same spot, new facing
+        Assert(buffer.FacingAt(1050L, out fx, out fz) && fx == 1f && fz == 0f,
+            "Between two points the older point's facing holds (no blend).");
+        Assert(buffer.FacingAt(5000L, out fx, out fz) && fx == 0f && fz == 1f,
+            "After the newest point its facing holds, the final turn included.");
+        Assert(!buffer.FacingAt(1010L, out fx, out fz), "Before the first faced point there is none.");
+        Assert(WalkTrack.SwitchOn(2.0) && !WalkTrack.SwitchOn(1.0) && WalkTrack.On(2.0),
+            "walk.track 2 tracks and opens windows; 1 only tracks.");
+    }
 }

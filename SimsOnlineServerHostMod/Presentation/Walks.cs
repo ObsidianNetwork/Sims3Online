@@ -289,6 +289,7 @@ namespace SimsOnline.Presentation
             foreach (KeyValuePair<ulong, ClientRoute> pair in sClientRoutes)
             {
                 ClientRoute entry = pair.Value;
+                CloseWindow(pair.Key, entry, "reset");
                 entry.Generation++;
                 if (entry.Running && entry.Current != null)
                 {
@@ -1726,7 +1727,8 @@ namespace SimsOnline.Presentation
             sRouteMotionOnArrival = true;
             sRouteMotionLines++;
             sRouteMotionOnArrivalLines++;
-            TrackRecord(simId.Value, atMs, new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c)));
+            TrackRecord(simId.Value, atMs, new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c)),
+                RecordFacing(f, 6, c), RecordFacing(f, 7, c));
             return true;
         }
 
@@ -1761,7 +1763,7 @@ namespace SimsOnline.Presentation
             {
                 long ms = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
                 Vector3 place = new Vector3(float.Parse(f[3], c), float.Parse(f[4], c), float.Parse(f[5], c));
-                TrackRecord(simId.Value, ms, place);
+                TrackRecord(simId.Value, ms, place, RecordFacing(f, 6, c), RecordFacing(f, 7, c));
             }
 
             return true;
@@ -1811,6 +1813,7 @@ namespace SimsOnline.Presentation
 
             entry.Pending = false;
             entry.ServerEnded = true;
+            CloseWindow(simId.Value, entry, "left the stream");
             if (entry.Running && entry.Current != null && !entry.StopRequested)
             {
                 StopClientRoute(simId.Value, entry, "left the stream");
@@ -1853,7 +1856,7 @@ namespace SimsOnline.Presentation
                 return false;
             }
 
-            TrackRecord(simId.Value, ms, place);
+            TrackRecord(simId.Value, ms, place, RecordFacing(f, 7, c), RecordFacing(f, 8, c));
             // Stopped (3) is a point of the trajectory, not its end: the follower also reports it for a pause that
             // resumes with no new route start. Live 2026-12-05 (014929-c2): both Sims got Stopped where they passed
             // each other and walked on; a copy ended there stood still until a 0.64 m slide. AtDestination and Failed
@@ -1925,6 +1928,18 @@ namespace SimsOnline.Presentation
 
         private static void TrackRecord(ulong id, long ms, Vector3 place)
         {
+            TrackRecord(id, ms, place, float.NaN, float.NaN);
+        }
+
+        // A record field as a facing component: NaN when absent or not a number (the point then carries no facing).
+        private static float RecordFacing(string[] f, int at, CultureInfo c)
+        {
+            float v;
+            return f.Length > at && float.TryParse(f[at], NumberStyles.Float, c, out v) && WalkTrack.IsFiniteNumber(v) ? v : float.NaN;
+        }
+
+        private static void TrackRecord(ulong id, long ms, Vector3 place, float fx, float fz)
+        {
             if (!WalkTrack.IsValidWorldPoint(place.x, place.y, place.z))
             {
                 return;
@@ -1937,7 +1952,7 @@ namespace SimsOnline.Presentation
                 sTrackBuffers[id] = buffer;
             }
 
-            WalkTrackAdd added = buffer.Add(ms, place.x, place.z);
+            WalkTrackAdd added = buffer.Add(ms, place.x, place.z, fx, fz);
             TrackEpoch();
             sTrackPoints++;
             if (added == WalkTrackAdd.Jumped) sTrackJumps++;
@@ -2007,6 +2022,149 @@ namespace SimsOnline.Presentation
             }
 
             EnsureTrackTask();
+        }
+
+        // ---- walk.track 2: the walk window (dev-docs walking-copy-root-motion-switch-2026-12-05, step 1) -------------------
+        //
+        // The copy's root motion is off exactly while the tracker plays a recorded walk of the server's: from the first
+        // update it places the copy until the record is played out. The server samples its Sim's root every update from
+        // Rs to Rx (RouteMotionRecorder.Sample), so the record carries the steps, the pauses (no lines) and the final
+        // turn after the follower's end; the copy faces the record. The window stays open after the copy's own route
+        // returned and closes when the server's walk has ended (Rx) and the delayed time is past the newest point, or
+        // when the record runs dry past the drain bound. Every other end of the tracking switches it on as well: the copy
+        // carried (a slot), climbing (stairs), given up, gone, its walk ended by the stream (Sl), a reset or reload, the
+        // vehicle hand-over. Off with no record would be a frozen copy (11.4 m end snap, PR 284), so nothing switches a
+        // copy off outside a window.
+        private static bool TrackSwitch { get { return WalkTrack.SwitchOn(Tunables.Get("walk.track", 0.0)); } }
+
+        private static long sWindowOpens;
+        private static long sWindowCloses;
+        private static long sWindowFaced;
+        private static long sWindowPlaced;
+        private static long sWindowRefused;
+        private static int sWindowLastAnswer;
+        private static string sWindowLastClose = "-";
+
+        private static void OpenWindow(ulong id, ClientRoute entry)
+        {
+            if (entry.TrackWindow)
+            {
+                return;
+            }
+
+            int answer = SwitchRootMotion(id, true);
+            if (answer != 0)
+            {
+                sWindowRefused++;
+                sWindowLastAnswer = answer;
+                return;
+            }
+
+            entry.TrackWindow = true;
+            sWindowOpens++;
+        }
+
+        private static void CloseWindow(ulong id, ClientRoute entry, string why)
+        {
+            if (entry == null || !entry.TrackWindow)
+            {
+                return;
+            }
+
+            entry.TrackWindow = false;
+            int answer = SwitchRootMotion(id, false);
+            if (answer != 1000)
+            {
+                sWindowRefused++;
+                sWindowLastAnswer = answer;
+            }
+
+            sWindowCloses++;
+            sWindowLastClose = why;
+        }
+
+        private static int SwitchRootMotion(ulong id, bool off)
+        {
+            try
+            {
+                return SwitchRootMotionShell(id, off);
+            }
+            catch (Exception)
+            {
+                return -101; // a shell without PresentationApi.RootMotion
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static int SwitchRootMotionShell(ulong id, bool off)
+        {
+            return PresentationApi.RootMotion(id, off);
+        }
+
+        // The copy faces the record at the delayed time (an open window only).
+        private static void FaceRecord(ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long now, float delay)
+        {
+            float fx;
+            float fz;
+            if (!entry.TrackWindow || buffer == null || !buffer.FacingAt(now - WalkTrack.DelayOf(delay), out fx, out fz)
+                || !WalkTrack.IsGroundDirection(fx, fz))
+            {
+                return;
+            }
+
+            string context = PresentationApi.LocalContext;
+            try
+            {
+                PresentationApi.LocalContext = "walk track";
+                sim.SetForward(new Vector3(fx, 0f, fz));
+            }
+            finally
+            {
+                PresentationApi.LocalContext = context;
+            }
+
+            entry.TrackPrevFx = fx;
+            entry.TrackPrevFz = fz;
+            entry.TrackHasFacing = true;
+            sWindowFaced++;
+        }
+
+        // An open window with the copy's own route not walking (returned, or stopped at the recorded end): the record
+        // alone places and faces the copy until it is played out.
+        private static void WindowStep(ulong id, ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long now, float delay)
+        {
+            long at = now - WalkTrack.DelayOf(delay);
+            float x;
+            float z;
+            if (buffer == null || !buffer.At(at, out x, out z))
+            {
+                CloseWindow(id, entry, "no record");
+                return;
+            }
+
+            Vector3 here = sim.Position;
+            if (WalkTrack.Distance(here.x, here.z, x, z) >= WalkTrack.DeadZone && WalkTrack.IsValidWorldPoint(x, here.y, z))
+            {
+                string context = PresentationApi.LocalContext;
+                try
+                {
+                    PresentationApi.LocalContext = "walk track";
+                    sim.SetPosition(new Vector3(x, here.y, z));
+                }
+                finally
+                {
+                    PresentationApi.LocalContext = context;
+                }
+
+                sWindowPlaced++;
+            }
+
+            FaceRecord(entry, sim, buffer, now, delay);
+            long past = at - buffer.NewestMs;
+            if (past >= 0L && (entry.ServerEnded || WalkTrack.DrainOverdue(past, delay, TrackDrainGraceMs)))
+            {
+                CloseWindow(id, entry, entry.ServerEnded ? "played out" : "record dry");
+            }
         }
 
         // The tracker follows this copy's walk now (a halt is left to the tracker's drain).
@@ -2096,7 +2254,8 @@ namespace SimsOnline.Presentation
             sTrackIds.Clear();
             foreach (KeyValuePair<ulong, ClientRoute> pair in sClientRoutes)
             {
-                if (pair.Value.Running && pair.Value.TrackEligible && !pair.Value.TrackGaveUp && !pair.Value.TurnOnly)
+                if ((pair.Value.Running && pair.Value.TrackEligible && !pair.Value.TrackGaveUp && !pair.Value.TurnOnly)
+                    || pair.Value.TrackWindow)
                 {
                     sTrackIds.Add(pair.Key);
                 }
@@ -2121,7 +2280,7 @@ namespace SimsOnline.Presentation
         private static void TrackStep(ulong id, long now)
         {
             ClientRoute entry;
-            if (!sClientRoutes.TryGetValue(id, out entry) || !entry.Running)
+            if (!sClientRoutes.TryGetValue(id, out entry) || (!entry.Running && !entry.TrackWindow))
             {
                 return;
             }
@@ -2131,6 +2290,7 @@ namespace SimsOnline.Presentation
                 Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
                 if (sim == null || sim.HasBeenDestroyed)
                 {
+                    CloseWindow(id, entry, "copy gone");
                     return;
                 }
 
@@ -2145,6 +2305,16 @@ namespace SimsOnline.Presentation
                 WalkTrackBuffer buffer;
                 sTrackBuffers.TryGetValue(id, out buffer);
                 float delay = TrackDelayMs;
+                if (entry.TrackWindow && (carried || climbing))
+                {
+                    CloseWindow(id, entry, carried ? "carried" : "climbing"); // a slot or the stairs place it now
+                }
+                else if (entry.TrackWindow && (!routing || !entry.Running))
+                {
+                    WindowStep(id, entry, sim, buffer, now, delay);
+                    return;
+                }
+
                 // Native drift: what moved or turned the copy since the tracker placed it (its own route, between two
                 // updates). Measured before the tracker places it again.
                 if (entry.TrackHasPrev && routing)
@@ -2186,6 +2356,7 @@ namespace SimsOnline.Presentation
                         entry.TrackHasFacing = false;
                         return;
                     case WalkTrackAction.GiveUp:
+                        CloseWindow(id, entry, "gave up");
                         sTrackGiveUps++;
                         entry.TrackGaveUp = true;
                         entry.TrackHasPrev = false;
@@ -2205,6 +2376,7 @@ namespace SimsOnline.Presentation
                         entry.TrackPrevFz = facing.z;
                         entry.TrackHasFacing = true;
                         entry.TrackTurnMs = now;
+                        FaceRecord(entry, sim, buffer, now, delay); // a turn in place is all record
                         if (TrackRecordedEnd(id, entry, sim, now, delay, here.x, here.z))
                         {
                             return;
@@ -2233,9 +2405,31 @@ namespace SimsOnline.Presentation
                 // bounded rate whatever the route does between two updates (the turn drift counts what it did).
                 float baseX = entry.TrackHasFacing ? entry.TrackPrevFx : facing.x;
                 float baseZ = entry.TrackHasFacing ? entry.TrackPrevFz : facing.z;
-                float fx;
-                float fz;
-                bool turn = WalkTrack.Turn(baseX, baseZ, step.X - fromX, step.Z - fromZ, dtMs, TrackTurnDps, out fx, out fz);
+                float fx = baseX;
+                float fz = baseZ;
+                if (TrackSwitch)
+                {
+                    OpenWindow(id, entry);
+                }
+
+                float rfx = 0f;
+                float rfz = 0f;
+                bool recorded = entry.TrackWindow && buffer != null && buffer.FacingAt(now - WalkTrack.DelayOf(delay), out rfx, out rfz)
+                    && WalkTrack.IsGroundDirection(rfx, rfz);
+                if (!recorded)
+                {
+                    rfx = 0f;
+                    rfz = 0f;
+                }
+
+                bool turn = recorded ? true
+                    : WalkTrack.Turn(baseX, baseZ, step.X - fromX, step.Z - fromZ, dtMs, TrackTurnDps, out fx, out fz);
+                if (recorded)
+                {
+                    fx = rfx;
+                    fz = rfz;
+                    sWindowFaced++;
+                }
                 string context = PresentationApi.LocalContext;
                 try
                 {
@@ -2340,6 +2534,9 @@ namespace SimsOnline.Presentation
                 + " walks seeded " + sTrackSeeded.ToString(c) + " kept " + sTrackKept.ToString(c) + " pruned " + sTrackPruned.ToString(c) + " reseeded " + sTrackReseeded.ToString(c)
                 + " turns " + sTrackTurns.ToString(c) + " turnMaxDeg " + sTrackTurnMax.ToString("F1", c)
                 + " routeMotion " + sRouteMotionLines.ToString(c) + " onArrival " + sRouteMotionOnArrivalLines.ToString(c) + " pauses " + sRouteMotionPauses.ToString(c)
+                + " windows " + (TrackSwitch ? "on" : "off") + " opens " + sWindowOpens.ToString(c) + " closes " + sWindowCloses.ToString(c)
+                + " faced " + sWindowFaced.ToString(c) + " placed " + sWindowPlaced.ToString(c) + " refused " + sWindowRefused.ToString(c)
+                + " lastAnswer " + sWindowLastAnswer.ToString(c) + " lastClose " + sWindowLastClose.Replace(' ', '-')
                 + " drift n " + sTrackDriftN.ToString(c) + " over1cm " + sTrackDriftTicks.ToString(c)
                 + " meanCm " + (sTrackDriftN == 0 ? 0.0 : sTrackDriftSum / sTrackDriftN * 100.0).ToString("F1", c)
                 + " maxCm " + (sTrackDriftMax * 100f).ToString("F1", c)
@@ -3078,6 +3275,9 @@ namespace SimsOnline.Presentation
             // the tracker has ended the copy's route there.
             public bool TrackEnd;
             public bool TrackEndApplied;
+            // walk.track 2: the walk window is open (the copy's root motion is off; the tracker places and faces it from
+            // the record until the record is played out, its own route's return included).
+            public bool TrackWindow;
             public long TrackEndMs;
             public uint TrackEndType;
             public float TrackEndX;
@@ -3192,6 +3392,7 @@ namespace SimsOnline.Presentation
                 }
                 entry.Generation++; // A late DoRoute return may neither snap nor release another owner's state.
                 entry.Running = false;
+                CloseWindow(localSim, entry, "vehicle");
                 sClientRoutes.Remove(localSim);
             }
             StopAttachmentRuns(localSim);

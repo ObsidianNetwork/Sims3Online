@@ -370,6 +370,14 @@ namespace SimsOnlineServerHost
     // What a presentation module may use of the shell. Grows as kinds move into the module; keep it small and stable.
     public static class PresentationApi
     {
+        // The copy's root motion (SimLink native 21, ROOT_MOTION): off (true) or back on. SimLink's answer: 0 off, 1000 on,
+        // negative an error (ServerHostMain.RootMotion.cs); -100 when this game's SimLink has no RootMotion. Newer than
+        // the oldest shell a module may be reloaded into: a module calls it only behind a guard.
+        public static int RootMotion(ulong localSim, bool off)
+        {
+            return ServerHostMain.RootMotionSwitch(localSim, off ? 1 : 0);
+        }
+
         // Truthful apply results (sync-rework piece 3, lane B): a line a module answered Deferred has now landed, so its
         // entity's applied watermark on that channel moves up to stamp (the line's seq, field 0; the entity is the server
         // id, field 2). Newer than the oldest shell a module may be reloaded into: a module calls it only behind a guard.

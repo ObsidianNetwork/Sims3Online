@@ -1780,6 +1780,7 @@ namespace SimsOnlineServerHost
                 Stops++;
                 BoundaryState.ForgetKey("Rs|" + mSim.ToString(CultureInfo.InvariantCulture));
 
+                RouteMotionRecorder.SampleOne(mSim); // the walk's last pose goes out before its end (Rx)
                 Sim follower = SafeLookupSim(mSim);
                 Vector3 end = follower == null ? Vector3.Zero : follower.Position;
                 Vector3 forward = follower == null ? Vector3.Zero : follower.ForwardVector;
@@ -1829,6 +1830,16 @@ namespace SimsOnlineServerHost
 
         // Sims whose recorded walk is still open (Start sent, no end yet; a stopped walk until its Sim rests), by Sim.
         private static readonly Dictionary<ulong, WeakReference> Open = new Dictionary<ulong, WeakReference>();
+
+        // The Sims with an open walk, into `into` (cleared first): RouteMotionRecorder samples them every update.
+        internal static void OpenSims(List<ulong> into)
+        {
+            into.Clear();
+            foreach (ulong sim in Open.Keys)
+            {
+                into.Add(sim);
+            }
+        }
 
         private static void SweepStaleStopping()
         {

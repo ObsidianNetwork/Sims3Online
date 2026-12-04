@@ -15190,6 +15190,7 @@ namespace SimsOnlineServerHost
             SpanEnter(FrameLedger.Push);
             try
             {
+                RouteMotionRecorder.Sample(); // every update, before the page: Rm for every Sim whose root moved
                 PushPages();
             }
             catch (Exception ex)

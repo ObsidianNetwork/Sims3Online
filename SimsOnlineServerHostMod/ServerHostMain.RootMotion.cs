@@ -83,6 +83,20 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // For the presentation module's walk windows (PresentationApi.RootMotion): SimLink's answer, or -100 when this
+        // game's SimLink has no RootMotion.
+        internal static int RootMotionSwitch(ulong id, int mode)
+        {
+            try
+            {
+                return RootMotionNative(id, mode);
+            }
+            catch (Exception)
+            {
+                return -100;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static int RootMotionNative(ulong id, int mode)
         {
