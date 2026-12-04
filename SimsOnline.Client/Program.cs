@@ -212,6 +212,8 @@ internal static class Program
         string? clientSaveName = null;
         // Join with the server's world: fetch its checkpointed save into this folder (the client TS3's Saves) and load it.
         bool clientWorldFromServer = false;
+        string? checkpointGateDirectory = null;
+        int? checkpointGateTimeoutSeconds = null;
         // Warm re-attach (scripts/quick_loop.py rejoin:warm): SIMSONLINE_CLIENT_ATTACH_PID or --client-attach-pid.
         int? clientAttachPid = int.TryParse(Environment.GetEnvironmentVariable("SIMSONLINE_CLIENT_ATTACH_PID"), NumberStyles.Integer,
             CultureInfo.InvariantCulture, out int attachFromEnv) && attachFromEnv > 0 ? attachFromEnv : null;
@@ -271,6 +273,25 @@ internal static class Program
             else if (arg == "--client-ts3" && i + 1 < args.Length) clientTs3Path = args[++i];
             else if (arg == "--client-save" && i + 1 < args.Length) clientSaveName = args[++i];
             else if (arg == "--client-world-from-server") clientWorldFromServer = true;
+            else if (arg == "--client2-checkpoint-gate-dir")
+            {
+                if (++i >= args.Length || !Path.IsPathFullyQualified(args[i]))
+                {
+                    Console.Error.WriteLine("--client2-checkpoint-gate-dir requires a new absolute directory path.");
+                    return 1;
+                }
+                checkpointGateDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[i]));
+            }
+            else if (arg == "--client2-checkpoint-gate-timeout-s")
+            {
+                if (++i >= args.Length || !int.TryParse(args[i], NumberStyles.None, CultureInfo.InvariantCulture,
+                        out int seconds) || seconds is < 1 or > 600)
+                {
+                    Console.Error.WriteLine("--client2-checkpoint-gate-timeout-s requires 1 to 600 seconds.");
+                    return 1;
+                }
+                checkpointGateTimeoutSeconds = seconds;
+            }
             else if (arg == "--client-attach-pid" && i + 1 < args.Length) clientAttachPid = int.Parse(args[++i], CultureInfo.InvariantCulture);
             else if (arg == "--client-saves-dir" && i + 1 < args.Length) clientSavesDir = args[++i];
             else if (arg == "--client-host-bridge" && i + 1 < args.Length) clientHostBridgeEndpoint = args[++i];
@@ -314,6 +335,27 @@ internal static class Program
         }
 
         PlayerRole role = roleName.Equals("server", StringComparison.OrdinalIgnoreCase) ? PlayerRole.Server : PlayerRole.Client;
+        if (checkpointGateTimeoutSeconds.HasValue && checkpointGateDirectory == null)
+        {
+            Console.Error.WriteLine("--client2-checkpoint-gate-timeout-s requires --client2-checkpoint-gate-dir.");
+            return 1;
+        }
+        if (checkpointGateDirectory != null)
+        {
+            if (playerId != 2 || role != PlayerRole.Client || !enableMirror || !clientWorldFromServer
+                || clientAttachPid.HasValue || string.IsNullOrWhiteSpace(clientTs3Path)
+                || string.IsNullOrWhiteSpace(clientSaveName) || string.IsNullOrWhiteSpace(clientSavesDir)
+                || string.IsNullOrWhiteSpace(clientBridgectlEndpoint))
+            {
+                Console.Error.WriteLine("The client2 checkpoint gate requires cold native player 2, a downloaded world, and its admin bridge.");
+                return 1;
+            }
+            if (Path.Exists(checkpointGateDirectory) || !Directory.Exists(Path.GetDirectoryName(checkpointGateDirectory)))
+            {
+                Console.Error.WriteLine("The client2 checkpoint gate requires an unused directory path with an existing parent.");
+                return 1;
+            }
+        }
         string[] parts = endpoint.Split(':');
         if (parts.Length != 2)
         {
@@ -487,6 +529,7 @@ internal static class Program
                 telemetry.StartTransaction("client.host.start", "bridge.connect");
             try
             {
+                Guid downloadedWorldRequestId = Guid.Empty;
                 await ownedClientHost.StartAsync(shutdown.Token);
                 if (ownedClientHost.HostProcessId is { } gamePid)
                 {
@@ -503,13 +546,12 @@ internal static class Program
                 {
                     if (clientWorldFromServer)
                     {
-                        clientSaveName = await FetchWorldFromServerAsync(parts[0], port, playerId, clientSavesDir, jsonStdout,
+                        (clientSaveName, downloadedWorldRequestId) = await FetchWorldFromServerAsync(parts[0], port, playerId, clientSavesDir, jsonStdout,
                             phase => clientState?.Transition(phase), shutdown.Token, wire);
                     }
 
                     await ownedClientHost.LoadSaveAsync(clientSaveName!, shutdown.Token);
                 }
-                hostStartTransaction.Complete(succeeded: true);
                 Log(jsonStdout, "client_ts3_session_ready", new { });
                 telemetry.AddBreadcrumb("client.host.ready");
 
@@ -522,6 +564,16 @@ internal static class Program
                     await clientAdminListener.StartAsync(shutdown.Token);
                     Log(jsonStdout, "client_bridgectl_listening", new { endpoint = clientAdminListener.BoundEndpoint });
                 }
+
+                if (checkpointGateDirectory != null)
+                {
+                    int gamePidForGate = ownedClientHost.HostProcessId
+                        ?? throw new InvalidOperationException("Cannot hold the checkpoint without its native game PID.");
+                    clientState?.Transition("checkpoint-join-held", checkpointGateDirectory);
+                    await ClientCheckpointJoinGate.WaitAsync(checkpointGateDirectory, clientSaveName!, downloadedWorldRequestId,
+                        gamePidForGate, checkpointGateTimeoutSeconds ?? 120, shutdown.Token);
+                }
+                hostStartTransaction.Complete(succeeded: true);
 
                 // 2026-07-03: the host PhaseSink fires on host-internal milestones (host-scanning,
                 // host-connected), but the CLIENT's own readiness (save loaded + bridgectl bound +
@@ -3079,11 +3131,11 @@ internal static class Program
 
     /// <summary>
     /// Asks the server for its world (RequestWorld) on a connection of its own and writes the reply's
-    /// WorldFileChunk events into <paramref name="savesDirectory"/>. Returns the save folder to load ("Name.sims3").
+    /// WorldFileChunk events into <paramref name="savesDirectory"/>. Returns the save folder and the local request GUID.
     /// Waits while the server's public listener refuses: the server binds it only once its own save has loaded, and a
     /// client booted alongside the server (quick_loop run --boot --parallel) reaches its menu before that.
     /// </summary>
-    private static async Task<string> FetchWorldFromServerAsync(string host, int port, int playerId, string? savesDirectory, bool jsonStdout,
+    private static async Task<(string Folder, Guid RequestId)> FetchWorldFromServerAsync(string host, int port, int playerId, string? savesDirectory, bool jsonStdout,
         Action<string>? phase, CancellationToken cancellationToken, string wire = "json")
     {
         if (string.IsNullOrWhiteSpace(savesDirectory) || !Directory.Exists(savesDirectory))
@@ -3102,7 +3154,7 @@ internal static class Program
         ClientCommand.RequestWorld request = new(Guid.NewGuid(), playerId);
         byte[] line = Encoding.UTF8.GetBytes((lineWire?.EncodeCommand(request) ?? PublicProtocolCodec.EncodeCommand(request)) + "\n");
         await stream.WriteAsync(line, timeout.Token);
-        Log(jsonStdout, "world_requested", new { savesDirectory });
+        Log(jsonStdout, "world_requested", new { savesDirectory, requestWorldId = request.CommandId, wire, localEndpoint = tcp.Client.LocalEndPoint?.ToString() });
 
         WorldSaveWriter writer = new(savesDirectory);
         while (!writer.IsComplete)
@@ -3119,9 +3171,9 @@ internal static class Program
             }
         }
 
-        Log(jsonStdout, "world_received", new { folder = writer.FolderName, bytes = writer.BytesWritten, seconds = Math.Round(watch.Elapsed.TotalSeconds, 1) });
+        Log(jsonStdout, "world_received", new { folder = writer.FolderName, requestWorldId = request.CommandId, bytes = writer.BytesWritten, seconds = Math.Round(watch.Elapsed.TotalSeconds, 1) });
         phase?.Invoke("world-received");
-        return writer.FolderName!;
+        return (writer.FolderName!, request.CommandId);
     }
 
     /// <summary>

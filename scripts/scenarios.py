@@ -299,8 +299,17 @@ def stop_children() -> None:
             pass
 
 
+SUITE_BRIDGE_TRACE = False
+
+
+def quick_run(*args: str, timeout: int = 900) -> tuple[int, str]:
+    """Pass this suite's trace choice to every quick_loop child, including recovery boots."""
+    trace = ("--bridge-trace",) if SUITE_BRIDGE_TRACE else ()
+    return python("scripts/quick_loop.py", "run", *args, *trace, timeout=timeout)
+
+
 def quick_step(step: str) -> tuple[int, str]:
-    return python("scripts/quick_loop.py", "run", "--step", step)
+    return quick_run("--step", step)
 
 
 STEP_VAR = re.compile(r"\bvar (\w+)=(\S+)")
@@ -624,19 +633,25 @@ STAND_TRIES = 2  # times the gate asks a Sim off its seat, bed or car, waiting f
 TRIP = re.compile(r"(?:vehicle|carnpc|\bcar\b|driv|taxi)", re.IGNORECASE)
 
 
-def probe_reply(endpoint: str, path: str, timeout: int = 90) -> dict[str, str]:
-    """One probe's reply as fields: bridgectl probe prints the probe's own ';'-delimited header one
-    '  key = value' line after 'loaded='; {} when the game does not answer."""
-    _, text = python("scripts/bridgectl.py", "--timeout", str(timeout), "--endpoint", endpoint, "probe", path,
-                     timeout=timeout + 30)
-    lines = text.splitlines()
-    loaded = next((i for i, line in enumerate(lines) if line.lstrip().startswith("loaded=")), None)
-    fields: dict[str, str] = {}
-    for line in (lines[loaded + 1:] if loaded is not None else lines):
-        key, sep, value = line.strip().partition(" = ")
-        if sep:
-            fields[key.strip()] = value.strip()  # bridgectl pads the key to the widest one
-    return fields
+def probe_reply(endpoint: str, path: str, timeout: int = 90, *, process_limit: float | None = None) -> dict[str, str]:
+    """Return the accepted probe's header fields, or {} if the command or native probe failed."""
+    code, text = python("scripts/bridgectl.py", "--json", "--timeout", str(timeout), "--endpoint", endpoint,
+                        "probe", path, timeout=timeout + 30 if process_limit is None else process_limit)
+    if code:
+        return {}
+    # Compilation and blob upload print diagnostics before the single-line JSON reply.
+    line = next((line for line in reversed(text.splitlines()) if line.lstrip().startswith("{")), "")
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        return {}
+    if reply.get("accepted") is not True:
+        return {}
+    probe = reply.get("probe")
+    if not isinstance(probe, dict) or probe.get("error") is not False:
+        return {}
+    fields = probe.get("fields")
+    return fields if isinstance(fields, dict) and all(isinstance(v, str) for v in fields.values()) else {}
 
 
 def active_sim(endpoint: str) -> tuple[str, str]:
@@ -5874,7 +5889,7 @@ def arms(names: list[str], specs: list[str], repeat: int, before: str, after: st
                 env = next((envs[n] for _, n, _ in order[index + 1:] if n != REBOOT), wide)  # the next arm's
                 print(f"== {time.strftime('%H:%M:%S')} planned reboot"
                       + (f", boot env {env_text(env)}" if uses_env else ""), flush=True)
-                code, text = python("scripts/quick_loop.py", "run", "--boot", *boot_clients_args(clients),
+                code, text = quick_run("--boot", *boot_clients_args(clients),
                                     *boot_env_args(env), timeout=1800)
                 print("   " + _tail(text, 2).replace("\n", "\n   "), flush=True)
                 history.clear()
@@ -5899,7 +5914,7 @@ def arms(names: list[str], specs: list[str], repeat: int, before: str, after: st
                 if problem and reboot:
                     print(f"== {problem}: booting again" + (f", boot env {env_text(wanted)}" if uses_env else ""),
                           flush=True)
-                    code, text = python("scripts/quick_loop.py", "run", "--boot", *boot_clients_args(clients),
+                    code, text = quick_run("--boot", *boot_clients_args(clients),
                                         *boot_env_args(wanted), timeout=1800)
                     print("   " + _tail(text, 2).replace("\n", "\n   "), flush=True)
                     history.clear()
@@ -6655,7 +6670,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--boot", action="store_true", help="boot the stack first (quick_loop run --boot)")
     r.add_argument("--mod", action="store_true", help="with --boot: build and install the mod first")
     r.add_argument("--no-fork-ok", action="store_true", help="with --boot: boot although no gameplay fork is installed (quick_loop refuses otherwise)")
-    r.add_argument("--bridge-trace", action="store_true", help="with --boot: stackctl boots with --bridge-trace (quick_loop run --bridge-trace)")
+    r.add_argument("--bridge-trace", action="store_true", help="record bridge frames on this suite's boots and client rejoins")
     r.add_argument("--clients", type=int, choices=(1, 2, 3), default=None,
                    help="with --boot: 2 boots player 2's game too, 3 player 3's as well (quick_loop run --clients); "
                         "default 2 under --client 2")
@@ -6992,6 +7007,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{spec['name']:<22} {spec.get('expect', 'pass').split(':')[0]:<14} {spec.get('summary', '')}")
         return 0
 
+    import quick_loop
+    global SUITE_BRIDGE_TRACE
+    previous = SUITE_BRIDGE_TRACE
+    try:
+        SUITE_BRIDGE_TRACE = a.bridge_trace or bool(quick_loop.trace_flag(restart=not a.boot))
+        return run_suite(a)
+    finally:
+        SUITE_BRIDGE_TRACE = previous
+
+
+def run_suite(a: argparse.Namespace) -> int:
     if a.soak and a.names:  # a soak arm in an arms run gets the scenario arms' names too
         print(f"--soak runs no scenarios: {' '.join(a.names)} not run", flush=True)
     if a.server_env and not a.boot:
@@ -7017,9 +7043,8 @@ def main(argv: list[str] | None = None) -> int:
             print("FORK-MISSING: " + line + "; this run's games have no gameplay fork unless booted "
                   "with one (hook=absent: client picks stay local, two-player scenarios BLOCKED)", file=sys.stderr, flush=True)
     if a.boot:
-        code, text = python("scripts/quick_loop.py", "run", *(["--mod"] if a.mod else []), "--boot",
+        code, text = quick_run(*(["--mod"] if a.mod else []), "--boot",
                             *(["--no-fork-ok"] if a.no_fork_ok else []),
-                            *(["--bridge-trace"] if a.bridge_trace else []),
                             *(["--clients", str(a.clients)] if a.clients else []),
                             *[arg for env in a.server_env for arg in ("--server-env", env)], timeout=1800)
         print(_tail(text, 6))

@@ -159,6 +159,7 @@ Commands:
   stackctl launch-server             detached launch only
   stackctl launch-client            detached launch only
   stackctl launch-client2           detached launch only
+  stackctl release-client2-checkpoint  release one held checkpoint by its receipt token
   stackctl launch-client3           detached launch only
   stackctl launch-client-restart    detached launch only
   stackctl launch-reattach-server   detached launch only
@@ -185,6 +186,7 @@ Exit codes:
   all others: 0=success, 1=failure
 """
 import argparse
+import copy
 import json
 import ntpath
 import os
@@ -197,6 +199,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 # ─── Paths ──────────────────────────────────────────────────────────────────
 
@@ -1667,6 +1670,8 @@ class Args:
     require_client = False
     client_wineprefix = None  # set in main()
     client2_wineprefix = None  # set in main()
+    client2_checkpoint_gate_dir = None
+    client2_checkpoint_gate_timeout_s = 120
     sandboxie_box = DEFAULT_SANDBOXIE_BOX
     sandboxie_box2 = DEFAULT_SANDBOXIE_BOX2
     sandboxie_box3 = DEFAULT_SANDBOXIE_BOX3
@@ -1776,16 +1781,30 @@ def main():
             sp.add_argument("--lines", type=int, default=40, help="number of lines to tail")
 
     # Agent verbs
+    def checkpoint_gate_options(sp):
+        sp.add_argument("--client2-checkpoint-gate-dir", type=Path,
+                        help="hold after client2 loads its downloaded checkpoint (new absolute directory)")
+        sp.add_argument("--client2-checkpoint-gate-timeout-s", type=int, metavar="SECONDS",
+                        help="hold deadline in seconds, 1..600 (default 120)")
+
     for verb in ["boot-full", "boot-server", "boot-client", "boot-client2", "boot-client3",
                  "boot-client-restart", "reattach-server"]:
         sp = sub.add_parser(verb, parents=[global_flags])
         sp.add_argument("--timeout", type=int, default=600, help="poll timeout in seconds")
         sp.add_argument("--interval", type=int, default=0, help="poll interval in seconds")
         sp.add_argument("--require-client", action="store_true")
+        if verb == "boot-client2":
+            checkpoint_gate_options(sp)
 
     for verb in ["launch-full", "launch-server", "launch-client", "launch-client2", "launch-client3",
                  "launch-client-restart", "launch-reattach-server"]:
-        sub.add_parser(verb, parents=[global_flags])
+        sp = sub.add_parser(verb, parents=[global_flags])
+        if verb == "launch-client2":
+            checkpoint_gate_options(sp)
+
+    sp = sub.add_parser("release-client2-checkpoint", help="request release of a held client2 checkpoint")
+    sp.add_argument("--client2-checkpoint-gate-dir", type=Path, required=True)
+    sp.add_argument("--gate-token", required=True, help="exact token from this run's held.json")
 
     sp = sub.add_parser("wait-ready", parents=[global_flags])
     sp.add_argument("--timeout", type=int, default=600, help="poll timeout in seconds")
@@ -1800,6 +1819,8 @@ def main():
         return 0
     if args.verb == "archive":  # files only: no game, no pid sync
         return cmd_archive(args.prune, args.yes)
+    if args.verb == "release-client2-checkpoint":
+        return cmd_release_client2_checkpoint(args.client2_checkpoint_gate_dir, args.gate_token)
 
     # Populate the global Args struct
     plat = Platform()
@@ -1831,6 +1852,12 @@ def main():
     A.json_mode = args.json_mode
     A.client_wineprefix = args.client_wineprefix or plat.client_prefix
     A.client2_wineprefix = args.client2_wineprefix or plat.client2_prefix
+    A.client2_checkpoint_gate_dir = getattr(args, "client2_checkpoint_gate_dir", None)
+    gate_timeout = getattr(args, "client2_checkpoint_gate_timeout_s", None)
+    if gate_timeout is not None:
+        if not A.client2_checkpoint_gate_dir or not 1 <= gate_timeout <= 600:
+            parser.error("--client2-checkpoint-gate-timeout-s requires the gate directory and 1..600 seconds")
+        A.client2_checkpoint_gate_timeout_s = gate_timeout
     A.sandboxie_box = args.sandboxie_box
     A.sandboxie_box2 = args.sandboxie_box2
     A.sandboxie_box3 = args.sandboxie_box3
@@ -1849,6 +1876,22 @@ def main():
     A.log_client2_only = getattr(args, "client2", False) if args.verb == "logs" else False
     A.log_client3_only = getattr(args, "client3", False) if args.verb == "logs" else False
     A.log_lines = getattr(args, "lines", 40)
+    gate = A.client2_checkpoint_gate_dir
+    if gate:
+        if not gate.is_absolute() or ".." in gate.parts or os.path.lexists(gate) or not gate.parent.is_dir():
+            parser.error("checkpoint gate requires a new absolute directory path with an existing parent")
+        attach_pid = os.environ.get("SIMSONLINE_CLIENT_ATTACH_PID", "")
+        if attach_pid.isdecimal() and int(attach_pid) > 0:
+            parser.error("checkpoint gate requires a cold client2 launch")
+        if A.build:
+            parser.error("prebuild the checkpoint-capable client before starting a gated launch")
+        client_args = _build_client_args(A, 2, CLIENT2_BRIDGECTL, A.client2_wineprefix)
+        if "--client-world-from-server" not in client_args:
+            parser.error("checkpoint gate requires SIMSONLINE_WORLD_FROM_SERVER=1 and a client2 Saves directory")
+        try:
+            require_checkpoint_gate_controller(client_args)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     if args.no_fork_ok:
         os.environ["SIMSONLINE_NO_FORK_OK"] = "1"
 
@@ -2549,6 +2592,10 @@ def _build_client_args(args, player_id=1, bridgectl=CLIENT_BRIDGECTL, wineprefix
         cmd_args += ["--claim-sim", str(args.claim_sim)]
     elif player_id > 1 and getattr(args, f"claim_sim{player_id}", 0):
         cmd_args += ["--claim-sim", str(getattr(args, f"claim_sim{player_id}"))]
+    if player_id == 2 and getattr(args, "client2_checkpoint_gate_dir", None):
+        cmd_args += ["--client2-checkpoint-gate-dir", str(args.client2_checkpoint_gate_dir)]
+        if args.client2_checkpoint_gate_timeout_s != 120:
+            cmd_args += ["--client2-checkpoint-gate-timeout-s", str(args.client2_checkpoint_gate_timeout_s)]
     cmd_args += ["--client-save", args.save,
         "--client-host-timeout", str(args.host_timeout),
         "--client-bridgectl-listen", bridgectl,
@@ -2561,6 +2608,9 @@ def _build_client_args(args, player_id=1, bridgectl=CLIENT_BRIDGECTL, wineprefix
     cmd_args += ["--client-ts3", args.ts3_path]
     if plat.is_linux and wineprefix:
         cmd_args += ["--client-ts3-wineprefix", wineprefix]
+        if (player_id == 2 and getattr(args, "client2_checkpoint_gate_dir", None)
+                and os.environ.get("SIMSONLINE_WORLD_FROM_SERVER") == "1" and os.environ.get("SIMSONLINE_CLIENT_SAVES_DIR")):
+            cmd_args += ["--client-world-from-server", "--client-saves-dir", os.environ["SIMSONLINE_CLIENT_SAVES_DIR"]]
     else:
         box = client_box(args, player_id)
         if box:
@@ -2716,6 +2766,8 @@ def launch_client(args, player_id=1, skip_orphan_kill=False):
     # its bridgectl isn't accepting, it's a zombie — kill it before launching.
     stop_zombie_client_controller(plat, player_id)
     if test_listener(bridgectl):
+        if player_id == 2 and getattr(args, "client2_checkpoint_gate_dir", None):
+            raise SystemExit("checkpoint gate requires a fresh client2 launch; its bridge is already listening")
         cprint(f"{files['role']} already running")
         return
     warn_client_env(player_id)
@@ -3215,6 +3267,81 @@ def minimize_server_ts3():
 
 # ─── Wave 3: Agent Verbs + JSON Output ───────────────────────────────────────
 
+def require_checkpoint_gate_controller(client_args):
+    """An older controller ignores unknown switches and would join without holding."""
+    dll = (Path(REPO) / "SimsOnline.Client/bin/Debug/net8.0/SimsOnline.Client.dll"
+           if client_args[0] == "dotnet" else Path(client_args[0]).with_name("SimsOnline.Client.dll"))
+    if "checkpoint-join-held".encode("utf-16-le") not in dll.read_bytes():
+        raise ValueError(f"client lacks checkpoint hold support: rebuild or refresh the selected slot ({dll})")
+
+
+def read_checkpoint_hold(directory):
+    held = json.loads((directory / "held.json").read_text(encoding="utf-8"))
+    if (not isinstance(held, dict) or held.get("playerId") != 2
+            or not re.fullmatch("[0-9a-f]{32}", str(held.get("token")))
+            or any(type(held.get(key)) is not int or held[key] <= 0 for key in ("pid", "gamePid"))
+            or not isinstance(held.get("checkpoint"), str) or not held["checkpoint"].strip()
+            or type(held.get("timeoutSeconds")) is not int or not 1 <= held["timeoutSeconds"] <= 600):
+        raise ValueError("invalid client2 held.json")
+    if not UUID(str(held.get("requestWorldId"))).int:
+        raise ValueError("invalid checkpoint requestWorldId")
+    return held
+
+
+def cmd_release_client2_checkpoint(directory, token):
+    """Publish only the exact receipt's single-use marker. The client records the outcome."""
+    try:
+        if not directory.is_absolute() or ".." in directory.parts or not re.fullmatch("[0-9a-f]{32}", token):
+            raise ValueError("an absolute gate path and a 32-character lowercase hexadecimal token are required")
+        held = read_checkpoint_hold(directory)
+        if held["token"] != token:
+            raise ValueError("token does not match held.json")
+        if os.path.lexists(directory / "outcome.json"):
+            raise ValueError("the hold already finished; see outcome.json")
+        # .NET emits up to seven fractional digits. Python 3.10 accepts exactly three or six.
+        stamp = re.sub(r"\.(\d{1,7})(?=[+-])", lambda m: "." + m[1][:6].ljust(6, "0"),
+                       str(held.get("heldAtUtc")).replace("Z", "+00:00"))
+        held_at = datetime.fromisoformat(stamp)
+        if held_at.utcoffset() is None:
+            raise ValueError("missing timezone in heldAtUtc")
+        age = (datetime.now(timezone.utc) - held_at).total_seconds()
+        if age < 0 or age >= held["timeoutSeconds"]:
+            raise ValueError("hold is outside its release window")
+        if not _pid_alive(held["pid"]):
+            raise ValueError("the controller that published held.json has exited")
+        if not _pid_alive(held["gamePid"]):
+            raise ValueError("the native game recorded in held.json has exited")
+        (directory / ("release-" + token)).touch(exist_ok=False)
+    except (ValueError, OSError, OverflowError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    print(json.dumps({"ok": True, "releaseRequested": token, "pid": held["pid"]}))
+    return 0
+
+
+def wait_client2_checkpoint_release(directory, deadline, process):
+    """Gate boot readiness on the controller's correlated, atomic receipts for both transports."""
+    while time.monotonic() < deadline:
+        try:
+            outcome = json.loads((directory / "outcome.json").read_text(encoding="utf-8"))
+            held = read_checkpoint_hold(directory)
+            if (not isinstance(outcome, dict) or outcome.get("token") != held["token"]
+                    or outcome.get("outcome") != "released"):
+                raise ValueError(f"client2 checkpoint hold did not release: {outcome}")
+            return 0
+        except FileNotFoundError:
+            pass  # The cold boot may still be fetching/loading its save or waiting for release.
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 2
+        if process is not None and process.poll() is not None:
+            print(json.dumps({"ok": False, "error": "client2 exited before checkpoint release"}))
+            return 2
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    print(json.dumps({"ok": False, "error": "no released client2 checkpoint receipt within the boot timeout"}))
+    return 1
+
+
 def cmd_launch(verb, args, plat):
     """Detached launch only — returns immediately with pid + log info."""
     # Map launch-* verbs to their operator-verb equivalents (all --detached)
@@ -3339,6 +3466,14 @@ def cmd_boot(verb, args, plat):
     boot_files = client_files(int(verb[-1]) if verb in ("boot-client2", "boot-client3") else 1)
     args.require_client = require_client or args.require_client
 
+    if verb == "boot-client2" and getattr(args, "client2_checkpoint_gate_dir", None):
+        deadline = time.monotonic() + args.timeout
+        result = wait_client2_checkpoint_release(args.client2_checkpoint_gate_dir, deadline,
+                                                 _launch_procs.get("client2"))
+        if result:
+            return result
+        args = copy.copy(args)
+        args.timeout = max(0, deadline - time.monotonic())
     if _front_door_enabled(args):
         return _wait_front_door_ready(args, boot_files["bridgectl"])
     # Wait for server first (it must be ready before client matters)

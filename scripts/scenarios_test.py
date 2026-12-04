@@ -2594,6 +2594,36 @@ class ArmsViews(unittest.TestCase):
 
 
 class Probes(unittest.TestCase):
+    def test_reply_reads_only_native_header_fields_including_empty_values(self) -> None:
+        import bridgectl
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            print("probe: upload complete")
+            bridgectl.render({"ok": True, "accepted": True,
+                              "report": "loaded=Test;asm=A;type=T;run=ok=false;workers=;err=a = b\n  workers = fake"},
+                             as_json=True)
+            print("trailing diagnostic")
+        with mock.patch.object(sc, "python", return_value=(0, stdout.getvalue())) as child:
+            self.assertEqual(sc.probe_reply("host:1234", "fixture.cs", timeout=7, process_limit=8),
+                             {"ok": "false", "workers": "", "err": "a = b"})
+        child.assert_called_once_with("scripts/bridgectl.py", "--json", "--timeout", "7", "--endpoint", "host:1234",
+                                      "probe", "fixture.cs", timeout=8)
+
+    def test_reply_rejects_failed_child_refusal_and_incomplete_envelopes(self) -> None:
+        probe = {"fields": {"workers": "wrong"}, "error": False}
+        good = {"accepted": True, "probe": probe}
+        for code, text in (
+            (1, json.dumps(good)),
+            (0, json.dumps({"accepted": False, "probe": probe})),
+            (0, json.dumps({"accepted": True, "probe": {**probe, "error": True}})),
+            (0, json.dumps({"accepted": True, "probe": {"raw": "bad payload"}})),
+            (0, json.dumps({"accepted": True, "probe": {"error": False, "fields": {"workers": []}}})),
+            (0, "workers = guessed\n{unfinished response"),
+            (0, ""),
+        ):
+            with self.subTest(code=code, text=text), mock.patch.object(sc, "python", return_value=(code, text)):
+                self.assertEqual(sc.probe_reply("host:1234", "fixture.cs"), {})
+
     @unittest.skipIf(crash_catch is None, 'internal crash_catch/gc_watch excluded in mirror')
     def test_probe_failures_never_stop_a_run(self) -> None:
         with mock.patch.object(crash_catch, "debugger_kinds", side_effect=OSError("no access")):
@@ -3940,11 +3970,7 @@ class ResetGate(unittest.TestCase):
 
     @staticmethod
     def probe(fields: dict[str, str]) -> str:
-        """bridgectl's print of a probe reply: a loaded= line, then one 'key = value' line per field, the keys padded to
-        the widest one."""
-        width = max(len(key) for key in fields)
-        return "loaded=Probe  type=SimsOnline.Scratch.Probe\n" + "".join(
-            f"  {key.ljust(width)} = {value}\n" for key, value in fields.items())
+        return json.dumps({"accepted": True, "probe": {"error": False, "fields": fields}})
 
     @classmethod
     def conversations(cls, held: dict[str, str]) -> str:
@@ -4857,6 +4883,70 @@ class BridgeTraceForward(unittest.TestCase):
     def test_run_boot_forwards_bridge_trace_only_when_given(self) -> None:
         self.assertNotIn("--bridge-trace", self.boot_argv())
         self.assertIn("--bridge-trace", self.boot_argv("--bridge-trace"))
+
+    def test_trace_reaches_both_rejoin_processes_after_the_boot_process_exits(self) -> None:
+        # Run the real scenario runner, quick_step subprocesses, quick_loop parser and C2 argv builder.
+        # Substitute only the game operations. Each child writes the final stackctl arguments it would launch.
+        scripts = Path(__file__).resolve().parent
+        shim = f"""import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {str(scripts)!r})
+import quick_loop as q
+q.ROOT = Path.cwd()
+q.RUN = Path(os.environ["SIMSONLINE_RUN_DIR"])
+q.BOOT_TIMES = q.RUN / "boot-times.jsonl"
+q.stack_claim.CLAIM = q.RUN / "stack-claim.txt"
+def record(argv):
+    with (q.RUN / "launches.jsonl").open("a", encoding="utf-8") as output:
+        print(json.dumps([os.getpid(), argv]), file=output)
+def capture(cmd, **kwargs):
+    assert cmd[1] == "scripts/stackctl.py" and cmd[2] in ("client2-down", "boot-client2"), cmd
+    if cmd[2] == "boot-client2":
+        record(cmd[2:])
+    return ""
+q.run = capture
+q.boot = lambda *a, **kw: record(q.server_boot_args()[1:])
+q.fork_guard = q.test_setup = q.household_check = lambda *a, **kw: None
+q.wait_claim = q.dismiss_startup_dialogs = q.stack_claim.warning = lambda *a, **kw: None
+q.sim_ref = lambda sims, sim: "123"
+q.main()
+"""
+        for boot, trace, inherited in ((True, True, False), (False, True, False),
+                                       (False, False, True), (True, False, False)):
+            with self.subTest(boot=boot, trace=trace, inherited=inherited), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "scripts").mkdir()
+                (root / "scripts/quick_loop.py").write_text(shim, encoding="utf-8")
+
+                def at_health_check():
+                    ok, report = _ENSURE_PLAYER("2", "Pablo")
+                    self.assertTrue(ok, report)
+                    return "fixture complete"
+
+                with (
+                    mock.patch.dict(os.environ, {"SIMSONLINE_RUN_DIR": d}),
+                    mock.patch.object(sc, "ROOT", root),
+                    mock.patch.object(sc, "python", _PYTHON),
+                    mock.patch.object(sc, "load", return_value=[]),
+                    mock.patch.object(sc, "active_sim", side_effect=[("Wrong", ""), ("Wrong", ""), ("Pablo", "")]),
+                    mock.patch.object(sc, "ensure_player_claim", side_effect=[(False, "claim mismatch"), (True, "ok")]),
+                    mock.patch.object(sc, "health", side_effect=at_health_check),
+                    mock.patch.object(quick_loop, "active_boot_trace", return_value=inherited),
+                    mock.patch("stack_claim.warning", return_value=None),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    os.environ.pop("SIMSONLINE_BRIDGE_TRACE", None)
+                    argv = ["run", *(["--boot", "--clients", "1"] if boot else []),
+                            *(["--bridge-trace"] if trace else [])]
+                    self.assertEqual(sc.main(argv), 6)  # stop after the fixture's health check
+
+                launches = [json.loads(line) for line in (root / "launches.jsonl").read_text().splitlines()]
+                expected = (["boot-server"] if boot else []) + ["boot-client2", "boot-client2"]
+                self.assertEqual([args[0] for _, args in launches], expected)
+                self.assertEqual(len({pid for pid, _ in launches}), len(launches))
+                self.assertNotIn(os.getpid(), [pid for pid, _ in launches])
+                for _, args in launches:
+                    self.assertEqual("--bridge-trace" in args, trace or inherited, args)
 
 
 class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):

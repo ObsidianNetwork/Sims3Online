@@ -384,7 +384,7 @@ def install_mod() -> None:
     say("mod: installed in every profile")
 
 
-RUN = ROOT / ".omo" / "run"
+RUN = Path(os.environ.get("SIMSONLINE_RUN_DIR") or ROOT / ".omo" / "run")
 BOOT_TIMES = RUN / "boot-times.jsonl"
 # build_slot.py install: the controllers run that slot's binaries; where stackctl reads it (its RUN_DIR)
 SLOT_POINTER = Path(os.environ.get("SIMSONLINE_RUN_DIR") or RUN) / "build-slot.json"
@@ -489,6 +489,8 @@ def record_boot(mode: str, marks: dict[str, str], path: Path | None = None, serv
     entry = {"mode": mode, "when": marks.get("server_launch"), "server_env": dict(server_env or {}),
              "client_env": dict(client_env or {}), "quick_loop": marks,
              "server": read_state(RUN / "server.state.json"), "client": read_state(RUN / "client.state.json")}
+    entry["bridge_trace"] = bool(trace_flag())
+    entry["trace_claim"] = trace_claim() if entry["bridge_trace"] and not failed else None
     if failed:
         entry["failed"] = failed
     if load is not None:
@@ -705,10 +707,47 @@ SERVER_BOOT = ["scripts/stackctl.py", "boot-server", "--save", BOOT_SAVE, "--ski
 BRIDGE_TRACE = False  # run/fork-cycle --bridge-trace (or SIMSONLINE_BRIDGE_TRACE=1): stackctl's bridge record, .omo/run/server-bridge.log
 
 
-def trace_flag() -> list[str]:
+def trace_claim() -> list[str] | None:
+    """Identify the current acquisition, so a later session cannot inherit a traced boot."""
+    claim = stack_claim.current()
+    if not claim or stack_claim.own_session() != claim[0] or stack_claim.ended():
+        return None
+    age = time.time() - claim[1].timestamp()
+    return [claim[0], claim[1].isoformat()] if 0 <= age <= stack_claim.STALE_HOURS * 3600 else None
+
+
+def active_boot_trace() -> bool:
+    """Recover trace intent only from the last successful boot of this exact live server and claim."""
+    owner = trace_claim()
+    if not owner:
+        return False
+    try:
+        with BOOT_TIMES.open(encoding="utf-8") as stream:
+            last = ""
+            for line in stream:
+                last = line
+        boot = json.loads(last)
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(boot, dict) or boot.get("bridge_trace") is not True or boot.get("failed")
+            or boot.get("trace_claim") != owner):
+        return False
+    current = read_state(RUN / "server.state.json")
+    previous = boot.get("server")
+    if not isinstance(current, dict) or not isinstance(previous, dict):
+        return False
+    pid, game, started = (current.get(key) for key in ("pid", "gamePid", "startedUtc"))
+    return (type(pid) is int and pid > 0 and type(game) is int and game > 0 and isinstance(started, str)
+            and bool(started) and (pid, game, started) == (previous.get("pid"), previous.get("gamePid"), previous.get("startedUtc"))
+            and pid_alive(pid) and pid_alive(game))
+
+
+def trace_flag(restart: bool = False) -> list[str]:
     """stackctl's --bridge-trace, appended after the verb's own arguments: its shared flags are parents of each
     subparser, so they parse only after the verb. Nothing unless asked for."""
-    return ["--bridge-trace"] if BRIDGE_TRACE or os.environ.get("SIMSONLINE_BRIDGE_TRACE") == "1" else []
+    setting = os.environ.get("SIMSONLINE_BRIDGE_TRACE")
+    enabled = BRIDGE_TRACE or (setting == "1" if setting is not None else restart and active_boot_trace())
+    return ["--bridge-trace"] if enabled else []
 
 
 def server_boot_args() -> list[str]:
@@ -776,7 +815,7 @@ def hide_client_windows() -> int:
 
 def client_boot_args(restart: bool) -> list[str]:
     return ["scripts/stackctl.py", "boot-client-restart" if restart else "boot-client", "--sandboxie-box", CLIENT_BOX,
-            "--save", "W2ClientCheck.sims3", "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag()]
+            "--save", "W2ClientCheck.sims3", "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag(restart)]
 
 
 def server_in_world() -> bool:
@@ -1056,7 +1095,7 @@ def boot_client2(client_env: dict[str, str], restart: bool, sim: str = "", playe
         say(f"client {player}: booting in {box_name} on {sim}")
     claimed_before = time.time()
     run([sys.executable, "scripts/stackctl.py", f"boot-{role}", f"--sandboxie-box{player}", box_name,
-         f"--claim-sim{player}", claim, "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag()],
+         f"--claim-sim{player}", claim, "--skip-mod-sync", "--timeout", "900", "--json", *trace_flag(restart)],
         env=stack_env({**CLIENT_ENV, **client_env}, CLIENT_UNSET))
 
     def check() -> None:
@@ -1114,7 +1153,7 @@ def rejoin_warm() -> None:
     claimed_before = time.time()
     env = stack_env({**CLIENT_ENV, "SIMSONLINE_CLIENT_ATTACH_PID": pid}, CLIENT_UNSET)
     run([sys.executable, "scripts/stackctl.py", "client", "--sandboxie-box", CLIENT_BOX, "--save", "W2ClientCheck.sims3", "--skip-mod-sync",
-         "--host-timeout", "120", "--json", *trace_flag()], env=env)
+         "--host-timeout", "120", "--json", *trace_flag(restart=True)], env=env)
     log = ROOT / ".omo/run/client.log"
     for _ in range(80):
         if log.exists() and log.stat().st_mtime >= claimed_before and '"$type":"sim_claimed"' in log.read_text(encoding="utf-8", errors="replace"):
@@ -1722,8 +1761,8 @@ def fork_restore(attempt: str) -> None:
     say(f"fork {attempt} restored (receipt: {json.loads((folder / 'deployment.json').read_text(encoding='utf-8-sig')).get('status')})")
 
 
-BRIDGE_TRACE_HELP = ("with --boot: boot stackctl with --bridge-trace (the controller's bridge record to "
-                     ".omo/run/server-bridge.log); also SIMSONLINE_BRIDGE_TRACE=1")
+BRIDGE_TRACE_HELP = ("record bridge frames for each launched controller, including client rejoins; "
+                     "SIMSONLINE_BRIDGE_TRACE=1 also enables capture")
 
 
 def main() -> None:
@@ -1769,9 +1808,8 @@ def main() -> None:
                    help="with --boot --clients 3: the Sim player 3's game claims (Client4Box, bridge 34032; ); "
                         "default Gunther (the Goths)")
     args = parser.parse_args()
-    if getattr(args, "bridge_trace", False):
-        global BRIDGE_TRACE
-        BRIDGE_TRACE = True
+    global BRIDGE_TRACE
+    BRIDGE_TRACE = getattr(args, "bridge_trace", False)
     if getattr(args, "clients", None) is not None and not args.boot:
         raise SystemExit("--clients is a boot option: use it with --boot")
     if getattr(args, "no_gc_watch", False):

@@ -53,7 +53,7 @@ production projects use.
 | Public protocol and JSON compatibility | `PublicLineCodecTests.cs`, `ProtocolHardeningTests.cs`, `WireJsonPinningTests.cs`, `ClientWireLineTests.cs` |
 | Client receive and mirror coordinator | `ClientReceiveDrainTests.cs`, `CoordinatorTimerTests.cs`, `OrderCompletionReassert` cases in `Program.cs` |
 | Host bridge send/shutdown and response handling | `HostBridgeShutdownTests.cs`, `BridgeParityTests.cs`, `JoinTraceTests.cs` |
-| Session, join, permissions and claims | `JoinCapabilityTests.cs`, `JoinWorldReuseTests.cs`, `LeaveConversationTests.cs`, session cases in `Program.cs` |
+| Session, join, permissions and claims | `JoinCapabilityTests.cs`, `ClientCheckpointJoinGateTests.cs`, `JoinWorldReuseTests.cs`, `LeaveConversationTests.cs`, session cases in `Program.cs` |
 | Save/checkpoint/recovery | `CheckpointSaveTests.cs`, `LastGoodSaveTests.cs` |
 | Presentation, join settling and state repair | `JoinSettlePlanTests.cs`, `IdleRepairPlanTests.cs`, `SelectionGuardTests.cs`, presentation cases in `Program.cs` |
 | Interaction and server-host policy | `OnScreenWalkTests.cs`, `RepairEntryGateTests.cs`, `RepairLabelTests.cs`, `SwallowedErrorTests.cs`, interaction cases in `Program.cs` |
@@ -92,7 +92,7 @@ before using the aggregate. These representative current `*_test.py` modules und
 | Build and developer command helpers | `build_slot_test.py`, `dev_test.py`, `dotnet_warnings_test.py`, `fork_builder_test.py`, `install_nointro_test.py`, `mod_catch_test.py`, `mod_sources_test.py`, `monohost_test.py`, `reference_assembly_test.py`, `refpack_test.py` |
 | Bridge, sidecar, and transport | `bridgectl_test.py`, `bridge_record_replies_test.py`, `sidecar_test.py`, `simlink_offline_gates_test.py` |
 | Documentation and source paths | `check_docs_test.py`, `doc_paths_test.py`, `doc_refs.py` (helper), `scenarios_test.py` |
-| Client input and integration probes | `client_pick_test.py`, `compare_client_test.py`, `probe_check_test.py`, `probe_social_session_test.py`, `join_fingerprint_test.py`, `join_race_watch_test.py`, `simctl_test.py`, `tester_kit_test.py` |
+| Client input and integration probes | `client_pick_test.py`, `compare_client_test.py`, `probe_check_test.py`, `stackctl_checkpoint_gate_test.py`, `join_fingerprint_test.py`, `join_race_watch_test.py`, `simctl_test.py`, `tester_kit_test.py` |
 | State, saves, and DBPF tooling | `dbpf_grep_test.py`, `dbpf_layout_test.py`, `household_read_test.py`, `inventory_diff_test.py`, `object_diff_test.py`, `persist_cycle_test.py`, `saves_test.py` |
 | Diagnostics, logs, and process helpers | `boot_profile_test.py`, `crash_catch_test.py`, `crash_ledger_test.py`, `diag_state_readers_test.py`, `diag_state_test.py`, `machine_load_test.py`, `proc_timeline_test.py`, `pump_ms_test.py`, `run_watchdog_test.py`, `stream_gaps_test.py`, `stream_kinds_test.py` |
 | Mod/runtime and presentation tooling | `gen_boundary_recorder_test.py`, `idle_repair_probe_test.py`, `menu_diff_test.py`, `motion_track_test.py`, `motion_watch_test.py`, `presentation_compare_test.py`, `route_continuity_test.py`, `tune_test.py` |

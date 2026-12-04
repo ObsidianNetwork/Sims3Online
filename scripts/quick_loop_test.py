@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -901,6 +902,109 @@ class FakeProc:
         return self.code
 
 
+class RejoinTraceReceipt(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.run_dir = Path(scratch.name)
+        self.history = self.run_dir / "boot-times.jsonl"
+        self.claim = self.run_dir / "stack-claim.txt"
+        self.since = datetime.now().replace(microsecond=0)
+        self.server = {"role": "server", "phase": "ready", "pid": 701, "gamePid": 702,
+                       "startedUtc": "2026-12-01T03:04:05.123Z"}
+        self.state = self.run_dir / "server.state.json"
+        self.state.write_text(json.dumps(self.server), encoding="utf-8")
+        self.claim.write_text(ql.stack_claim.format_line("holder", self.since, "trace test") + "\n", encoding="utf-8")
+        self.row = {"server": self.server, "bridge_trace": True, "trace_claim": ["holder", self.since.isoformat()]}
+        self.rows(self.row)
+        for patch in (mock.patch.object(ql, "RUN", self.run_dir), mock.patch.object(ql, "BOOT_TIMES", self.history),
+                      mock.patch.object(ql.stack_claim, "CLAIM", self.claim), mock.patch.object(ql, "BRIDGE_TRACE", False),
+                      mock.patch.object(ql, "pid_alive", side_effect=lambda pid: pid in (701, 702)),
+                      mock.patch.dict(os.environ, {"SIMSONLINE_SESSION": "holder", "SIMSONLINE_RUN_DIR": str(self.run_dir)})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("SIMSONLINE_BRIDGE_TRACE", None)
+        os.environ.pop("OMO_SIMSONLINE_SESSION", None)
+
+    def rows(self, *items: dict) -> None:
+        self.history.write_text("".join(json.dumps(item) + "\n" for item in items), encoding="utf-8")
+
+    def test_rejoin_can_recover_a_traced_preboot_but_fresh_boot_stays_off(self) -> None:
+        self.assertTrue(ql.active_boot_trace())
+        self.assertIn("--bridge-trace", ql.client_boot_args(True))
+        self.assertNotIn("--bridge-trace", ql.server_boot_args())
+        self.assertNotIn("--bridge-trace", ql.client_boot_args(False))
+
+    def test_explicit_trace_switches_take_precedence_over_the_receipt(self) -> None:
+        with mock.patch.dict(os.environ, {"SIMSONLINE_BRIDGE_TRACE": "0"}):
+            self.assertNotIn("--bridge-trace", ql.client_boot_args(True))
+            with mock.patch.object(ql, "BRIDGE_TRACE", True):
+                self.assertIn("--bridge-trace", ql.client_boot_args(True))
+        self.rows(dict(self.row, bridge_trace=False))
+        with mock.patch.dict(os.environ, {"SIMSONLINE_BRIDGE_TRACE": "1"}):
+            self.assertIn("--bridge-trace", ql.client_boot_args(True))
+
+    def test_later_client_rejoins_and_a_warm_reattach_keep_the_standalone_preboot_trace(self) -> None:
+        with (mock.patch.object(ql, "say"), mock.patch.object(ql, "wait_claim"),
+              mock.patch.object(ql, "sim_ref", return_value="123"), mock.patch.object(ql.stack_claim, "warning"),
+              mock.patch.object(ql, "dismiss_startup_dialogs"), mock.patch.object(ql, "run", return_value="") as run):
+            for player in ("2", "2", "3"):
+                ql.boot_client2_restart("Test Sim", player)
+            ql.boot_client2({}, restart=False, sim="Test Sim", player="3")
+        boots = [call.args[0] for call in run.call_args_list if call.args[0][2].startswith("boot-client")]
+        self.assertEqual([(cmd[2], "--bridge-trace" in cmd) for cmd in boots],
+                         [("boot-client2", True), ("boot-client2", True), ("boot-client3", True), ("boot-client3", False)])
+        games = {"client": {"pid": 58848, "source": "client.state.json gamePid", "refused": []}}
+        warm = RejoinWarm.rejoin(self, games)
+        attach = [cmd for cmd, _env in warm if "client" in cmd and "scripts/stackctl.py" in cmd]
+        self.assertEqual(len(attach), 1)
+        self.assertIn("--bridge-trace", attach[0])
+
+    def test_boot_writer_records_explicit_trace_and_claim_identity(self) -> None:
+        with mock.patch.object(ql, "say"), mock.patch.object(ql, "BRIDGE_TRACE", True):
+            ql.record_boot("parallel", {"server_launch": self.server["startedUtc"]}, self.history)
+        receipt = json.loads(self.history.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertIs(receipt["bridge_trace"], True)
+        self.assertEqual(receipt["trace_claim"], self.row["trace_claim"])
+        self.assertTrue(ql.active_boot_trace())
+
+    def test_latest_attempt_is_authoritative_even_when_it_lacks_trace_evidence(self) -> None:
+        for latest in (dict(self.row, bridge_trace=False), dict(self.row, failed="startup failed"),
+                       {"server": self.server}, dict(self.row, bridge_trace="true")):
+            with self.subTest(latest=latest):
+                self.rows(self.row, latest)
+                self.assertFalse(ql.active_boot_trace())
+        self.rows(self.row)
+        with self.history.open("a", encoding="utf-8") as stream:
+            stream.write('{"server":')
+        self.assertFalse(ql.active_boot_trace())
+
+    def test_changed_or_dead_server_cannot_lend_its_previous_boot_trace(self) -> None:
+        for field, value in (("pid", 703), ("gamePid", 704), ("startedUtc", "2026-12-01T03:04:06.123Z")):
+            with self.subTest(field=field):
+                self.state.write_text(json.dumps(dict(self.server, **{field: value})), encoding="utf-8")
+                self.assertFalse(ql.active_boot_trace())
+        self.state.write_text(json.dumps(self.server), encoding="utf-8")
+        for dead_pid in (701, 702):
+            with self.subTest(dead_pid=dead_pid), mock.patch.object(ql, "pid_alive", side_effect=lambda pid: pid != dead_pid):
+                self.assertFalse(ql.active_boot_trace())
+
+    def test_released_reacquired_ended_and_other_sessions_do_not_inherit(self) -> None:
+        with mock.patch.dict(os.environ, {"SIMSONLINE_SESSION": "other"}):
+            self.assertFalse(ql.active_boot_trace())
+        self.assertTrue(ql.stack_claim.mark_ended("holder", path=self.claim))
+        self.assertFalse(ql.active_boot_trace())
+        self.claim.write_text(ql.stack_claim.format_line("holder", self.since + timedelta(seconds=1), "again") + "\n",
+                              encoding="utf-8")
+        self.assertFalse(ql.active_boot_trace())
+        self.claim.unlink()
+        self.assertFalse(ql.active_boot_trace())
+        stale = self.since - timedelta(hours=ql.stack_claim.STALE_HOURS + 1)
+        self.claim.write_text(ql.stack_claim.format_line("holder", stale, "old claim") + "\n", encoding="utf-8")
+        self.rows(dict(self.row, trace_claim=["holder", stale.isoformat()]))
+        self.assertFalse(ql.active_boot_trace())
+
+
 class BridgeTrace(unittest.TestCase):
     """--bridge-trace: stackctl's shared flags are parents of each verb's subparser, so they parse only after the verb.
     Every launch's argv goes through stackctl's real parser (its main(), stopped at parse_args)."""
@@ -909,6 +1013,10 @@ class BridgeTrace(unittest.TestCase):
         self.env = mock.patch.dict(os.environ)
         self.env.start()
         os.environ.pop("SIMSONLINE_BRIDGE_TRACE", None)
+        # These parser checks exercise explicit flags, independently of the checkout's active claim and boot history.
+        history = mock.patch.object(ql, "active_boot_trace", return_value=False)
+        history.start()
+        self.addCleanup(history.stop)
 
     def tearDown(self) -> None:
         self.env.stop()

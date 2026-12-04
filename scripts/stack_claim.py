@@ -3,8 +3,8 @@
 Several sessions can work at once (a decompile job, a test series, a debugger on one game), but there is one pair of
 games. A session that boots, restarts, drives or attaches to the games first takes the claim; the others read it and
 wait. The claim is the file .omo/run/stack-claim.txt in the main checkout (every worktree of the repo reads the same
-one), one line `<session> <ISO time> <purpose>` (the convention the handoffs already use, so a hand-written line counts
-too). Nothing is locked: quick_loop's boots and
+one). Its first line is `<session> <ISO time> <purpose>` (so a hand-written line counts too). A new claim adds
+`worktree <absolute checkout path>` for tools that need that holder's run files. Nothing is locked: quick_loop's boots and
 scenarios.py runs print a warning when another session holds it, and a claim older than STALE_HOURS is reported as
 stale (its session probably ended without releasing it).
 
@@ -25,7 +25,7 @@ is someone else's. `stackctl status`
 leaves the bridge alone (listeners only) while another session holds it, and it and the session brief name the holder
 (holder(): a quiet window as one, and the line behind the claim) and this session's id; the holder's own brief shows
 who waits behind it (waiting()). The SessionEnd hook (scripts/hooks/session_end.py) takes an ending session out of
-the line and, when it still holds the claim, adds a second line `ended <ISO time> <reason>` (mark_ended) that
+the line and, when it still holds the claim, replaces the worktree line with `ended <ISO time> <reason>` (mark_ended) that
 holder(), status and the quiet-window refusal repeat, so the others know a `release --force` is safe once its games
 are idle; the claim itself stays (a series may still be running, and a resumed session keeps its id).
 
@@ -68,10 +68,13 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+WORKTREE = Path(__file__).resolve().parents[1]
+
+
 def main_checkout() -> Path:
     """The repo's main checkout (the parent of git's common directory), the same from every worktree; this checkout
     when git cannot say."""
-    here = Path(__file__).resolve().parent.parent
+    here = WORKTREE
     try:
         common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=here,
                                 capture_output=True, text=True, timeout=10).stdout.strip()
@@ -91,7 +94,7 @@ ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]?\S*$")
 def parse(line: str) -> tuple[str, datetime, str] | None:
     """(session, when, purpose) from a claim line. The session is every word before the first ISO time, so a session
     named with spaces ("Session C: ") needs no quotes; quotes around it are dropped."""
-    words = line.strip().split(" ")
+    words = line.partition("\n")[0].strip().split(" ")
     for i, word in enumerate(words[1:], 1):
         if not ISO_TIME.match(word):
             continue
@@ -106,7 +109,7 @@ def parse(line: str) -> tuple[str, datetime, str] | None:
 
 
 def format_line(session: str, when: datetime, purpose: str) -> str:
-    return f"{session} {when.isoformat(timespec='seconds')} {purpose}".rstrip()
+    return " ".join(f"{session} {when.isoformat(timespec='seconds')} {purpose}".splitlines()).rstrip()
 
 
 def read(path: Path = CLAIM) -> tuple[str, datetime, str] | None:
@@ -373,7 +376,7 @@ def refuse_build(force: bool = False) -> bool:
 def claim_for(session: str, purpose: str, now: datetime) -> None:
     """Write the claim and take session out of the line."""
     CLAIM.parent.mkdir(parents=True, exist_ok=True)
-    CLAIM.write_text(format_line(session, now, purpose) + "\n", encoding="utf-8")
+    CLAIM.write_text(f"{format_line(session, now, purpose)}\nworktree {WORKTREE}\n", encoding="utf-8")
     turn_path().unlink(missing_ok=True)
     queue = read_queue()
     if any(entry[0] == session for entry in queue):

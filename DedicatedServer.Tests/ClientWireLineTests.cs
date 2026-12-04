@@ -218,39 +218,55 @@ internal static partial class Program
     }
 
     [Test("SimsOnlineClient.LineWorldFetchHandshakesAndReassemblesRawBulk")]
-    private static void ClientWireWorldFetch() => ClientWireWorldFetchAsync().GetAwaiter().GetResult();
+    private static void ClientWireWorldFetch() => ClientWireWorldFetchAsync("line").GetAwaiter().GetResult();
 
-    private static async Task ClientWireWorldFetchAsync()
+    [Test("SimsOnlineClient.CheckpointGateCorrelatesJsonWorldRequest")]
+    private static void ClientJsonWorldFetch() => ClientWireWorldFetchAsync("json").GetAwaiter().GetResult();
+
+    private static async Task ClientWireWorldFetchAsync(string wire)
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
         using TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
-        Assembly assembly = Assembly.LoadFrom(Path.Combine(root, "SimsOnline.Client/bin/Debug/net8.0/SimsOnline.Client.dll"));
+        Assembly assembly = Assembly.LoadFrom(Path.Combine(ClientSubprocessDirectory(root), "SimsOnline.Client.dll"));
         MethodInfo method = assembly.GetType("SimsOnline.Client.Program")!.GetMethod("FetchWorldFromServerAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
         string folder = Path.Combine(Path.GetTempPath(), "card57-world-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
         {
-            Task<string> fetch = (Task<string>)method.Invoke(null,
-                ["127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, 74, folder, false, null, deadline.Token, "line"])!;
+            var fetch = (Task<(string Folder, Guid RequestId)>)method.Invoke(null,
+                ["127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, 74, folder, false, null, deadline.Token, wire])!;
             using TcpClient client = await listener.AcceptTcpClientAsync(deadline.Token);
             using NetworkStream stream = client.GetStream();
             using StreamReader reader = new(stream, Encoding.UTF8);
             using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-            string hello = (await reader.ReadLineAsync(deadline.Token))!;
-            Assert(hello.StartsWith("HELLO|2|", StringComparison.Ordinal)
-                && !hello.Contains("resume", StringComparison.Ordinal), "Unjoined world fetch must never send a player credential.");
-            await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(4));
-            PublicLineCodecV1.CommandFrame request = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
-            Assert(request.Verb == "RequestWorld", "World request after welcome.");
-            await writer.WriteLineAsync(PublicLineCodecV1.EncodeAck(new(request.Corr, request.Verb, [])));
             byte[] data = [0, 255, 17, 42];
-            ulong bulk = 0;
-            foreach (string line in PublicLineCodecV1.EncodeEventLines(
-                new ServerEvent.WorldFileChunk("Line.sims3", 0, 1, "world.nhd", 0, data.Length, data), 1, 0, request.Corr, ref bulk))
-                await writer.WriteLineAsync(line);
-            Assert(await fetch.WaitAsync(deadline.Token) == "Line.sims3", "World folder returned.");
+            ServerEvent.WorldFileChunk chunk = new("Line.sims3", 0, 1, "world.nhd", 0, data.Length, data);
+            Guid? requestId = null;
+            if (wire == "line")
+            {
+                string hello = (await reader.ReadLineAsync(deadline.Token))!;
+                Assert(hello.StartsWith("HELLO|2|", StringComparison.Ordinal)
+                    && !hello.Contains("resume", StringComparison.Ordinal), "Unjoined world fetch must never send a player credential.");
+                await writer.WriteLineAsync(PublicLineCodecV1.EncodeWelcome(4));
+                PublicLineCodecV1.CommandFrame request = PublicLineCodecV1.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
+                Assert(request.Verb == "RequestWorld", "World request after welcome.");
+                await writer.WriteLineAsync(PublicLineCodecV1.EncodeAck(new(request.Corr, request.Verb, [])));
+                ulong bulk = 0;
+                foreach (string line in PublicLineCodecV1.EncodeEventLines(chunk, 1, 0, request.Corr, ref bulk))
+                    await writer.WriteLineAsync(line);
+            }
+            else
+            {
+                var request = (ClientCommand.RequestWorld)PublicProtocolCodec.DecodeCommand(await reader.ReadLineAsync(deadline.Token) ?? "");
+                requestId = request.CommandId;
+                await writer.WriteLineAsync(PublicProtocolCodec.EncodeEvent(chunk));
+            }
+            var received = await fetch.WaitAsync(deadline.Token);
+            Assert(received.Folder == "Line.sims3" && received.RequestId != Guid.Empty, "Completed transfer must identify the save and request.");
+            Assert(requestId == null || received.RequestId == requestId, "The checkpoint must carry the GUID sent on the JSON socket.");
+            Assert(await reader.ReadLineAsync(deadline.Token) == null, "The separate RequestWorld socket must close after the transfer.");
             Assert(File.ReadAllBytes(Path.Combine(folder, "Line.sims3/world.nhd")).SequenceEqual(data), "Raw bulk must survive the file writer.");
         }
         finally { Directory.Delete(folder, true); }
