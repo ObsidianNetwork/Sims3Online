@@ -43,6 +43,30 @@ Root exports include endpoint parsing/listener types; `WireError`; `GuestProcess
 
 ## Build and test
 
+Build Windows binaries on the rig by default. `scripts/rig_build.py` copies the working tree's Rust sources to the
+rig, runs `cargo xwin` there with a shared compile cache, and brings back only the `.exe` files. The development
+PC then spends no CPU on the compile and keeps no `target` folder.
+
+```sh
+python scripts/rig_build.py --crate headless-server build --release
+python scripts/rig_build.py --crate launcher build --release
+python scripts/rig_build.py --crate bridge build --release
+python scripts/rig_build.py --crate kernel build --release
+python scripts/rig_build.py --crate headless-server check
+python scripts/rig_build.py --status
+```
+
+The `.exe` files land in `.omo/run/rig-artifacts/<namespace>/<profile>/` (git-ignored). To run the stack on a
+rig-built server, pass that path as `stackctl.py --front-door-bin`, or set `SIMSONLINE_FRONT_DOOR_BIN`. The script
+never sends the git-ignored kernel oracles (`src/routing.rs`, `src/sacs_rng.rs`), runtime captures or anything
+outside `rust/` and the tracked protocol inputs, so a rig build of the kernel is the tracked-interface build that
+continuous integration also makes. `python scripts/rig_build.py --clean` removes this checkout's sources and
+build output from the rig.
+
+The rig cross-compiles, so it cannot run Windows test binaries. Run tests on the rig with
+`scripts/rig_cargo.py --ref <commit> test` (Linux, pinned to a commit), and use the local commands below when the
+rig is off, when a test needs Windows, or when a build needs the private oracles.
+
 ```sh
 cargo test --manifest-path rust/sim96_kernel_cleanroom/Cargo.toml
 cargo test --manifest-path rust/simlink_bridge/Cargo.toml
