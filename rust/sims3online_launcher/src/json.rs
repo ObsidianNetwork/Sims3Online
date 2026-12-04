@@ -9,6 +9,7 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    Uint(u64),
     Float(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -59,6 +60,7 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
+            Self::Uint(n) => i64::try_from(*n).ok(),
             Self::Float(f) if f.is_finite() && f.fract() == 0.0 => {
                 if *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64) {
                     Some(*f as i64)
@@ -71,7 +73,10 @@ impl JsonValue {
     }
 
     pub fn as_u64(&self) -> Option<u64> {
-        self.as_i64().and_then(|v| u64::try_from(v).ok())
+        match self {
+            Self::Uint(n) => Some(*n),
+            _ => self.as_i64().and_then(|v| u64::try_from(v).ok()),
+        }
     }
 
     pub fn to_json_string(&self) -> String {
@@ -92,6 +97,9 @@ impl JsonValue {
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Uint(n) => {
                 let _ = write!(out, "{n}");
             }
             Self::Float(f) => {
@@ -211,7 +219,7 @@ impl From<u64> for JsonValue {
     fn from(v: u64) -> Self {
         match i64::try_from(v) {
             Ok(i) => Self::Int(i),
-            Err(_) => Self::Float(v as f64),
+            Err(_) => Self::Uint(v),
         }
     }
 }
@@ -515,6 +523,9 @@ impl<'a> Parser<'a> {
             if let Ok(int_val) = raw.parse::<i64>() {
                 return Ok(JsonValue::Int(int_val));
             }
+            if let Ok(uint_val) = raw.parse::<u64>() {
+                return Ok(JsonValue::Uint(uint_val));
+            }
         }
         let float_val = raw
             .parse::<f64>()
@@ -615,6 +626,15 @@ mod tests {
                 }),
             Some(-5)
         );
+    }
+
+    #[test]
+    fn preserves_the_full_unsigned_integer_range() {
+        for id in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX - 1, u64::MAX] {
+            let value = JsonValue::from(id);
+            assert_eq!(value.to_json_string(), id.to_string());
+            assert_eq!(parse_json(&value.to_json_string()).unwrap().as_u64(), Some(id));
+        }
     }
 
     #[test]

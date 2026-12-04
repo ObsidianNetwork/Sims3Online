@@ -6150,7 +6150,7 @@ class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):
         real_strftime = time.strftime
         fixed_time = time.strptime("2026-11-25 00:00:00", "%Y-%m-%d %H:%M:%S")
         with contextlib.ExitStack() as stack:
-            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="card55-120-457-"))
             for cm in (
                 mock.patch.object(sc, "RUNS", Path(folder)),
                 mock.patch.object(sc.time, "strftime", side_effect=lambda fmt, *_: real_strftime(fmt, fixed_time)),
@@ -6189,7 +6189,8 @@ class Card55AdaptersAndOfflineStepsTest(unittest.TestCase):
                 records = []
                 report_md = ""
         self.assertRaises(StopIteration, next, answers)
-        return code, records, records_raw, report_md, stdout.getvalue()
+        # The report path can contain coordinate digits in the system's random temporary directory.
+        return code, records, records_raw, report_md, stdout.getvalue().replace(folder, "<test-run-dir>")
 
     def test_main_between_scenario_health_check_scrubs_card55_and_preserves_non_card55(self) -> None:
         problem = "stack down: server no answer (crash report xcpt 1.txt: at=120,457; ledger --place 120,457)"

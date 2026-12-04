@@ -294,6 +294,12 @@ pub fn handle_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
 
     match (method, path) {
         ("GET", "/") => HttpResponse::html(EMBEDDED_INDEX_HTML),
+        ("GET", "/gamepad.js") => HttpResponse {
+            status_code: 200,
+            reason: "OK",
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("ui/gamepad.js").to_vec(),
+        },
         ("GET", "/api/health") => {
             let payload = JsonObj::new()
                 .insert("ok", true)
@@ -535,15 +541,6 @@ fn handle_post_join(state: &AppState, req: &HttpRequest) -> HttpResponse {
         Err(err) => return HttpResponse::json_error(400, "Bad Request", &err),
     };
 
-    if !dry_run {
-        cfg.record_recent_server(&server);
-        cfg.player_slot = player;
-        if !display.is_empty() {
-            cfg.player_name = display;
-        }
-        persist_config_best_effort(state, &cfg);
-    }
-
     let job_id = match state.logs.try_start_job("join", dry_run) {
         Ok(id) => id,
         Err(err) => return HttpResponse::json_error(409, "Conflict", &err),
@@ -553,6 +550,12 @@ fn handle_post_join(state: &AppState, req: &HttpRequest) -> HttpResponse {
         .start_planned(&plan, &state.data_dir, &state.logs, job_id, false)
     {
         Ok(info) => {
+            if !dry_run {
+                cfg.record_recent_server(&server);
+                cfg.player_slot = player;
+                cfg.player_name = display;
+                persist_config_best_effort(state, &cfg);
+            }
             state.logs.finish_job(job_id, 0, None);
             let payload = JsonObj::new()
                 .insert("accepted", true)
@@ -759,7 +762,7 @@ fn handle_post_updates_apply(state: &AppState, req: &HttpRequest) -> HttpRespons
 
     let state_clone = state.clone();
     thread::spawn(move || {
-        state_clone.logs.set_stage("Downloading & verifying release");
+        state_clone.logs.set_stage(job_id, "Downloading & verifying release");
         state_clone
             .logs
             .push(job_id, LogStream::Meta, "Checking GitHub Releases & SHA-256...");
@@ -772,7 +775,7 @@ fn handle_post_updates_apply(state: &AppState, req: &HttpRequest) -> HttpRespons
             &SystemHttpTransport,
         ) {
             Ok(applied) => {
-                state_clone.logs.set_stage("Update staged");
+                state_clone.logs.set_stage(job_id, "Update staged");
                 state_clone.logs.push(
                     job_id,
                     LogStream::Meta,

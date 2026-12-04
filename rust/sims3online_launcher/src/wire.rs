@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::json::{JsonObj, JsonValue};
+use crate::json::{parse_json, JsonObj, JsonValue};
+use crate::roster_json::read_roster_line;
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BULK_BYTES: usize = 256 * 1024 * 1024;
@@ -27,12 +28,27 @@ impl SimInfo {
     }
 }
 
-/// Queries a Sims3Online host over the `line` wire protocol for its current Sim list.
+pub struct ServerRoster {
+    pub sims: Vec<SimInfo>,
+    pub wire: &'static str,
+}
+
 pub fn query_server_sims(
     endpoint: &str,
     player_id: u8,
     timeout: Duration,
 ) -> Result<Vec<SimInfo>, String> {
+    query_server_roster(endpoint, player_id, timeout).map(|roster| roster.sims)
+}
+
+/// Rust hosts welcome the line hello. A .NET host answers it with its JSON error
+/// envelope and stays connected, so the same socket can request the JSON snapshot.
+pub fn query_server_roster(
+    endpoint: &str,
+    player_id: u8,
+    timeout: Duration,
+) -> Result<ServerRoster, String> {
+    let deadline = Instant::now() + timeout;
     let addr = resolve_endpoint(endpoint)?;
     let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
         format!("the host {endpoint} did not answer ({e}). Is the server running and reachable?")
@@ -50,9 +66,18 @@ pub fn query_server_sims(
         .and_then(|()| writer.flush())
         .map_err(|e| format!("failed sending wire HELLO to {endpoint}: {e}"))?;
 
-    let welcome = read_wire_line(&mut reader)?
+    let welcome = read_roster_line(&mut reader, deadline, MAX_LINE_BYTES)?
         .ok_or_else(|| format!("host {endpoint} closed connection before WELCOME"))?;
     if !welcome.starts_with("WELCOME|1|") {
+        let json_reply = parse_json(&welcome).ok();
+        if json_reply.as_ref().and_then(|event| event.get("$type"))
+            .and_then(JsonValue::as_str) == Some("server_error") {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let sims = crate::roster_json::query_json_server_sims(
+                &mut reader, &mut writer, player_id, remaining,
+            )?;
+            return Ok(ServerRoster { sims, wire: "json" });
+        }
         return Err(format!("the host refused the line hello: {welcome}"));
     }
 
@@ -69,7 +94,7 @@ pub fn query_server_sims(
     let mut bulk_bytes: Vec<u8> = Vec::new();
 
     while snapshot.is_none() {
-        let line = read_wire_line(&mut reader)?
+        let line = read_roster_line(&mut reader, deadline, MAX_LINE_BYTES)?
             .ok_or_else(|| "the host closed before the Sims list arrived".to_string())?;
         let fields: Vec<&str> = line.split('|').collect();
         if fields.is_empty() {
@@ -79,6 +104,9 @@ pub fn query_server_sims(
             "ERR" => {
                 if fields.len() != 5 {
                     return Err("bad ERR frame from host".to_string());
+                }
+                if fields[3] == "RequestSnapshot" && fields[2] == "StaticBootstrapUnsupported" {
+                    return Err("This host cannot list Sims. Update the host and refresh the list.".to_string());
                 }
                 let reason = decode_wire_hex(fields[4])?;
                 return Err(format!("the host refused the Sims list: {} {reason}", fields[2]));
@@ -135,7 +163,8 @@ pub fn query_server_sims(
         }
     }
 
-    parse_full_snapshot_sims(snapshot.as_deref().unwrap_or_default())
+    let sims = parse_full_snapshot_sims(snapshot.as_deref().unwrap_or_default())?;
+    Ok(ServerRoster { sims, wire: "line" })
 }
 
 pub fn resolve_endpoint(endpoint: &str) -> Result<SocketAddr, String> {
@@ -149,28 +178,6 @@ pub fn resolve_endpoint(endpoint: &str) -> Result<SocketAddr, String> {
     addrs
         .next()
         .ok_or_else(|| format!("could not resolve server address '{trimmed}'"))
-}
-
-fn read_wire_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("failed reading from host: {e}"))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if !buf.ends_with(b"\n") {
-        return Err("unterminated wire line from host".to_string());
-    }
-    buf.pop();
-    if buf.ends_with(b"\r") {
-        buf.pop();
-    }
-    if buf.len() > MAX_LINE_BYTES {
-        return Err("line_too_long".to_string());
-    }
-    let text = String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 line from host: {e}"))?;
-    Ok(Some(text))
 }
 
 pub fn parse_full_snapshot_sims(snapshot: &str) -> Result<Vec<SimInfo>, String> {
@@ -208,15 +215,12 @@ pub fn resolve_sim_selection(sims: &[SimInfo], query: &str, player: u8) -> Resul
     }
 
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        if let Some(found) = sims.iter().find(|s| s.id == trimmed) {
-            ensure_sim_claimable(found, player)?;
-            return Ok(found.clone());
-        }
-        return Ok(SimInfo {
-            id: trimmed.to_string(),
-            name: trimmed.to_string(),
-            owner: None,
-        });
+        let id = trimmed.parse::<u64>()
+            .map_err(|_| "Invalid Sim ID. Refresh the Sims list.".to_string())?;
+        let found = sims.iter().find(|sim| sim.id.parse::<u64>() == Ok(id))
+            .ok_or_else(|| "That Sim is no longer on the host's list. Refresh Sims and choose again.".to_string())?;
+        ensure_sim_claimable(found, player)?;
+        return Ok(found.clone());
     }
 
     let lower_query = trimmed.to_ascii_lowercase();
@@ -250,7 +254,7 @@ pub fn resolve_sim_selection(sims: &[SimInfo], query: &str, player: u8) -> Resul
 
     if hits.is_empty() {
         return Err(format!(
-            "the host's Sims list ({} Sims) has no '{trimmed}'. Refresh Sims or use a numeric Sim ID.",
+            "the host's Sims list ({} Sims) has no '{trimmed}'. Refresh Sims and choose again.",
             sims.len()
         ));
     }
@@ -408,7 +412,7 @@ fn b64_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     use std::net::TcpListener;
     use std::thread;
 
@@ -452,6 +456,16 @@ mod tests {
         let sim1 = format!("(101;{agnes};1;2;3;~;0;0;0;0;0;0)");
         let sim2 = format!("(202;{mortimer};1;2;3;1;0;0;0;0;0;0)");
         format!("(10;Sunset Valley;1;0;[{sim1},{sim2}];0)")
+    }
+
+    #[test]
+    fn numeric_choices_must_still_exist_and_be_claimable() {
+        let sims = parse_full_snapshot_sims(&sample_snapshot()).unwrap();
+        assert_eq!(resolve_sim_selection(&sims, "00101", 2).unwrap(), sims[0]);
+        assert_eq!(resolve_sim_selection(&sims, "202", 1).unwrap(), sims[1]);
+        assert!(resolve_sim_selection(&sims, "202", 2).unwrap_err().contains("claimed by player 1"));
+        assert!(resolve_sim_selection(&sims, "303", 2).unwrap_err().contains("Refresh Sims"));
+        assert!(resolve_sim_selection(&sims, "18446744073709551616", 2).is_err());
     }
 
     #[test]

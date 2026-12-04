@@ -29,6 +29,12 @@
 
   * { box-sizing: border-box; }
 
+  :focus-visible,
+  :root[data-gamepad-input] :focus {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   body {
     margin: 0;
     min-height: 100vh;
@@ -285,12 +291,15 @@
     font-size: 1.04rem;
   }
 
-  label.field {
+  .field {
     display: grid;
     gap: 5px;
     font-size: 0.82rem;
     color: var(--fg-muted);
   }
+
+  .field[hidden] { display: none; }
+  #sim-list-status:empty { display: none; }
 
   input, select {
     width: 100%;
@@ -304,7 +313,6 @@
   }
 
   input:focus, select:focus {
-    outline: none;
     border-color: var(--accent);
   }
 
@@ -435,39 +443,38 @@
     font-size: 0.84rem;
     border: 1px solid var(--border);
     background: rgba(255, 255, 255, 0.05);
-    display: none;
   }
 
-  .toast.visible { display: block; }
+  .toast:not(.visible) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
   .toast.err { border-color: rgba(251, 113, 133, 0.5); color: var(--fail); background: rgba(251, 113, 133, 0.1); }
   .toast.ok { border-color: rgba(110, 231, 183, 0.45); color: var(--ok); background: rgba(110, 231, 183, 0.1); }
 
   /* Modal dialog */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
+  .modal::backdrop {
     background: rgba(4, 7, 11, 0.75);
     backdrop-filter: blur(6px);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    z-index: 50;
   }
 
-  .modal-backdrop.open { display: flex; }
-
   .modal {
-    width: min(640px, 100%);
+    width: min(640px, calc(100% - 40px));
+    color: var(--fg);
     max-height: 82vh;
     background: var(--glass-strong);
     border: 1px solid var(--border-bright);
     border-radius: 16px;
     padding: 20px;
-    display: flex;
     flex-direction: column;
     gap: 14px;
   }
+  .modal[open] { display: flex; }
 
   .modal-body {
     overflow-y: auto;
@@ -483,6 +490,10 @@
     .app-shell { grid-template-columns: 1fr; }
     aside.sidebar { border-right: none; border-bottom: 1px solid var(--border); }
     .steps-track { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .nav-btn, button.btn { transition: none; }
+    button.btn:hover:not(:disabled) { transform: none; }
   }
 </style>
 </head>
@@ -512,11 +523,11 @@
       </div>
     </div>
 
-    <nav class="nav-tabs" aria-label="Launcher navigation">
-      <button class="nav-btn active" data-tab="play">Play</button>
-      <button class="nav-btn" data-tab="setup">Game Setup</button>
-      <button class="nav-btn" data-tab="updates">Updates</button>
-      <button class="nav-btn" data-tab="settings">Settings &amp; Logs</button>
+    <nav class="nav-tabs" role="tablist" aria-label="Launcher navigation" aria-orientation="vertical">
+      <button id="nav-play" class="nav-btn active" data-tab="play" role="tab" aria-controls="tab-play" aria-selected="true">Play</button>
+      <button id="nav-setup" class="nav-btn" data-tab="setup" role="tab" aria-controls="tab-setup" aria-selected="false" tabindex="-1">Game Setup</button>
+      <button id="nav-updates" class="nav-btn" data-tab="updates" role="tab" aria-controls="tab-updates" aria-selected="false" tabindex="-1">Updates</button>
+      <button id="nav-settings" class="nav-btn" data-tab="settings" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1">Settings &amp; Logs</button>
     </nav>
 
     <div class="sidebar-footer">
@@ -548,10 +559,10 @@
       </div>
     </div>
 
-    <div id="global-toast" class="toast"></div>
+    <div id="global-toast" class="toast" role="status"></div>
 
     <!-- TAB 1: PLAY -->
-    <section id="tab-play" class="tab-panel active">
+    <section id="tab-play" class="tab-panel active" role="tabpanel" aria-labelledby="nav-play">
       <div class="panel-header">
         <h2>Play Together</h2>
         <p>Join a friend's Sunset Valley world or host your own multiplayer session.</p>
@@ -559,9 +570,10 @@
 
       <div class="progress-card">
         <div class="card-title">
-          <strong id="session-stage-text">Ready to play</strong>
+          <strong id="session-stage-text" role="status">Ready to play</strong>
           <span id="session-pid-badge" class="pill">Idle</span>
         </div>
+        <div id="session-detail" role="status" hidden></div>
         <div class="steps-track" id="join-steps-track">
           <div class="step-item" data-step="Starting The Sims 3">1. Starting The Sims 3</div>
           <div class="step-item" data-step="Downloading host world">2. Downloading host world</div>
@@ -596,24 +608,26 @@
             </label>
           </div>
 
-          <label class="field">
-            Pick Your Sim
+          <div class="field">
+            <label for="join-sim-select">Pick Your Sim</label>
             <div class="inline-input">
-              <select id="join-sim-select">
-                <option value="">-- Click Refresh Sims or type name/ID below --</option>
+              <select id="join-sim-select" aria-describedby="sim-list-status" disabled>
+                <option value="">Refresh to see Sims</option>
               </select>
               <button class="btn" id="btn-refresh-sims" type="button">Refresh Sims</button>
             </div>
-          </label>
+            <span id="sim-list-status" role="status"></span>
+          </div>
 
-          <label class="field">
+          <label class="field" id="manual-sim-field">
             Sim Name or Numeric ID
             <input id="join-sim-input" type="text" placeholder="e.g. Agnes or 123456789">
           </label>
 
           <div class="btn-row">
-            <button class="btn primary" id="btn-join-start" type="button">Join Session</button>
-            <button class="btn danger" id="btn-session-stop-1" type="button">Stop</button>
+            <button class="btn primary" id="btn-join-start" type="button" disabled>Join Session</button>
+            <button class="btn" id="btn-rejoin" type="button" hidden>Retry Previous Join</button>
+            <button class="btn danger" id="btn-session-stop-1" type="button">Stop Session</button>
           </div>
         </div>
 
@@ -644,15 +658,15 @@
           </div>
 
           <div class="btn-row">
-            <button class="btn primary" id="btn-host-start" type="button">Start Server</button>
-            <button class="btn danger" id="btn-session-stop-2" type="button">Stop</button>
+            <button class="btn primary" id="btn-host-start" type="button" disabled>Start Server</button>
+            <button class="btn danger" id="btn-session-stop-2" type="button">Stop Session</button>
           </div>
         </div>
       </div>
     </section>
 
     <!-- TAB 2: GAME SETUP -->
-    <section id="tab-setup" class="tab-panel">
+    <section id="tab-setup" class="tab-panel" role="tabpanel" aria-labelledby="nav-setup">
       <div class="panel-header">
         <h2>Game Setup &amp; Local Compiler</h2>
         <p>Verify your The Sims 3 (1.67) install and build your multiplayer game patch locally.</p>
@@ -690,7 +704,7 @@
     </section>
 
     <!-- TAB 3: UPDATES -->
-    <section id="tab-updates" class="tab-panel">
+    <section id="tab-updates" class="tab-panel" role="tabpanel" aria-labelledby="nav-updates">
       <div class="panel-header">
         <h2>Updates</h2>
         <p>Sync launcher and runtime kits directly from GitHub Releases with SHA-256 verification.</p>
@@ -731,7 +745,7 @@
     </section>
 
     <!-- TAB 4: SETTINGS & LOGS -->
-    <section id="tab-settings" class="tab-panel">
+    <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="nav-settings">
       <div class="panel-header">
         <h2>Settings &amp; Logs</h2>
         <p>Configure local paths, player defaults, and inspect live session logs.</p>
@@ -799,18 +813,16 @@
 </div>
 
 <!-- Release Notes Modal -->
-<div id="notes-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-  <div class="modal">
+<dialog id="notes-modal" class="modal" aria-labelledby="modal-title">
     <div class="card-title">
       <h3 id="modal-title" style="margin:0;">Release Notes</h3>
-      <button class="btn" id="btn-close-modal" type="button">Close</button>
+      <button class="btn" id="btn-close-modal" type="button" autofocus>Close</button>
     </div>
     <div id="modal-body" class="modal-body">No release notes loaded.</div>
     <div class="btn-row" style="justify-content:flex-end;">
       <button class="btn primary" id="btn-modal-update" type="button">Install This Release</button>
     </div>
-  </div>
-</div>
+</dialog>
 
 <script>
 (() => {
@@ -818,14 +830,20 @@
   let logCursor = 0;
   let logLines = [];
   let cachedUpdate = null;
+  let statusRequest = 0;
 
   const $ = (id) => document.getElementById(id);
 
+  let toastTimer;
   function showToast(msg, kind) {
     const el = $('global-toast');
-    el.textContent = msg;
     el.className = 'toast visible ' + (kind || 'ok');
-    setTimeout(() => { el.classList.remove('visible'); }, 6000);
+    if (el.textContent !== msg) el.textContent = msg;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('visible');
+      el.textContent = '';
+    }, 6000);
   }
 
   async function api(method, url, body) {
@@ -843,12 +861,29 @@
   }
 
   // Navigation tabs
-  document.querySelectorAll('.nav-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      $('tab-' + btn.dataset.tab).classList.add('active');
+  const tabs = Array.from(document.querySelectorAll('[role=tab]'));
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => {
+      for (const candidate of tabs) {
+        const selected = candidate === tab;
+        candidate.classList.toggle('active', selected);
+        candidate.setAttribute('aria-selected', String(selected));
+        candidate.tabIndex = selected ? 0 : -1;
+        $(candidate.getAttribute('aria-controls')).classList.toggle('active', selected);
+      }
+    });
+    tab.addEventListener('keydown', (event) => {
+      let next;
+      switch (event.key) {
+        case 'ArrowDown': next = tabs[(index + 1) % tabs.length]; break;
+        case 'ArrowUp': next = tabs[(index + tabs.length - 1) % tabs.length]; break;
+        case 'Home': next = tabs[0]; break;
+        case 'End': next = tabs[tabs.length - 1]; break;
+        default: return;
+      }
+      event.preventDefault();
+      next.focus();
+      next.click();
     });
   });
 
@@ -857,7 +892,16 @@
     el.className = 'pill ' + (cls || '');
   }
 
+  function updateOptions(select, choices, fallback = '') {
+    if (select.options.length === choices.length && choices.every(([value, label], i) =>
+      select.options[i].value === value && select.options[i].text === label)) return;
+    const keep = select.value || fallback;
+    select.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
+    if (choices.some(([value]) => value === keep)) select.value = keep;
+  }
+
   function renderStatus(data) {
+    const previousConfig = state && state.config;
     state = data;
     const cfg = data.config || {};
     const det = data.detection || {};
@@ -885,15 +929,28 @@
     setPill($('side-kit-pill'), rt.join_ready || rt.compiler_ready ? 'Found' : 'Missing',
       rt.join_ready || rt.compiler_ready ? 'ok' : 'warn');
 
+    const stage = sess.stage || (sess.active ? 'Starting' : 'Ready to play');
     if (sess.active) {
-      setPill($('side-session-pill'), sess.kind === 'host' ? 'Hosting' : 'Playing', 'info');
+      let label = 'Joining';
+      if (sess.kind === 'host') label = stage.startsWith('Hosting') ? 'Hosting' : 'Starting';
+      else if (stage === 'Playing') label = 'Playing';
+      else if (stage === 'Sim claim refused') label = 'Claim refused';
+      setPill($('side-session-pill'), label, stage === 'Sim claim refused' ? 'warn' : 'info');
       setPill($('session-pid-badge'), 'PID ' + sess.pid, 'info');
-      $('session-stage-text').textContent = sess.stage || 'Running';
     } else {
-      setPill($('side-session-pill'), 'Idle', '');
+      setPill($('side-session-pill'), sess.error ? stage : 'Idle', sess.error ? 'warn' : '');
       setPill($('session-pid-badge'), sess.stage || 'Idle', '');
-      $('session-stage-text').textContent = sess.stage || 'Ready to play';
     }
+    if ($('session-stage-text').textContent !== stage) $('session-stage-text').textContent = stage;
+    const detail = sess.error || (stage === 'Sim claim refused'
+      ? 'Stop the session, refresh the Sim list, and choose an available Sim.' : '');
+    $('session-detail').hidden = !detail;
+    if ($('session-detail').textContent !== detail) $('session-detail').textContent = detail;
+    const retry = $('btn-rejoin');
+    retry.hidden = sess.active || !sess.retry_join;
+    const retryLabel = sess.sim_name ? 'Retry as ' + sess.sim_name : 'Retry Previous Join';
+    if (retry.textContent !== retryLabel) retry.textContent = retryLabel;
+    updateSessionActions();
 
     if (sess.share_address) {
       $('host-share-addr').textContent = sess.share_address;
@@ -911,42 +968,42 @@
     });
 
     // Populate form defaults if empty
-    if (!$('join-server').value && cfg.last_server) $('join-server').value = cfg.last_server;
+    const oldServer = $('join-server').value;
+    const oldSlot = $('join-player').value;
+    if (!$('join-server').dataset.dirty && !oldServer && cfg.last_server) $('join-server').value = cfg.last_server;
     if (!$('join-display').value && cfg.player_name) $('join-display').value = cfg.player_name;
     if (!$('join-player').dataset.dirty) $('join-player').value = cfg.player_slot || 2;
+    if (oldServer !== $('join-server').value || oldSlot !== $('join-player').value) resetSimChoices();
     if (!$('host-bind').dataset.dirty) $('host-bind').value = cfg.host_bind || '0.0.0.0:34019';
 
     // Recent server chips
     const chips = $('recent-servers-chips');
-    chips.innerHTML = '';
-    (cfg.recent_servers || []).forEach((srv) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'chip';
-      b.textContent = srv;
-      b.addEventListener('click', () => { $('join-server').value = srv; });
-      chips.appendChild(b);
-    });
+    const recentServers = cfg.recent_servers || [];
+    const oldServers = (previousConfig && previousConfig.recent_servers) || [];
+    if (oldServers.length !== recentServers.length || recentServers.some((srv, i) => srv !== oldServers[i])) {
+      const focusedServer = chips.contains(document.activeElement) ? document.activeElement.textContent : null;
+      chips.replaceChildren(...recentServers.map((srv) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chip';
+        b.textContent = srv;
+        b.addEventListener('click', () => {
+          if ($('join-server').value === srv) return;
+          $('join-server').value = srv;
+          $('join-server').dispatchEvent(new Event('input'));
+        });
+        return b;
+      }));
+      if (focusedServer !== null) {
+        const nextIndex = recentServers.indexOf(focusedServer);
+        (chips.children[nextIndex] || $('join-server')).focus();
+      }
+    }
 
     // Host saves dropdown
-    const saveSelect = $('host-save');
-    const prevSave = saveSelect.value || cfg.last_save || '';
-    saveSelect.innerHTML = '';
     const saves = prof.saves || [];
-    if (saves.length === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = '(No .sims3 saves found in profile)';
-      saveSelect.appendChild(opt);
-    } else {
-      saves.forEach((s) => {
-        const opt = document.createElement('option');
-        opt.value = s;
-        opt.textContent = s;
-        if (s === prevSave) opt.selected = true;
-        saveSelect.appendChild(opt);
-      });
-    }
+    updateOptions($('host-save'), saves.length ? saves.map(save => [save, save])
+      : [['', '(No .sims3 saves found in profile)']], cfg.last_save);
 
     // Setup checklist
     const rows = [
@@ -978,8 +1035,8 @@
     if (!$('cfg-profile-dir').dataset.dirty) $('cfg-profile-dir').value = cfg.profile_dir || prof.profile_dir || '';
     if (!$('cfg-runtime-dir').dataset.dirty) $('cfg-runtime-dir').value = cfg.runtime_dir || rt.runtime_dir || '';
     if (!$('cfg-host-bind').dataset.dirty) $('cfg-host-bind').value = cfg.host_bind || '0.0.0.0:34019';
-    $('cfg-auto-updates').checked = cfg.auto_check_updates !== false;
-    $('updates-channel').value = ch;
+    if (!$('cfg-auto-updates').dataset.dirty) $('cfg-auto-updates').checked = cfg.auto_check_updates !== false;
+    if (!$('updates-channel').dataset.dirty) $('updates-channel').value = ch;
 
     if (data.update) renderUpdateResult(data.update);
   }
@@ -987,22 +1044,10 @@
   function renderUpdateResult(up) {
     cachedUpdate = up;
     $('updates-summary').textContent = up.message || '';
-    const picker = $('updates-version-picker');
-    picker.innerHTML = '';
     const rels = up.releases || [];
-    if (rels.length === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = 'No releases published yet';
-      picker.appendChild(opt);
-    } else {
-      rels.forEach((r) => {
-        const opt = document.createElement('option');
-        opt.value = r.tag_name;
-        opt.textContent = r.tag_name + ' [' + r.channel + '] — ' + (r.name || r.tag_name);
-        picker.appendChild(opt);
-      });
-    }
+    updateOptions($('updates-version-picker'), rels.length
+      ? rels.map(r => [r.tag_name, r.tag_name + ' [' + r.channel + '] — ' + (r.name || r.tag_name)])
+      : [['', 'No releases published yet']]);
 
     const banner = $('update-banner');
     const dismissed = state && state.config ? state.config.dismissed_release_notes : null;
@@ -1016,11 +1061,12 @@
   }
 
   async function refreshStatus() {
+    const request = ++statusRequest;
     try {
       const data = await api('GET', '/api/status');
-      renderStatus(data);
+      if (request === statusRequest) renderStatus(data);
     } catch (e) {
-      showToast(e.message, 'err');
+      if (request === statusRequest) showToast(e.message, 'err');
     }
   }
 
@@ -1048,78 +1094,135 @@
   }
 
   // Dirty trackers for inputs
-  ['join-player', 'host-bind', 'cfg-player-name', 'cfg-player-slot', 'cfg-game-dir',
-   'cfg-profile-dir', 'cfg-runtime-dir', 'cfg-host-bind'].forEach((id) => {
+  ['join-server', 'join-player', 'host-bind', 'cfg-player-name', 'cfg-player-slot', 'cfg-game-dir',
+   'cfg-profile-dir', 'cfg-runtime-dir', 'cfg-host-bind', 'cfg-auto-updates', 'updates-channel'].forEach((id) => {
     $(id).addEventListener('input', () => { $(id).dataset.dirty = '1'; });
   });
 
-  // Actions
+  let simRequest = 0;
+  let startPending = false;
+  const simPicker = $('join-sim-select');
+  const manualSim = $('join-sim-input');
+  const simStatus = $('sim-list-status');
+
+  function selectedSim() {
+    if (!$('manual-sim-field').hidden) return manualSim.value.trim();
+    const opt = simPicker.selectedOptions[0];
+    return opt && !opt.disabled ? opt.value : '';
+  }
+
+  function updateSessionActions() {
+    const slot = $('join-player');
+    const busy = !state || state.session?.active || startPending;
+    $('btn-host-start').disabled = busy;
+    $('btn-rejoin').disabled = busy || !state?.session?.retry_join;
+    $('btn-join-start').disabled = busy || !$('join-server').value.trim() ||
+      !slot.value || !slot.validity.valid || !selectedSim();
+  }
+
+  function resetSimChoices() {
+    simRequest++;
+    simPicker.replaceChildren(new Option('Refresh to see Sims', ''));
+    simPicker.disabled = true;
+    manualSim.value = '';
+    $('manual-sim-field').hidden = false;
+    simStatus.textContent = '';
+    $('btn-refresh-sims').disabled = false;
+    updateSessionActions();
+  }
+
+  $('join-server').addEventListener('input', resetSimChoices);
+  $('join-player').addEventListener('input', resetSimChoices);
+  simPicker.addEventListener('change', updateSessionActions);
+  manualSim.addEventListener('input', updateSessionActions);
+
   $('btn-refresh-sims').addEventListener('click', async () => {
     const server = $('join-server').value.trim();
-    const player = $('join-player').value || '2';
-    if (!server) { showToast('Enter a Host Address (IP:Port) first.', 'err'); return; }
+    const slot = $('join-player');
+    if (!server) { simStatus.textContent = 'Enter the host address first.'; return; }
+    if (!slot.value || !slot.reportValidity()) { simStatus.textContent = 'Choose a player slot from 1 to 16.'; return; }
+    const player = String(slot.valueAsNumber);
+    const previous = selectedSim();
+    const request = ++simRequest;
+    simPicker.replaceChildren(new Option('Loading Sims…', ''));
+    simPicker.disabled = true;
+    $('manual-sim-field').hidden = true;
+    simStatus.textContent = 'Checking who is available…';
+    $('btn-refresh-sims').disabled = true;
+    updateSessionActions();
     try {
-      $('btn-refresh-sims').disabled = true;
       const res = await api('GET', '/api/sims?server=' + encodeURIComponent(server) + '&player=' + encodeURIComponent(player));
-      const sel = $('join-sim-select');
-      sel.innerHTML = '';
-      if (!res.sims || res.sims.length === 0) {
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = '(No Sims returned by server)';
-        sel.appendChild(opt);
+      if (request !== simRequest) return;
+      const options = res.sims.map(sim => {
+        const yours = sim.owner != null && String(sim.owner) === player;
+        const owner = sim.owner == null ? 'Available' : yours ? 'Yours' : 'Player ' + sim.owner;
+        const opt = new Option(sim.name + ' — ' + owner, sim.id);
+        opt.disabled = sim.owner != null && !yours;
+        return opt;
+      });
+      const ownSim = res.sims.find(sim => sim.owner != null && String(sim.owner) === player);
+      const preferred = options.find(opt => opt.value === previous && !opt.disabled);
+      const firstFree = options.find(opt => !opt.disabled);
+      simPicker.replaceChildren(...options);
+      if (firstFree) {
+        simPicker.value = preferred ? preferred.value : ownSim ? ownSim.id : firstFree.value;
+        simPicker.disabled = false;
+        simStatus.textContent = options.filter(opt => !opt.disabled).length + ' of ' + options.length + ' available to you.';
       } else {
-        res.sims.forEach((s) => {
-          const opt = document.createElement('option');
-          opt.value = s.id;
-          opt.textContent = s.name + (s.owner ? ' (Claimed by Player ' + s.owner + ')' : ' (Available)');
-          sel.appendChild(opt);
-        });
-        $('join-sim-input').value = res.sims[0].id;
+        simPicker.insertBefore(new Option('No available Sims', ''), simPicker.firstChild);
+        simPicker.value = '';
+        simPicker.disabled = options.length === 0;
+        manualSim.value = '';
+        $('manual-sim-field').hidden = options.length > 0;
+        simStatus.textContent = options.length ? 'All Sims belong to other players. Refresh to check again.' :
+          'The host returned an empty list. Refresh when the world is ready.';
       }
-      showToast('Loaded ' + (res.count || 0) + ' Sim(s) from ' + server, 'ok');
     } catch (e) {
-      showToast(e.message, 'err');
+      if (request !== simRequest) return;
+      resetSimChoices();
+      simStatus.textContent = e.message + ' Refresh to retry or enter a Sim manually.';
     } finally {
-      $('btn-refresh-sims').disabled = false;
-    }
-  });
-
-  $('join-sim-select').addEventListener('change', () => {
-    if ($('join-sim-select').value) {
-      $('join-sim-input').value = $('join-sim-select').value;
-    }
-  });
-
-  $('btn-join-start').addEventListener('click', async () => {
-    try {
-      const data = await api('POST', '/api/join', {
-        server: $('join-server').value.trim(),
-        sim: $('join-sim-input').value.trim(),
-        player: Number($('join-player').value || 2),
-        display: $('join-display').value.trim()
-      });
-      showToast('Joining session...', 'ok');
-      if (data.session) await refreshStatus();
-    } catch (e) {
-      showToast(e.message, 'err');
-    }
-  });
-
-  $('btn-host-start').addEventListener('click', async () => {
-    try {
-      const data = await api('POST', '/api/host', {
-        save: $('host-save').value,
-        bind: $('host-bind').value.trim()
-      });
-      if (data.plan && data.plan.share_address) {
-        $('host-share-addr').textContent = data.plan.share_address;
+      if (request === simRequest) {
+        $('btn-refresh-sims').disabled = false;
+        updateSessionActions();
       }
-      showToast('Dedicated server started.', 'ok');
+    }
+  });
+
+  async function startSession(kind, request) {
+    if (!state || !request || startPending || state.session?.active) return;
+    startPending = true;
+    updateSessionActions();
+    try {
+      const data = await api('POST', '/api/' + kind, request);
+      if (data.session) {
+        ++statusRequest;
+        renderStatus({ ...state, session: data.session });
+      }
+      showToast(kind === 'join' ? 'Joining session...' : 'Starting dedicated server...', 'ok');
       await refreshStatus();
     } catch (e) {
       showToast(e.message, 'err');
+    } finally {
+      startPending = false;
+      updateSessionActions();
     }
+  }
+
+  $('btn-join-start').addEventListener('click', () => {
+    if (!$('btn-join-start').disabled) startSession('join', {
+      server: $('join-server').value.trim(),
+      sim: selectedSim(),
+      player: Number($('join-player').value || 2),
+      display: $('join-display').value.trim()
+    });
+  });
+
+  $('btn-rejoin').addEventListener('click', () => {
+    startSession('join', state?.session?.retry_join);
+  });
+  $('btn-host-start').addEventListener('click', () => {
+    startSession('host', { save: $('host-save').value, bind: $('host-bind').value.trim() });
   });
 
   async function stopSession() {
@@ -1202,15 +1305,30 @@
       $('modal-body').textContent = rel.body || '(No release notes provided.)';
       $('btn-modal-update').style.display = 'inline-flex';
       $('btn-modal-update').onclick = () => {
-        $('notes-modal').classList.remove('open');
+        $('notes-modal').close();
         applySelectedUpdate(rel.tag_name);
       };
     }
-    $('notes-modal').classList.add('open');
+    $('notes-modal').showModal();
+    const body = $('modal-body');
+    body.tabIndex = body.scrollHeight > body.clientHeight ? 0 : -1;
   }
   $('btn-view-release-notes').addEventListener('click', openReleaseNotesModal);
   $('btn-banner-notes').addEventListener('click', openReleaseNotesModal);
-  $('btn-close-modal').addEventListener('click', () => $('notes-modal').classList.remove('open'));
+  $('btn-close-modal').addEventListener('click', () => $('notes-modal').close());
+  $('notes-modal').addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const stops = Array.from($('notes-modal').querySelectorAll('button:not(:disabled), [tabindex="0"]'))
+      .filter(el => el.getClientRects().length > 0);
+    const first = stops[0], last = stops[stops.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
 
   $('btn-banner-dismiss').addEventListener('click', async () => {
     const tag = cachedUpdate && cachedUpdate.latest ? cachedUpdate.latest.tag_name : '';
@@ -1231,7 +1349,8 @@
         update_channel: $('updates-channel').value,
         auto_check_updates: $('cfg-auto-updates').checked
       });
-      ['cfg-player-name', 'cfg-player-slot', 'cfg-game-dir', 'cfg-profile-dir', 'cfg-runtime-dir', 'cfg-host-bind']
+      ['cfg-player-name', 'cfg-player-slot', 'cfg-game-dir', 'cfg-profile-dir', 'cfg-runtime-dir', 'cfg-host-bind',
+       'cfg-auto-updates', 'updates-channel']
         .forEach((id) => { delete $(id).dataset.dirty; });
       showToast('Settings saved to launcher.json.', 'ok');
       await refreshStatus();
@@ -1269,5 +1388,6 @@
   setInterval(pollLogs, 1200);
 })();
 </script>
+<script src="/gamepad.js" defer></script>
 </body>
 </html>

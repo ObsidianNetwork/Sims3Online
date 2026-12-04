@@ -7,6 +7,7 @@ mod game_detect;
 mod http;
 mod json;
 mod logs;
+mod roster_json;
 mod server;
 mod session;
 mod sha256;

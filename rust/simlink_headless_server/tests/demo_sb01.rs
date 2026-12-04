@@ -279,7 +279,6 @@ fn static_bootstrap_refuses_ts3w_only_verbs_fail_closed() {
         ("RequestSimDescription", "1001"),
         ("SetGameSpeed", "Normal"),
         ("SetWorldTime", "(1;12;0)"),
-        ("RequestSnapshot", "~"),
         ("SaveGame", "73617665"),
         ("SubmitLotExport", "78"),
     ];

@@ -340,7 +340,7 @@ pub fn execute_compile_plan(
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
                     if let Some(stage) = parse_friendly_compile_stage(&line) {
-                        logs_out.set_stage(stage);
+                        logs_out.set_stage(job_id, stage);
                     }
                     if echo_stdout {
                         println!("{line}");
@@ -378,7 +378,7 @@ pub fn execute_compile_plan(
         }
     }
 
-    logs.set_stage("Complete");
+    logs.set_stage(job_id, "Complete");
     logs.push(job_id, LogStream::Meta, "Completed successfully.");
     Ok(())
 }

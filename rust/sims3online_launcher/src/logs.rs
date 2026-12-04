@@ -182,9 +182,11 @@ impl LogStore {
         Ok(next_id)
     }
 
-    pub fn set_stage(&self, stage: &str) {
+    pub fn set_stage(&self, job_id: u64, stage: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.job.stage = Some(stage.to_string());
+            if guard.job.job_id == job_id {
+                guard.job.stage = Some(stage.to_string());
+            }
         }
     }
 
@@ -241,7 +243,7 @@ impl LogStore {
             };
         };
         let oldest_seq = guard.entries.front().map(|e| e.seq);
-        let truncated_before = oldest_seq.filter(|&oldest| since > 0 && oldest > since + 1);
+        let truncated_before = oldest_seq.filter(|&oldest| since > 0 && oldest > since.saturating_add(1));
         let lines: Vec<LogEntry> = guard
             .entries
             .iter()
@@ -269,6 +271,18 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_can_read_the_job_after_the_session_writes_its_first_log() {
+        let store = LogStore::default();
+        let id = store.try_start_job("join", false).unwrap();
+        store.push(id, LogStream::Stdout, "connected");
+        let status = store.snapshot_since(u64::MAX);
+        assert_eq!(status.job.job_id, id);
+        assert_eq!(status.truncated_before, None);
+        assert!(status.lines.is_empty());
+        assert_eq!(store.snapshot_since(0).lines.len(), 1);
+    }
 
     #[test]
     fn ring_buffer_caps_capacity_and_streams_incrementally() {

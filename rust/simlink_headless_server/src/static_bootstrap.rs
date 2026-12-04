@@ -968,10 +968,14 @@ impl StaticBootstrapDriver {
     }
 
     fn emit(&mut self, corr: u64, kind: &str, fields: Vec<String>, requester: Option<crate::ConnId>) {
+        self.emit_at_tick(self.observed_tick, corr, kind, fields, requester);
+    }
+
+    fn emit_at_tick(&mut self, tick: u64, corr: u64, kind: &str, fields: Vec<String>, requester: Option<crate::ConnId>) {
         self.pending_events.push(RoutedEvent {
             event: m::Event {
                 seq: 0,
-                tick: self.observed_tick,
+                tick,
                 corr,
                 kind: kind.into(),
                 fields,
@@ -1359,6 +1363,37 @@ impl StaticBootstrapDriver {
             );
         }
         encode_ack(cmd.corr, &cmd.verb, Vec::new())
+    }
+
+    fn handle_request_snapshot(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
+        let [since] = cmd.args.as_slice() else { return Err(RefusalCode::BadLine); };
+        let since = m::dec_opt(since).map(parse_field::<i64>).transpose()?;
+        if let Some(conn) = self.request_connection {
+            let snapshot = self.snapshot_since(since.unwrap_or(-1));
+            let mut fields = vec![snapshot.wire_body()];
+            let kind = if since.is_some() {
+                fields.push("0".into());
+                "SnapshotDelta"
+            } else {
+                "FullSnapshot"
+            };
+            self.emit_at_tick(snapshot.tick.max(0) as u64, cmd.corr, kind, fields, Some(conn));
+        }
+        encode_ack(cmd.corr, &cmd.verb, Vec::new())
+    }
+
+    fn snapshot_since(&self, since: i64) -> WorldSnapshot {
+        if since < 0 || since < self.snapshot_tick {
+            return self.snapshot_model();
+        }
+        WorldSnapshot {
+            tick: self.snapshot_tick,
+            world_name: STATIC_WORLD_NAME.into(),
+            save_name: STATIC_SAVE_NAME.into(),
+            speed: "Normal".into(),
+            sims: Vec::new(),
+            objects: Vec::new(),
+        }
     }
 
     fn handle_request_world(&mut self, cmd: &Command) -> Result<Vec<u8>, RefusalCode> {
@@ -2268,6 +2303,7 @@ impl StaticBootstrapDriver {
                 encode_ack(cmd.corr, &cmd.verb, Vec::new())
             }
             "RequestWorld" => self.handle_request_world(cmd),
+            "RequestSnapshot" => self.handle_request_snapshot(cmd),
             "ClaimSim" => self.handle_claim_sim(cmd),
             "ReleaseSim" => self.handle_release_sim(cmd),
             "SetClientRole" => self.handle_set_client_role(cmd),
@@ -2379,17 +2415,7 @@ impl GameDriver for StaticBootstrapDriver {
     }
 
     fn snapshot(&mut self, since: i64) -> Result<Option<WorldSnapshot>, DriverError> {
-        if since < 0 || since < self.snapshot_tick {
-            return Ok(Some(self.snapshot_model()));
-        }
-        Ok(Some(WorldSnapshot {
-            tick: self.snapshot_tick,
-            world_name: STATIC_WORLD_NAME.into(),
-            save_name: STATIC_SAVE_NAME.into(),
-            speed: "Normal".into(),
-            sims: Vec::new(),
-            objects: Vec::new(),
-        }))
+        Ok(Some(self.snapshot_since(since)))
     }
 
     fn admin_request(&mut self, request: &crate::admin::Request) -> Result<String, DriverError> {

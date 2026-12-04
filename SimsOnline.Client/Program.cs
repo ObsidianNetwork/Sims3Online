@@ -771,7 +771,7 @@ internal static class Program
         {
             // The join's replies go to the join drain as read; each later line gets the event loop's receive-time
             // handling, as when its receive task started after the join.
-            JoinReplies joinReplies = new(joinId, lineWire != null);
+            JoinReplies joinReplies = new(joinId);
             try
             {
                 while (!receiveCts.Token.IsCancellationRequested)
@@ -940,7 +940,7 @@ internal static class Program
             // before sending the next command. part 2 adds a reply-only FullSnapshot
             // (~15s over the chunked bridge) so the mirror world-syncs at join time.
             // from the receive queue, which logged each line as it arrived.
-            JoinReplies joinReplies = new(joinId, lineWire != null);
+            JoinReplies joinReplies = new(joinId);
             while (!joinReplies.Complete)
             {
                 string line = await ReadLineOrEofAsync();
@@ -3457,24 +3457,37 @@ internal static class Program
         private bool _accepted;
         private bool _joined;
         private bool _snapshot;
-        private readonly bool _failOnRejection;
 
-        public JoinReplies(Guid joinId, bool failOnRejection = false)
+        public JoinReplies(Guid joinId)
         {
             _joinId = joinId.ToString("D");
-            _failOnRejection = failOnRejection;
         }
 
         public bool Complete => _accepted && _joined && _snapshot;
 
         public void Observe(string line)
         {
-            if (_failOnRejection && line.Contains("\"command_rejected\"", StringComparison.Ordinal)
-                && line.Contains(_joinId, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("JoinSession refused: " + line);
+            if (line.Contains("\"command_rejected\"", StringComparison.Ordinal)
+                && DecodeOrNull(line) is ServerEvent.CommandRejected rejection
+                && rejection.CommandId.ToString("D") == _joinId)
+                throw new IOException("JoinSession refused: " + rejection.Reason);
             if (line.Contains("\"command_accepted\"", StringComparison.Ordinal) && line.Contains(_joinId, StringComparison.OrdinalIgnoreCase)) _accepted = true;
             if (line.Contains("\"session_joined\"", StringComparison.Ordinal)) _joined = true;
             if (line.Contains("\"full_snapshot\"", StringComparison.Ordinal)) _snapshot = true;
+        }
+
+        // A line that only mentions command_rejected (or a damaged one) is not a refusal of this join.
+        private static ServerEvent? DecodeOrNull(string line)
+        {
+            try
+            {
+                return PublicProtocolCodec.DecodeEvent(line);
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException || ex is FormatException
+                || ex is InvalidOperationException || ex is ArgumentException || ex is KeyNotFoundException)
+            {
+                return null;
+            }
         }
     }
 

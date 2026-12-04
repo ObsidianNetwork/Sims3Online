@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::config::{find_executable, find_pwsh_or_powershell, LauncherConfig, UpdateChannel};
+#[cfg(windows)]
+use crate::config::find_pwsh_or_powershell;
+use crate::config::{find_executable, LauncherConfig, UpdateChannel};
 use crate::json::{parse_json, JsonObj, JsonValue};
 use crate::sha256::{constant_time_hex_eq, sha256_file};
 
@@ -523,7 +525,7 @@ pub fn apply_update(
 
     let archive_asset = select_archive_asset(&release.assets).ok_or_else(|| {
         format!(
-            "release '{}' has no downloadable .zip or .tar.gz asset",
+            "release '{}' has no downloadable player runtime archive",
             release.tag_name
         )
     })?;
@@ -579,8 +581,11 @@ fn select_archive_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         .iter()
         .filter(|a| {
             let lower = a.name.to_ascii_lowercase();
+            // The tagged release also includes two standalone server builds.
             (lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz"))
-                && !lower.ends_with(".sha256")
+                && !lower.starts_with("simlink_headless_server-")
+                && !lower.starts_with("simsonline-linux-x64-")
+                && !lower.starts_with("sims3online-linux-x64-")
         })
         .collect();
     if candidates.is_empty() {
@@ -588,9 +593,11 @@ fn select_archive_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     }
     candidates.sort_by_key(|a| {
         let lower = a.name.to_ascii_lowercase();
+        let player_bundle = lower.starts_with("simsonline-win-x64-")
+            || lower.starts_with("sims3online-win-x64-");
         let win_score = if lower.contains("win") { 0 } else { 1 };
         let zip_score = if lower.ends_with(".zip") { 0 } else { 1 };
-        (win_score, zip_score, lower)
+        (!player_bundle, win_score, zip_score, lower)
     });
     candidates.into_iter().next()
 }
@@ -753,6 +760,21 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
                 }
             }
         }
+        #[cfg(not(windows))]
+        if let Some(unzip) = find_executable("unzip") {
+            let out = Command::new(unzip)
+                .arg("-oq")
+                .arg(archive_path)
+                .arg("-d")
+                .arg(dest_dir)
+                .output()
+                .map_err(|e| format!("failed running unzip: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("unzip extraction failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            return Ok(());
+        }
+        // BSD tar can also extract ZIP archives.
         if let Some(tar) = find_executable("tar") {
             let out = Command::new(tar)
                 .arg("-xf")
@@ -765,7 +787,8 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
                 return Ok(());
             }
         }
-        return Err("failed extracting .zip archive (neither Expand-Archive nor tar succeeded)".to_string());
+        let extractor = if cfg!(windows) { "Expand-Archive" } else { "unzip" };
+        return Err(format!("failed extracting .zip archive with {extractor} or a ZIP-capable tar"));
     }
 
     Err(format!(
@@ -1174,6 +1197,28 @@ mod tests {
 
         *stop.lock().unwrap() = true;
         let _ = handle.join();
+    }
+
+    #[test]
+    fn chooses_the_player_archive_from_a_tagged_release() {
+        let asset = |name: &str| ReleaseAsset {
+            name: name.to_string(),
+            download_url: String::new(),
+            size: 0,
+        };
+        let mut assets = vec![
+            asset("simlink_headless_server-win-x64-v0.2.0.zip"),
+            asset("Sims3Online-linux-x64-v0.2.0.tar.gz"),
+            asset("SHA256SUMS.txt"),
+        ];
+        assert!(select_archive_asset(&assets).is_none());
+        assets.push(asset("extras-win.zip"));
+        for prefix in ["SimsOnline", "Sims3Online"] {
+            let bundle = asset(&format!("{prefix}-win-x64-v0.2.0.zip"));
+            assets.push(bundle.clone());
+            assert_eq!(select_archive_asset(&assets), Some(&bundle));
+            assets.pop();
+        }
     }
 
     #[test]

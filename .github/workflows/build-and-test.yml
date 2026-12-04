@@ -235,3 +235,26 @@ jobs:
 
       - name: Run the SimLink cases, failing on any skip
         run: dotnet run --project DedicatedServer.Tests/SimsOnline.DedicatedServer.Tests.csproj -- --filter SimLink --fail-on-skip
+
+  launcher-windows:
+    # The player launcher's own tests and lints. release.yml runs them only when a release is cut, so a pull request
+    # that changes host selection, claims or the updater was never tested before this job.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the Windows player launcher
+        shell: pwsh
+        working-directory: rust/sims3online_launcher
+        run: cargo test --locked
+
+      - name: Lint the Windows player launcher
+        shell: pwsh
+        working-directory: rust/sims3online_launcher
+        run: cargo clippy --locked --all-targets -- -D warnings

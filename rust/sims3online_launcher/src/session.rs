@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::LauncherConfig;
 use crate::game_detect::detect_environment;
-use crate::json::{JsonObj, JsonValue};
+use crate::json::{parse_json, JsonObj, JsonValue};
 use crate::logs::{LogStore, LogStream};
 use crate::wire;
 
@@ -109,6 +109,8 @@ pub struct ActiveSessionInfo {
     pub started_ms: Option<u64>,
     pub last_exit_code: Option<i32>,
     pub error: Option<String>,
+    join: Option<JoinRequest>,
+    played: bool,
 }
 
 impl Default for ActiveSessionInfo {
@@ -124,11 +126,34 @@ impl Default for ActiveSessionInfo {
             started_ms: None,
             last_exit_code: None,
             error: None,
+            join: None,
+            played: false,
         }
     }
 }
 
 impl ActiveSessionInfo {
+    fn finish(&mut self, code: i32) {
+        self.active = false;
+        self.pid = None;
+        self.last_exit_code = Some(code);
+        if code == 0 {
+            self.stage = "Stopped".into();
+            self.error = None;
+        } else if self.kind == Some(SessionKind::Client) {
+            self.stage = if self.played { "Disconnected" } else { "Could not join" }.into();
+            if self.error.is_none() {
+                self.error = Some(if self.played {
+                    "The session ended unexpectedly. Rejoin to check whether your Sim is available."
+                } else {
+                    "The client stopped before you could play. Check the host and game setup, then try again."
+                }.into());
+            }
+        } else {
+            self.stage = format!("Exited ({code})");
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut obj = JsonObj::new()
             .insert("active", self.active)
@@ -138,6 +163,15 @@ impl ActiveSessionInfo {
             .insert_opt_str("share_address", self.share_address.as_deref())
             .insert_opt_str("sim_name", self.sim_name.as_deref())
             .insert_opt_str("error", self.error.as_deref());
+        let retry = self.join.as_ref().filter(|_| !self.active && self.last_exit_code.is_some_and(|code| code != 0));
+        obj = obj.insert("retry_join", retry.map_or(JsonValue::Null, |join| {
+            JsonObj::new()
+                .insert("server", join.server.as_str())
+                .insert("sim", join.sim.as_str())
+                .insert("player", u64::from(join.player))
+                .insert("display", join.display.as_str())
+                .build()
+        }));
         obj = match self.pid {
             Some(pid) => obj.insert("pid", u64::from(pid)),
             None => obj.insert("pid", JsonValue::Null),
@@ -164,6 +198,7 @@ struct TrackedChild {
 struct SessionInner {
     info: ActiveSessionInfo,
     tracked: Option<TrackedChild>,
+    current_job: Option<u64>,
 }
 
 /// Manages at most one tracked Host or Join child process at a time.
@@ -180,14 +215,7 @@ impl SessionManager {
         if let Some(tracked) = guard.tracked.as_mut() {
             if let Ok(Some(status)) = tracked.child.try_wait() {
                 let code = status.code().unwrap_or(1);
-                guard.info.active = false;
-                guard.info.pid = None;
-                guard.info.last_exit_code = Some(code);
-                guard.info.stage = if code == 0 {
-                    "Stopped".to_string()
-                } else {
-                    format!("Exited ({code})")
-                };
+                guard.info.finish(code);
                 guard.tracked = None;
                 clear_pid_file(data_dir);
             }
@@ -211,16 +239,33 @@ impl SessionManager {
             "The Sims 3 executable (TS3W.exe) was not found. Configure your Game Folder first."
                 .to_string()
         })?;
-        let save = if req.save.trim().is_empty() {
-            env_info
-                .profile
-                .saves
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "Sunset Valley.sims3".to_string())
+        let profile = env_info.profile.profile_dir.as_deref().ok_or(
+            "The selected Sims 3 profile is unavailable. Choose an existing profile in Settings."
+        )?;
+        let saves = &env_info.profile.saves;
+        let requested = req.save.trim();
+        let save = if requested.is_empty() {
+            saves.first().ok_or_else(|| format!(
+                "There are no saves in {profile}. Save a game in The Sims 3, then refresh the launcher."
+            ))?
         } else {
-            req.save.trim().to_string()
+            let with_extension = format!("{requested}.sims3");
+            saves.iter().find(|s| s.eq_ignore_ascii_case(requested) || s.eq_ignore_ascii_case(&with_extension))
+                .ok_or_else(|| format!("Save '{requested}' is unavailable in {profile}. Refresh and choose an existing save."))?
         };
+        #[cfg(windows)]
+        if !req.dry_run {
+            // The native Windows game loads by save name from its own Documents profile.
+            // Redirecting only the controller's checkpoint lookup can select two different worlds.
+            let native = crate::game_detect::native_profile_dir().ok_or(
+                "The native Sims 3 Documents profile is unavailable. Start The Sims 3 once to create it."
+            )?;
+            let selected_path = Path::new(profile).canonicalize().map_err(|e| format!("Cannot open the selected profile: {e}"))?;
+            let native_path = native.canonicalize().map_err(|e| format!("Cannot open the game's profile: {e}"))?;
+            if !selected_path.to_string_lossy().eq_ignore_ascii_case(&native_path.to_string_lossy()) {
+                return Err(format!("This game loads host saves from {}. Choose that profile in Settings before hosting.", native.display()));
+            }
+        }
         let bind = if req.bind.trim().is_empty() {
             cfg.host_bind.clone()
         } else {
@@ -243,7 +288,7 @@ impl SessionManager {
                 "--ts3".to_string(),
                 ts3,
                 "--save".to_string(),
-                save,
+                save.clone(),
                 "--listen".to_string(),
                 bind,
                 "--state-file".to_string(),
@@ -289,27 +334,22 @@ impl SessionManager {
         })?;
         let saves_dir = PathBuf::from(&profile_dir).join("Saves");
 
-        let resolved_sim = if req.dry_run && sim_query.bytes().all(|b| b.is_ascii_digit()) {
-            wire::SimInfo {
-                id: sim_query.to_string(),
+        let (resolved_sim, client_wire) = if req.dry_run {
+            let id = if sim_query.bytes().all(|b| b.is_ascii_digit()) {
+                sim_query.to_string()
+            } else {
+                format!("<resolved-from-{sim_query}>")
+            };
+            let sim = wire::SimInfo {
+                id,
                 name: sim_query.to_string(),
                 owner: None,
-            }
-        } else if req.dry_run {
-            wire::SimInfo {
-                id: format!("<resolved-from-{sim_query}>"),
-                name: sim_query.to_string(),
-                owner: None,
-            }
-        } else if sim_query.bytes().all(|b| b.is_ascii_digit()) {
-            wire::SimInfo {
-                id: sim_query.to_string(),
-                name: sim_query.to_string(),
-                owner: None,
-            }
+            };
+            (sim, "line")
         } else {
-            let sims = wire::query_server_sims(server, req.player, Duration::from_secs(15))?;
-            wire::resolve_sim_selection(&sims, sim_query, req.player)?
+            let roster = wire::query_server_roster(server, req.player, Duration::from_secs(15))?;
+            let sim = wire::resolve_sim_selection(&roster.sims, sim_query, req.player)?;
+            (sim, roster.wire)
         };
 
         let display = if req.display.trim().is_empty() {
@@ -334,7 +374,7 @@ impl SessionManager {
             "--endpoint".to_string(),
             server.to_string(),
             "--wire".to_string(),
-            "line".to_string(),
+            client_wire.to_string(),
             "--player".to_string(),
             req.player.to_string(),
             "--display".to_string(),
@@ -416,25 +456,22 @@ impl SessionManager {
                 started_ms: None,
                 last_exit_code: Some(0),
                 error: None,
+                join: None,
+                played: false,
             });
         }
 
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "session lock poisoned".to_string())?;
-            let active_kind = guard.info.kind;
-            if let Some(tracked) = guard.tracked.as_mut() {
-                let tracked_pid = tracked.pid;
-                if tracked.child.try_wait().ok().flatten().is_none() {
-                    return Err(format!(
-                        "a {} session (PID {tracked_pid}) is already running. Stop it first.",
-                        active_kind.map(SessionKind::as_str).unwrap_or("session")
-                    ));
-                }
-                guard.tracked = None;
+        let mut guard = self.inner.lock().map_err(|_| "session lock poisoned".to_string())?;
+        let active_kind = guard.info.kind;
+        if let Some(tracked) = guard.tracked.as_mut() {
+            let tracked_pid = tracked.pid;
+            if tracked.child.try_wait().ok().flatten().is_none() {
+                return Err(format!(
+                    "a {} session (PID {tracked_pid}) is already running. Stop it first.",
+                    active_kind.map(SessionKind::as_str).unwrap_or("session")
+                ));
             }
+            guard.tracked = None;
         }
 
         fs::create_dir_all(data_dir.join("logs"))
@@ -484,17 +521,21 @@ impl SessionManager {
             started_ms: Some(now_ms()),
             last_exit_code: None,
             error: None,
+            played: false,
+            join: plan.resolved_sim.as_ref().and_then(|sim| Some(JoinRequest {
+                server: extract_arg(&plan.args, "--endpoint")?,
+                sim: sim.id.clone(),
+                player: extract_arg(&plan.args, "--player")?.parse().ok()?,
+                display: extract_arg(&plan.args, "--display")?,
+                dry_run: false,
+            })),
         };
 
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "session lock poisoned".to_string())?;
-            guard.info = info.clone();
-            guard.tracked = Some(TrackedChild { pid, child });
-        }
-        logs.set_stage(&initial_stage);
+        guard.info = info.clone();
+        guard.tracked = Some(TrackedChild { pid, child });
+        guard.current_job = Some(job_id);
+        drop(guard);
+        logs.set_stage(job_id, &initial_stage);
         logs.push(
             job_id,
             LogStream::Meta,
@@ -503,14 +544,19 @@ impl SessionManager {
 
         let mgr_out = self.clone();
         let logs_out = logs.clone();
-        let kind = plan.kind;
+        let mut progress = SessionProgress::new(
+            plan.kind,
+            extract_arg(&plan.args, "--player").and_then(|id| id.parse().ok()),
+            extract_arg(&plan.args, "--claim-sim").and_then(|id| id.parse().ok()),
+        );
         let out_handle = thread::spawn(move || {
             if let Some(out) = stdout {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
-                    if let Some(stage) = parse_friendly_session_stage(kind, &line) {
-                        mgr_out.update_stage(stage);
-                        logs_out.set_stage(stage);
+                    if let Some(stage) = progress.observe(&line) {
+                        if mgr_out.update_stage(job_id, stage) {
+                            logs_out.set_stage(job_id, stage);
+                        }
                     }
                     if wait_for_exit {
                         println!("{line}");
@@ -521,10 +567,14 @@ impl SessionManager {
         });
 
         let logs_err = logs.clone();
+        let mgr_err = self.clone();
         let err_handle = thread::spawn(move || {
             if let Some(err) = stderr {
                 let reader = BufReader::new(err);
                 for line in reader.lines().map_while(Result::ok) {
+                    if let Some(reason) = line.strip_prefix("IO error: JoinSession refused: ") {
+                        mgr_err.note_join_refusal(job_id, reason);
+                    }
                     if wait_for_exit {
                         eprintln!("{line}");
                     }
@@ -536,7 +586,7 @@ impl SessionManager {
         if wait_for_exit {
             let _ = out_handle.join();
             let _ = err_handle.join();
-            let code = self.wait_for_tracked(data_dir)?;
+            let code = self.wait_for_tracked(data_dir, job_id)?.unwrap_or(0);
             if code != 0 {
                 return Err(format!("session exited with code {code}"));
             }
@@ -547,7 +597,7 @@ impl SessionManager {
             thread::spawn(move || {
                 let _ = out_handle.join();
                 let _ = err_handle.join();
-                if let Ok(code) = mgr_watch.wait_for_tracked(&data_dir_buf) {
+                if let Ok(Some(code)) = mgr_watch.wait_for_tracked(&data_dir_buf, job_id) {
                     logs_watch.push(
                         job_id,
                         LogStream::Meta,
@@ -560,39 +610,44 @@ impl SessionManager {
         Ok(info)
     }
 
-    fn update_stage(&self, stage: &str) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.info.stage = stage.to_string();
+    fn note_join_refusal(&self, job_id: u64, reason: &str) {
+        let Ok(mut guard) = self.inner.lock() else { return };
+        if guard.current_job == Some(job_id) && guard.info.kind == Some(SessionKind::Client)
+            && guard.info.last_exit_code != Some(0)
+        {
+            guard.info.error = Some(format!("The host declined your join request. {}", reason.trim()));
         }
     }
 
-    fn wait_for_tracked(&self, data_dir: &Path) -> Result<i32, String> {
+    fn update_stage(&self, job_id: u64, stage: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else { return false };
+        if guard.current_job != Some(job_id) || !guard.info.active { return false; }
+        guard.info.stage = stage.into();
+        if stage == "Playing" {
+            guard.info.played = true;
+        }
+        true
+    }
+
+    fn wait_for_tracked(&self, data_dir: &Path, job_id: u64) -> Result<Option<i32>, String> {
         loop {
             {
                 let mut guard = self
                     .inner
                     .lock()
                     .map_err(|_| "session lock poisoned".to_string())?;
-                let Some(tracked) = guard.tracked.as_mut() else {
-                    return Ok(guard.info.last_exit_code.unwrap_or(0));
-                };
+                if guard.current_job != Some(job_id) { return Ok(None); }
+                let Some(tracked) = guard.tracked.as_mut() else { return Ok(guard.info.last_exit_code); };
                 if let Some(status) = tracked
                     .child
                     .try_wait()
                     .map_err(|e| format!("failed checking child status: {e}"))?
                 {
                     let code = status.code().unwrap_or(1);
-                    guard.info.active = false;
-                    guard.info.pid = None;
-                    guard.info.last_exit_code = Some(code);
-                    guard.info.stage = if code == 0 {
-                        "Stopped".to_string()
-                    } else {
-                        format!("Exited ({code})")
-                    };
+                    guard.info.finish(code);
                     guard.tracked = None;
                     clear_pid_file(data_dir);
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
             }
             thread::sleep(Duration::from_millis(150));
@@ -601,61 +656,119 @@ impl SessionManager {
 
     /// Stops ONLY the tracked child PID started by this launcher (never touches unrelated processes).
     pub fn stop(&self, data_dir: &Path) -> Result<Option<u32>, String> {
-        let mut stopped_pid: Option<u32> = None;
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "session lock poisoned".to_string())?;
-            if let Some(mut tracked) = guard.tracked.take() {
-                let pid = tracked.pid;
-                terminate_pid_or_child(&mut tracked.child, pid)?;
-                guard.info.active = false;
-                guard.info.pid = None;
-                guard.info.stage = "Stopped".to_string();
-                stopped_pid = Some(pid);
-            }
-        }
-
-        if stopped_pid.is_none() {
-            if let Some(pid) = read_pid_file(data_dir) {
-                terminate_pid(pid)?;
-                stopped_pid = Some(pid);
-            }
-        }
+        let mut guard = self.inner.lock().map_err(|_| "session lock poisoned".to_string())?;
+        let stopped_pid = if let Some(tracked) = guard.tracked.as_mut() {
+            let pid = tracked.pid;
+            terminate_pid_or_child(&mut tracked.child, pid)?;
+            guard.tracked = None;
+            guard.info.finish(0);
+            Some(pid)
+        } else if let Some(pid) = read_pid_file(data_dir) {
+            terminate_pid(pid)?;
+            Some(pid)
+        } else {
+            None
+        };
         clear_pid_file(data_dir);
         Ok(stopped_pid)
     }
 }
 
-pub fn parse_friendly_session_stage(kind: SessionKind, line: &str) -> Option<&'static str> {
-    match kind {
-        SessionKind::Client => {
-            if line.contains("client_ts3_starting") {
-                Some("Starting The Sims 3")
-            } else if line.contains("world_requested") {
-                Some("Downloading host world")
-            } else if line.contains("world_received") {
-                Some("Loading world")
-            } else if line.contains("client_ts3_session_ready")
-                || line.contains("\"session_joined\"")
-            {
-                Some("Joining session")
-            } else if line.contains("\"sim_claimed\"") {
-                Some("Playing")
-            } else {
-                None
-            }
-        }
-        SessionKind::Host => {
-            if line.contains("session-starting") || line.contains("load save") {
+struct SessionProgress {
+    kind: SessionKind,
+    player: Option<u64>,
+    sim: Option<u64>,
+    claim_command: Option<String>,
+    early_rejections: std::collections::VecDeque<String>,
+    claim_settled: bool,
+}
+
+impl SessionProgress {
+    fn new(kind: SessionKind, player: Option<u64>, sim: Option<u64>) -> Self {
+        Self { kind, player, sim, claim_command: None, early_rejections: Default::default(), claim_settled: false }
+    }
+
+    fn observe(&mut self, line: &str) -> Option<&'static str> {
+        if self.kind == SessionKind::Host {
+            return if line.contains("session-starting") || line.contains("load save") {
                 Some("Loading host world")
             } else if line.contains("session-started") || line.contains("Listening") {
                 Some("Hosting — friends can join")
             } else {
                 None
-            }
+            };
         }
+        // Both wire codecs log ordinary controller records as "[UTC] kind: payload".
+        let record = line.strip_prefix('[').and_then(|l| l.split_once("] ")).map_or(line, |(_, r)| r);
+        let (kind, payload) = record.split_once(": ")?;
+        match kind {
+            "client_ts3_starting" => Some("Starting The Sims 3"),
+            "world_requested" => Some("Downloading host world"),
+            "world_received" => Some("Loading world"),
+            "client_ts3_session_ready" => Some("Joining session"),
+            "sent" if payload.contains("\"claim_sim\"") => {
+                let message = parse_json(payload).ok()?;
+                if message.get("command")?.as_str()? != "claim_sim" || self.sim? != exact_id(&message, "simObjectId")? {
+                    return None;
+                }
+                let id = message.get("commandId")?.as_str()?;
+                self.claim_command = Some(id.to_owned());
+                let rejected = self.early_rejections.iter().any(|early| early.eq_ignore_ascii_case(id));
+                self.early_rejections.clear();
+                if rejected {
+                    self.claim_settled = true;
+                    return Some("Sim claim refused");
+                }
+                None
+            }
+            "received" => {
+                // Avoid scanning or decoding the body of each high-frequency animation frame.
+                if let Some((kind, _)) = payload.strip_prefix(r#"{"$type":""#).and_then(|s| s.split_once('"')) {
+                    if !matches!(kind, "session_joined" | "sim_claimed" | "sim_released" | "command_rejected") {
+                        return None;
+                    }
+                }
+                self.received(&parse_json(payload).ok()?)
+            }
+            _ => None,
+        }
+    }
+
+    fn received(&mut self, event: &JsonValue) -> Option<&'static str> {
+        match event.get("$type")?.as_str()? {
+            "command_rejected" => {
+                let id = event.get("commandId")?.as_str()?;
+                if self.claim_command.as_ref().is_some_and(|claim| claim.eq_ignore_ascii_case(id)) {
+                    self.claim_settled = true;
+                    return Some("Sim claim refused");
+                }
+                if !self.claim_settled && self.claim_command.is_none() {
+                    // The socket reader can print the refusal before the writer logs its sent claim.
+                    if self.early_rejections.len() == 8 {
+                        self.early_rejections.pop_front();
+                    }
+                    self.early_rejections.push_back(id.to_owned());
+                }
+                None
+            }
+            kind if exact_id(event, "playerId")? == self.player? => match kind {
+                "session_joined" if !self.claim_settled => Some("Joining session"),
+                "sim_claimed" | "sim_released" if exact_id(event, "simObjectId")? == self.sim? => {
+                    self.claim_settled = true;
+                    Some(if kind == "sim_claimed" { "Playing" } else { "Sim released" })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn exact_id(event: &JsonValue, key: &str) -> Option<u64> {
+    match event.get(key)? {
+        JsonValue::Int(id) => u64::try_from(*id).ok(),
+        JsonValue::Uint(id) => Some(*id),
+        _ => None,
     }
 }
 
@@ -779,6 +892,72 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn interrupted_join_offers_original_identity_and_a_voluntary_stop_does_not() {
+        let mut info = ActiveSessionInfo {
+            active: true,
+            kind: Some(SessionKind::Client),
+            stage: "Sim released".into(),
+            played: true,
+            join: Some(JoinRequest {
+                server: "127.0.0.1:34019".into(),
+                sim: "18031287978496800304".into(),
+                player: 2,
+                display: "Jordan".into(),
+                dry_run: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(info.to_json().get("retry_join"), Some(&JsonValue::Null));
+        info.finish(1);
+        assert_eq!(info.stage, "Disconnected");
+        let snapshot = info.to_json();
+        let retry = snapshot.get("retry_join").unwrap();
+        assert_eq!(retry.get("sim").and_then(JsonValue::as_str), Some("18031287978496800304"));
+        assert_eq!(retry.get("player").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(retry.get("display").and_then(JsonValue::as_str), Some("Jordan"));
+        assert_eq!(retry.get("server").and_then(JsonValue::as_str), Some("127.0.0.1:34019"));
+        info.finish(0);
+        assert_eq!(info.stage, "Stopped");
+        assert_eq!(info.to_json().get("retry_join"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn an_old_controller_cannot_change_or_reap_a_new_join() {
+        let manager = SessionManager::default();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.current_job = Some(2);
+            inner.info.active = true;
+            inner.info.stage = "Joining session".into();
+        }
+        assert!(!manager.update_stage(1, "Playing"));
+        assert_eq!(manager.wait_for_tracked(Path::new("."), 1).unwrap(), None);
+        assert_eq!(manager.snapshot(Path::new(".")).stage, "Joining session");
+        assert!(manager.update_stage(2, "Playing"));
+    }
+
+    #[test]
+    fn the_current_controllers_join_refusal_survives_exit() {
+        let manager = SessionManager::default();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.current_job = Some(2);
+            inner.info.active = true;
+            inner.info.kind = Some(SessionKind::Client);
+        }
+        manager.note_join_refusal(1, "From a previous run");
+        assert!(manager.snapshot(Path::new(".")).error.is_none());
+        manager.note_join_refusal(2, "Player slot unavailable");
+        manager.inner.lock().unwrap().info.finish(1);
+        let info = manager.snapshot(Path::new("."));
+        assert_eq!(info.stage, "Could not join");
+        assert_eq!(info.error.as_deref(), Some("The host declined your join request. Player slot unavailable"));
+        manager.inner.lock().unwrap().info.finish(0);
+        manager.note_join_refusal(2, "From a stopped run");
+        assert!(manager.snapshot(Path::new(".")).error.is_none());
+    }
+
     fn temp_dir_for(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -791,13 +970,10 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn plans_host_and_join_commands_with_exact_flags_and_env() {
-        let root = temp_dir_for("plan");
+    fn player_environment(root: &Path) -> LauncherConfig {
         let game = root.join("Game");
         let profile = root.join("Profile");
         let runtime = root.join("Runtime");
-        let data = root.join("Data");
         fs::create_dir_all(game.join("Game").join("Bin")).unwrap();
         fs::write(game.join("Game").join("Bin").join("TS3W.exe"), b"ts3").unwrap();
         fs::create_dir_all(profile.join("Saves").join("Sunset Valley.sims3")).unwrap();
@@ -805,14 +981,20 @@ mod tests {
         fs::write(runtime.join("SimsOnline.DedicatedServer.exe"), b"srv").unwrap();
         fs::write(runtime.join("SimsOnline.Client.exe"), b"cli").unwrap();
 
-        let cfg = LauncherConfig {
+        LauncherConfig {
             game_dir: Some(game.display().to_string()),
             profile_dir: Some(profile.display().to_string()),
             runtime_dir: Some(runtime.display().to_string()),
             player_name: "Alice".to_string(),
             ..LauncherConfig::default()
-        };
+        }
+    }
 
+    #[test]
+    fn plans_host_and_join_commands_with_exact_flags_and_env() {
+        let root = temp_dir_for("plan");
+        let cfg = player_environment(&root);
+        let data = root.join("Data");
         let mgr = SessionManager::default();
         let host_plan = mgr
             .plan_host(
@@ -867,26 +1049,58 @@ mod tests {
     }
 
     #[test]
-    fn maps_client_stages_and_tracks_stops_own_pid() {
-        assert_eq!(
-            parse_friendly_session_stage(SessionKind::Client, "client_ts3_starting: {}"),
-            Some("Starting The Sims 3")
-        );
-        assert_eq!(
-            parse_friendly_session_stage(SessionKind::Client, "world_requested: {}"),
-            Some("Downloading host world")
-        );
-        assert_eq!(
-            parse_friendly_session_stage(SessionKind::Client, "world_received: {}"),
-            Some("Loading world")
-        );
-        assert_eq!(
-            parse_friendly_session_stage(SessionKind::Client, r#"{"$type":"session_joined"}"#),
-            Some("Joining session")
-        );
-        assert_eq!(
-            parse_friendly_session_stage(SessionKind::Client, r#"{"$type":"sim_claimed"}"#),
-            Some("Playing")
-        );
+    fn a_real_numeric_join_requires_an_authoritative_roster() {
+        let root = temp_dir_for("numeric-roster");
+        let cfg = player_environment(&root);
+        let request = JoinRequest {
+            server: "127.0.0.1:invalid-port".to_string(),
+            sim: "18031287978496800304".to_string(),
+            player: 2,
+            display: "Alice".to_string(),
+            dry_run: false,
+        };
+        let error = SessionManager::default()
+            .plan_join(&cfg, &root.join("Data"), None, &request)
+            .expect_err("an unverified numeric claim must not reach the client controller");
+        assert!(error.contains("invalid server address"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn client_progress_tracks_only_its_own_player_and_exact_sim() {
+        let mut progress = SessionProgress::new(SessionKind::Client, Some(2), Some(18_031_287_978_496_800_304));
+        assert_eq!(progress.observe("client_ts3_starting: {}"), Some("Starting The Sims 3"));
+        assert_eq!(progress.observe("world_requested: {}"), Some("Downloading host world"));
+        assert_eq!(progress.observe("world_received: {}"), Some("Loading world"));
+        assert_eq!(progress.observe("client_ts3_session_ready: {}"), Some("Joining session"));
+        let joined = r#"[2026-12-04 01:00:00.000Z] received: {"$type":"session_joined","playerId":2}"#;
+        assert_eq!(progress.observe(joined), Some("Joining session"));
+        for other in [
+            r#"received: {"$type":"session_joined","playerId":1}"#,
+            r#"received: {"$type":"sim_claimed","playerId":1,"simObjectId":18031287978496800304}"#,
+            r#"received: {"$type":"sim_claimed","playerId":2,"simObjectId":18031287978496800305}"#,
+            r#"received: {"$type":"sim_claimed","playerId":2,"simObjectId":1.80312879784968e19}"#,
+            r#"received: {"$type":"other","note":"sim_claimed","playerId":2,"simObjectId":18031287978496800304}"#,
+        ] {
+            assert_eq!(progress.observe(other), None);
+        }
+        assert_eq!(progress.observe(r#"received: {"$type":"sim_claimed","simObjectId":18031287978496800304,"playerId":2}"#), Some("Playing"));
+        assert_eq!(progress.observe(joined), None);
+        assert_eq!(progress.observe(r#"received: {"$type":"sim_released","simObjectId":18031287978496800304,"playerId":1}"#), None);
+        assert_eq!(progress.observe(r#"received: {"$type":"sim_released","simObjectId":18031287978496800304,"playerId":2}"#), Some("Sim released"));
+    }
+
+    #[test]
+    fn a_claim_refusal_correlates_to_the_requested_command_in_either_log_order() {
+        let sent = r#"sent: {"command":"claim_sim","commandId":"A123","simObjectId":17}"#;
+        let refused = r#"received: {"$type":"command_rejected","commandId":"a123","reason":"already claimed"}"#;
+        let unrelated = r#"received: {"$type":"command_rejected","commandId":"b456","reason":"denied"}"#;
+        for (first, second) in [(sent, refused), (refused, sent)] {
+            let mut progress = SessionProgress::new(SessionKind::Client, Some(2), Some(17));
+            assert_eq!(progress.observe(first), None);
+            assert_eq!(progress.observe(unrelated), None);
+            assert_eq!(progress.observe(second), Some("Sim claim refused"));
+            assert_eq!(progress.observe(r#"received: {"$type":"session_joined","playerId":2}"#), None);
+        }
     }
 }

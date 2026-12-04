@@ -97,6 +97,46 @@ fn read_until_event(peer: &mut common::Peer, kind: &str) -> Event {
 }
 
 #[test]
+fn unjoined_snapshot_query_observes_claims_without_taking_over_the_player() {
+    let server = RunningServer::start_configured(
+        TcpListener::bind("127.0.0.1:0").unwrap(), None, || Ok(StaticBootstrapDriver::new()),
+        8, StreamOptions::default(),
+    ).unwrap();
+    let mut owner = common::Peer::connect(&server);
+    assert!(owner.exchange("CMD|1|JoinSession|1|7|416c696365|~").starts_with("ACK|1|JoinSession|"));
+    read_until_event_and_bulk(&mut owner, "FullSnapshot");
+    assert_eq!(owner.exchange(&format!("CMD|2|ClaimSim|2|7|{DEFAULT_ACTOR_ALICE}")),
+               format!("ACK|2|ClaimSim|{DEFAULT_ACTOR_ALICE}"));
+    let mut observer = common::Peer::connect(&server);
+    let alice_owner = |body: &str| {
+        let world = dec_record(body).unwrap();
+        let sims = dec_list(&world[4]).unwrap();
+        sims.iter().map(|sim| dec_record(sim).unwrap())
+            .find(|sim| sim[0] == DEFAULT_ACTOR_ALICE.to_string()).unwrap()[5].clone()
+    };
+    assert_eq!(observer.exchange("CMD|71|RequestSnapshot|71|7|~"), "ACK|71|RequestSnapshot");
+    let (event, body) = read_until_event_and_bulk(&mut observer, "FullSnapshot");
+    assert_eq!(event.corr, 71);
+    assert_eq!(alice_owner(&body), "7");
+    let tick = &dec_record(&body).unwrap()[0];
+    assert_eq!(event.tick.to_string(), *tick);
+    assert_eq!(observer.exchange(&format!("CMD|72|RequestSnapshot|72|7|{tick}")), "ACK|72|RequestSnapshot");
+    let (event, delta) = read_until_event_and_bulk(&mut observer, "SnapshotDelta");
+    assert_eq!(event.fields[1], "0");
+    assert_eq!(event.tick.to_string(), *tick);
+    assert!(dec_list(&dec_record(&delta).unwrap()[4]).unwrap().is_empty());
+    assert!(observer.exchange("CMD|73|RequestSnapshot|73|7|oops").starts_with("ERR|73|bad_line|"));
+
+    assert_eq!(owner.exchange(&format!("CMD|3|ReleaseSim|3|7|{DEFAULT_ACTOR_ALICE}")), "ACK|3|ReleaseSim");
+    assert_eq!(observer.exchange("CMD|74|RequestSnapshot|74|7|~"), "ACK|74|RequestSnapshot");
+    let (_, body) = read_until_event_and_bulk(&mut observer, "FullSnapshot");
+    assert_eq!(alice_owner(&body), "~");
+    // A subsequent request on the owner's own socket fences earlier responses.
+    assert_eq!(owner.exchange("CMD|4|RequestSnapshot|4|7|~"), "ACK|4|RequestSnapshot");
+    assert_eq!(read_until_event_and_bulk(&mut owner, "FullSnapshot").0.corr, 4);
+}
+
+#[test]
 fn static_bootstrap_publishes_unclaimed_visible_state_and_posture_on_attach() {
     let server = RunningServer::start_configured(
         TcpListener::bind("127.0.0.1:0").unwrap(),

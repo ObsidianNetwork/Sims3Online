@@ -140,21 +140,7 @@ pub fn detect_environment(
 
 pub fn resolve_game_dir(configured: Option<&str>) -> Option<PathBuf> {
     if let Some(dir) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(dir);
-        if ts3w_in_game_dir(&p).is_file() {
-            return Some(p);
-        }
-        // Also tolerate if user selected TS3W.exe or Game\Bin directly.
-        if p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("TS3W.exe"))
-        {
-            if let Some(game_root) = p.parent().and_then(Path::parent).and_then(Path::parent) {
-                if ts3w_in_game_dir(game_root).is_file() {
-                    return Some(game_root.to_path_buf());
-                }
-            }
-        }
+        return selected_game_root(Path::new(dir));
     }
 
     if let Ok(env_path) = env::var("SIMSONLINE_TS3_PATH") {
@@ -203,6 +189,29 @@ pub fn resolve_game_dir(configured: Option<&str>) -> Option<PathBuf> {
     }
 
     None
+}
+
+fn selected_game_root(path: &Path) -> Option<PathBuf> {
+    if ts3w_in_game_dir(path).is_file() {
+        return Some(path.to_owned());
+    }
+    // The file picker can supply the executable or its enclosing Game/Bin directory.
+    let bin = if path.is_file() {
+        if !path.file_name()?.to_str()?.eq_ignore_ascii_case("TS3W.exe") {
+            return None;
+        }
+        path.parent()?
+    } else {
+        path
+    };
+    let game = bin.parent()?;
+    if !bin.file_name()?.to_str()?.eq_ignore_ascii_case("Bin")
+        || !game.file_name()?.to_str()?.eq_ignore_ascii_case("Game")
+        || !bin.join("TS3W.exe").is_file()
+    {
+        return None;
+    }
+    game.parent().map(Path::to_path_buf)
 }
 
 pub fn ts3w_in_game_dir(game_dir: &Path) -> PathBuf {
@@ -276,9 +285,7 @@ pub fn inspect_game_dir(game_dir: Option<&Path>) -> GameInstallInfo {
 pub fn resolve_profile_dir(configured: Option<&str>) -> Option<PathBuf> {
     if let Some(dir) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(dir);
-        if p.is_dir() {
-            return Some(p);
-        }
+        return p.is_dir().then_some(p);
     }
 
     if let Ok(explicit) = env::var("SIMSONLINE_TS3_DOCUMENTS") {
@@ -287,7 +294,10 @@ pub fn resolve_profile_dir(configured: Option<&str>) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    native_profile_dir()
+}
 
+pub fn native_profile_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(raw_docs) = reg_query_value(
@@ -375,12 +385,23 @@ pub fn list_saves(saves_dir: &Path) -> Vec<String> {
     };
     let mut names = Vec::new();
     for entry in entries.filter_map(Result::ok) {
+        if !entry.path().is_dir() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.to_ascii_lowercase().ends_with(".sims3") && !name.ends_with(".backup") {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".sims3") {
             names.push(name);
+        } else if let Some(canonical) = lower.strip_suffix(".lastgood.old")
+            .or_else(|| lower.strip_suffix(".lastgood"))
+            .filter(|stem| stem.ends_with(".sims3"))
+        {
+            // The controller can restore this slot even when its canonical directory is missing.
+            names.push(name[..canonical.len()].to_owned());
         }
     }
     names.sort_by_key(|s| s.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
 }
 
@@ -434,6 +455,7 @@ pub fn discover_runtime_tools(
         &[
             "SimsOnline.DedicatedServer.exe",
             "server/SimsOnline.DedicatedServer.exe",
+            "DedicatedServer-win-x64/SimsOnline.DedicatedServer.exe",
             "SimsOnline.DedicatedServer",
         ],
     );
@@ -442,6 +464,7 @@ pub fn discover_runtime_tools(
         &[
             "SimsOnline.Client.exe",
             "client/SimsOnline.Client.exe",
+            "SimsOnline.Client-win-x64/SimsOnline.Client.exe",
             "SimsOnline.Client",
         ],
     );
@@ -614,6 +637,51 @@ mod tests {
             std::process::id(),
             nanos
         ))
+    }
+
+    #[test]
+    fn discovers_both_controllers_in_an_extracted_release() {
+        let data = temp_dir_for("release-layout");
+        let runtime = data.join("runtime");
+        let server = runtime.join("DedicatedServer-win-x64/SimsOnline.DedicatedServer.exe");
+        let client = runtime.join("SimsOnline.Client-win-x64/SimsOnline.Client.exe");
+        for path in [&server, &client] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"exe").unwrap();
+        }
+        let tools = discover_runtime_tools(None, &data, None);
+        assert_eq!(tools.dedicated_server_exe.as_deref().map(Path::new), Some(server.as_path()));
+        assert_eq!(tools.client_exe.as_deref().map(Path::new), Some(client.as_path()));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn roster_lists_save_directories_and_recoverable_slots_once() {
+        let root = temp_dir_for("save-roster");
+        fs::create_dir_all(root.join("Player.sims3")).unwrap();
+        fs::create_dir_all(root.join("Player.sims3.lastgood")).unwrap();
+        fs::create_dir_all(root.join("Recovered.sims3.lastgood")).unwrap();
+        fs::create_dir_all(root.join("Window2.sims3.lastgood.old")).unwrap();
+        fs::create_dir_all(root.join("Ignore.sims3.backup")).unwrap();
+        fs::write(root.join("File.sims3"), b"not a save folder").unwrap();
+        assert_eq!(list_saves(&root), ["Player.sims3", "Recovered.sims3", "Window2.sims3"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_game_picker_paths_resolve_only_the_selected_installation() {
+        let root = temp_dir_for("game-picker");
+        let bin = root.join("Game").join("Bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("TS3W.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        for path in [&root, &bin, &exe] {
+            assert_eq!(resolve_game_dir(path.to_str()), Some(root.clone()));
+        }
+        let missing = root.join("unavailable");
+        assert!(resolve_game_dir(missing.to_str()).is_none());
+        assert!(resolve_profile_dir(missing.to_str()).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

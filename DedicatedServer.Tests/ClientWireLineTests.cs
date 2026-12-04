@@ -154,6 +154,38 @@ internal static partial class Program
     [Test("SimsOnlineClient.LineHandshakeJoinBulkDeltaAndAnimation")]
     private static void ClientWireLineRoundTrip() => ClientWireLineRoundTripAsync().GetAwaiter().GetResult();
 
+    [Test("SimsOnlineClient.JsonRejectedJoinExitsWhileServerRemainsOpen")]
+    private static void ClientJsonRejectedJoin() => ClientJsonRejectedJoinAsync().GetAwaiter().GetResult();
+
+    private static async Task ClientJsonRejectedJoinAsync()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
+        using Process process = Process.Start(NewClientProcessStartInfo(root,
+            $"--wire json --endpoint {listener.LocalEndpoint} --player 73"))!;
+        Task<string> stderr = process.StandardError.ReadToEndAsync();
+        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+        try
+        {
+            using TcpClient peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            using NetworkStream stream = peer.GetStream();
+            using StreamReader reader = new(stream, Encoding.UTF8);
+            using StreamWriter writer = new(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+            var join = (ClientCommand.JoinSession)PublicProtocolCodec.DecodeCommand((await reader.ReadLineAsync(deadline.Token))!);
+            await writer.WriteLineAsync(PublicProtocolCodec.EncodeEvent(
+                new ServerEvent.CommandRejected(Guid.NewGuid(), $"Unrelated to join {join.CommandId}")));
+            await writer.WriteLineAsync(PublicProtocolCodec.EncodeEvent(
+                new ServerEvent.CommandRejected(join.CommandId, "Player slot unavailable")));
+            await process.WaitForExitAsync(deadline.Token);
+            Assert(process.ExitCode == 1 && (await stderr).Contains("JoinSession refused: Player slot unavailable"),
+                "A refused join must fail promptly and report the reason for its own command.");
+            await stdout;
+        }
+        finally { if (!process.HasExited) process.Kill(true); }
+    }
+
     private static async Task ClientWireLineRoundTripAsync()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
