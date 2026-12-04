@@ -63,6 +63,7 @@
 
 #include "chunk_reserve.h"
 #include "onscreen.h"
+#include "rootmotion.h"
 #include "free_ring.h"
 #include "gc_heap.h"
 #include "initobj_fix.h"
@@ -565,6 +566,7 @@ uint32_t RegisterInternalCalls()
         add("SimsOnlineServerHost.SimLinkNative::StallCounter", reinterpret_cast<const void*>(&simlink::stallwatch::Counter));
         add("SimsOnlineServerHost.SimLinkNative::StallWord", reinterpret_cast<const void*>(&simlink::stallwatch::RecordWord));
         add("SimsOnlineServerHost.SimLinkNative::SacsPacing", reinterpret_cast<const void*>(&simlink::pacing::Counter));
+        add("SimsOnlineServerHost.SimLinkNative::RootMotion", reinterpret_cast<const void*>(&simlink::rootmotion::RootMotion));
         return simlink::ErrorNone;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -696,6 +698,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
             simlink::freering::Install(module);  // with SIMLINK_FREERING=1 only; before the game runs
             simlink::chunkreserve::Install(module);  // unless SIMLINK_CHUNKRESERVE=0; before the game runs
             simlink::onscreen::Install(module);      // unless SIMLINK_ONSCREEN=0; before the game routes a Sim
+            simlink::rootmotion::Install(module);    // unless SIMLINK_ROOTMOTION=0; a no-op until an object is switched
+            simlink::rootmotion::StartRegistrar(kRegistrarVa, kIcallTableVa);  // RootMotion in every game, clients too
             simlink::noidle::Install(module);        // with SIMLINK_NOIDLE=1 only; before the main loop runs
             simlink::nopresent::Install(module);     // with SIMLINK_NOPRESENT=1 only (server); before the main loop runs
             simlink::initobj::Install(module);       // with SIMLINK_INITOBJFIX=1 or =w only; before the script host

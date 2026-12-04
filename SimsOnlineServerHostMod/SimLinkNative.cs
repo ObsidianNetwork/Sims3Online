@@ -129,6 +129,12 @@ namespace SimsOnlineServerHost
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int SacsOnScreen(int which);
 
+        // the root-motion switch (native version 21, SimLink/src/rootmotion.cpp): registered by SimLink itself in every
+        // game, clients included, once Mono is up. Modes: 0 on, 1 off, 2 read (0 off, 1000 on), 3 install state, 4 native
+        // version, 5 objects switched off so far, 6 steps skipped, 7 objects off now. See ServerHostMain.RootMotion.cs.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int RootMotion(ulong id, int mode);
+
         // option C (native version 13, SimLink/src/walker_copy_logic.h): a driver's walker counters copied to a
         // client's copy instead of both games starting them again (see SacsWalkerCopy). Errors: -1 build bytes differ,
         // -2 exception, -3 no driver, -4 index out of range, -5 the carry's old handle unknown, -6 walker table full.

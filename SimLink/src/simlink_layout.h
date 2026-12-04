@@ -28,13 +28,14 @@ constexpr uint32_t kRecordHeader = 24;
 // otherwise serves from dumps, seconds behind (serve_report ring_unavailable reason=native_version_not_17, seen live
 // on 2026-11-16 with 18 here). It moves only when something a ring reader depends on changes: the region, the ring
 // records or what produces them. kNativeVersion below is the internal-call set the mod reads through
-// SimLinkNative::Version; 18 to 20 added calls and nothing a reader sees, so this stays 17.
+// SimLinkNative::Version; 18 to 21 added calls and nothing a reader sees, so this stays 17.
 constexpr int32_t kRingNativeVersion = 17;
-constexpr int32_t kNativeVersion = 20;  // 16: finished-machine predicate; 17: read-only actor-state snapshots and
+constexpr int32_t kNativeVersion = 21;  // 16: finished-machine predicate; 17: read-only actor-state snapshots and
                                         // sequence-list exhaustion precheck;
                                         // 18: the inactive-window idle, the initobj size, the stall watch;
                                         // 19: the pacing switches (SacsPacing: TIMERQOS, PACEPROBE);
-                                        // 20: the main loop's draw-and-present skip (SacsNoPresent).
+                                        // 20: the main loop's draw-and-present skip (SacsNoPresent);
+                                        // 21: the root-motion switch (RootMotion, registered in every game).
                                         // 2: SacsReadSeed / SacsWriteSeeds (tier 1); 3: tier 3 picks;
                                        // 4: site A' order log; 5: item 3 keyed Random draw (SacsRandomCounter);
                                        // 6: item 3's input log (SacsRandomCount, SacsRandomWord);

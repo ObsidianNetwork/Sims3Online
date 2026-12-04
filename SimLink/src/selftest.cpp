@@ -12,6 +12,7 @@
 
 #include "chunk_reserve_logic.h"
 #include "onscreen_logic.h"
+#include "rootmotion_logic.h"
 #include "gc_heap_logic.h"
 #include "initobj_fix_logic.h"
 #include "no_idle_logic.h"
@@ -724,6 +725,65 @@ int ChunkReserveLogic()
     return 0;
 }
 
+// The root-motion switch (rootmotion_logic.h): the site is the step's `test ebx, ebx; je` to the join, the thunk's
+// exits are the join and the original fall-through, the pins cover the site, and it is on unless SIMLINK_ROOTMOTION=0.
+int RootMotionLogic()
+{
+    using namespace simlink::rootmotion;
+    int bad = 0;
+    auto expect = [&bad](const char* what, uint32_t got, uint32_t want) {
+        if (got != want)
+        {
+            std::printf("rootmotion: %s: %u, want %u\n", what, got, want);
+            ++bad;
+        }
+    };
+
+    // test ebx, ebx (85 db) / je rel32 (0f 84): its target is the join, its fall-through the go-on address.
+    expect("test ebx, ebx", (static_cast<uint32_t>(kStepSiteBytes[0]) << 8) | kStepSiteBytes[1], 0x85DB);
+    expect("je rel32", (static_cast<uint32_t>(kStepSiteBytes[2]) << 8) | kStepSiteBytes[3], 0x0F84);
+    uint32_t rel = 0;
+    std::memcpy(&rel, kStepSiteBytes + 4, 4);
+    expect("je target is the join", static_cast<uint32_t>(kStepSiteVa + kStepSiteLength + rel), static_cast<uint32_t>(kStepJoinVa));
+    expect("fall-through", static_cast<uint32_t>(kStepSiteVa + kStepSiteLength), static_cast<uint32_t>(kStepGoOnVa));
+    expect("site is pinned first", static_cast<uint32_t>(kPins[0].va), static_cast<uint32_t>(kStepSiteVa));
+    expect("site pin length", static_cast<uint32_t>(kPins[0].length), static_cast<uint32_t>(kStepSiteLength));
+
+    // The setter's slot holds the setter; the setter writes [[ecx + 0x18] + 0xb8].
+    uint32_t slot = 0;
+    std::memcpy(&slot, kSetterSlot, 4);
+    expect("slot holds the setter", slot, static_cast<uint32_t>(kScaleSetterVa));
+    expect("setter reads ecx + 0x18", kScaleSetter[2], 0x18);
+    uint32_t scaleAt = 0;
+    std::memcpy(&scaleAt, kScaleSetter + 17, 4);
+    expect("setter writes + 0xb8", scaleAt, kScaleOffset);
+    expect("step reads edi + 0x24", kStepScaleRead[2], kMotionBlockOffset);
+
+    // The resolve sequence names the animation type id's address (mov edx, [0x11dc484]).
+    uint32_t typeAt = 0;
+    std::memcpy(&typeAt, kResolveSequence + 45, 4);
+    expect("type id address", typeAt, static_cast<uint32_t>(kAnimationTypeAt));
+    // ... and its three calls land on the functions RootMotion calls (rel32 from the end of each call).
+    std::memcpy(&rel, kResolveSequence + 1, 4);
+    expect("ObjectService_Get", static_cast<uint32_t>(0x0073B192 + 5 + rel), static_cast<uint32_t>(kObjectServiceGetVa));
+    std::memcpy(&rel, kResolveSequence + 18, 4);
+    expect("FindById", static_cast<uint32_t>(0x0073B192 + 17 + 5 + rel), static_cast<uint32_t>(kFindByIdVa));
+    std::memcpy(&rel, kResolveSequence + 53, 4);
+    expect("GetComponent", static_cast<uint32_t>(0x0073B192 + 52 + 5 + rel), static_cast<uint32_t>(kGetComponentVa));
+
+    expect("not set: on", RootMotionWanted(L"", 0) ? 1u : 0u, 1u);
+    expect("=0: off", RootMotionWanted(L"0", 1) ? 1u : 0u, 0u);
+    expect("=1: on", RootMotionWanted(L"1", 1) ? 1u : 0u, 1u);
+
+    if (bad != 0)
+    {
+        return 1;
+    }
+
+    std::printf("rootmotion ok\n");
+    return 0;
+}
+
 // The on-screen walk (onscreen_logic.h): the row replaces the test's prologue with mov al, 1 / ret 4 (the
 // function's own epilogue pops one argument), it is a whole instruction window, and it is on unless SIMLINK_ONSCREEN=0.
 int OnScreenLogic()
@@ -1243,6 +1303,11 @@ int wmain(int argc, wchar_t** argv)
     if (argc >= 2 && std::wcscmp(argv[1], L"stallwatch") == 0)
     {
         return StallWatchLogic();
+    }
+
+    if (argc >= 2 && std::wcscmp(argv[1], L"rootmotion") == 0)
+    {
+        return RootMotionLogic();
     }
 
     if (argc >= 2 && std::wcscmp(argv[1], L"onscreen") == 0)

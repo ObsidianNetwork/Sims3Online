@@ -1143,6 +1143,7 @@ namespace SimsOnlineServerHost
             d["PROBE_PRESENTATION"] = HandleProbePresentation; // what each Sim looks like (comparison harness)
             d["SACS_RECORDER"] = HandleSacsRecorder;         // record every animation call (ISacsProxy decorator)
             d["SACS_REPLAY"] = HandleSacsReplay;             // play the server's recorded animation calls (client)
+            d["ROOT_MOTION"] = HandleRootMotion;             // switch a Sim's root motion off/on (SimLink 21, )
             d["PING"] = HandlePing;
             d["NOTIFY"] = HandleNotify;
             d["NOTICES"] = HandleNotices;                    // the notices this game showed (scenario asserts)
