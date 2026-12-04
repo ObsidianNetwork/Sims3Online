@@ -759,6 +759,22 @@ class ArmSets(unittest.TestCase):
         self.assertEqual(checks, [(sc.SERVER, "a", "held", "1"), (sc.CLIENT, "a", "held", "1")])
         self.assertIn("not [server:|client:|both:]name=value", sc.hold_tunes(["x"])[1][0])
 
+    def test_retune_restarted_sets_the_run_tunes_on_the_restarted_client_only(self) -> None:
+        other = "127.0.0.1:59999"
+
+        def fake_tune(endpoint: str, name: str, value: str | None = None) -> str:
+            return f"[x] {name}={value} (default 0)" if endpoint == sc.CLIENT else "error=not answering"
+
+        with mock.patch.object(sc, "RUN_TUNES", ["walk.track=2", "server:x=1"]),                 mock.patch.object(sc, "tune_endpoints", side_effect=lambda side: {"client": [sc.CLIENT, other],
+                                                                                 "server": [sc.SERVER]}.get(side)),                 mock.patch.object(sc, "tune", side_effect=fake_tune) as calls:
+            self.assertEqual(sc.retune_restarted([sc.CLIENT]), [])  # the server and the other client were not restarted
+            self.assertEqual([c.args for c in calls.call_args_list], [(sc.CLIENT, "walk.track", "2")])
+            self.assertEqual(sc.retune_restarted([other]),
+                             ["retune walk.track=2 after the restart: error=not answering"])
+        with mock.patch.object(sc, "RUN_TUNES", []), mock.patch.object(sc, "tune") as none:
+            self.assertEqual(sc.retune_restarted([sc.CLIENT]), [])
+        none.assert_not_called()
+
     def test_holds_on_an_unchanged_process_make_no_mod_call(self) -> None:
         then = {"server": {"pid": 1, "started": 10.0}, "client": {"pid": 2, "started": 20.0}}
         restarted = {"server": {"pid": 1, "started": 10.0}, "client": {"pid": 7, "started": 90.0}}

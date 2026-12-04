@@ -255,6 +255,8 @@ CLIENT_TAG = re.compile(r"^client (\S+) ")
 EXTRA_CLIENTS: list[str] = []
 # run --watch-clients: the clients a scenario that names none watches (None: the run's one client).
 RUN_CLIENTS: list[str] | None = None
+# The run's --tune items: set again on a client a scenario's rejoin step restarts (a restart is back to the defaults).
+RUN_TUNES: list[str] = []
 WATCH_TAIL = 6.0  # seconds the motion watch goes on after a scenario's steps: the last clip's end
 ARM_LOAD_INTERVAL = 5.0  # seconds between machine_load's samples over an arm's run ( G19; a boot's are 2 s)
 VERDICTS = ("PASS", "FAIL", "BLOCKED", "CRASHED", "RESET-FAILED", "FIXED?", "known-failing")
@@ -1021,6 +1023,21 @@ def tunable_values(endpoint: str) -> dict[str, str]:
     except subprocess.TimeoutExpired:
         return {}
     return {} if "error=" in text else dict(TUNABLE_ROW.findall(text))
+
+
+def retune_restarted(restarted: list[str]) -> list[str]:
+    """Set the run's --tune items again on the clients a rejoin step just restarted: the restarted game is back to the
+    code's defaults, and the rest of the scenario would otherwise score them (late-join-* under --tune). Returns the
+    problems, one per tunable that did not take."""
+    problems = []
+    for item in RUN_TUNES:
+        side, _, pair = item.partition(":") if ":" in item.split("=", 1)[0] else ("client", "", item)
+        name, _, value = pair.partition("=")
+        for endpoint in [e for e in (tune_endpoints(side) or []) if e in restarted]:
+            reply = tune(endpoint, name, value)
+            if f"{name}=" not in reply or "error" in reply.lower():
+                problems.append(f"retune {item} after the restart: {reply.splitlines()[-1] if reply else 'no reply'}")
+    return problems
 
 
 def lost_tunes(restore: list[tuple[str, str, str, str]]) -> list[str]:
@@ -2884,6 +2901,8 @@ def run_scenario(spec: dict, out: Path) -> dict:
             restarts = rejoined(step) if WATCH is not None else []
             with WATCH.hold(*restarts) if restarts else contextlib.nullcontext():
                 code, text = quick_step(step)
+            if code == 0 and RUN_TUNES and kind == "rejoin":
+                record["failures"].extend(retune_restarted(rejoined(step)))
             variables.update(step_vars(text))
             record["log"].append(f"## step {step_label}\n{scrub(_tail(text))}")
             if code != 0:
@@ -7027,6 +7046,8 @@ def run_suite(a: argparse.Namespace) -> int:
     specs = repeat_specs([soak_spec(a.soak, a.speed, a.soak_sims)] if a.soak else load(a.names), a.repeat)
     global RUN_CLIENTS
     RUN_CLIENTS = [c.strip() for c in a.watch_clients.split(",") if c.strip()] or None
+    global RUN_TUNES
+    RUN_TUNES = list(a.tune or [])
     # health() checks every client a scenario of this run watches, not only --client's
     EXTRA_CLIENTS[:] = sorted({compare_client.resolve(c) for s in specs if not s.get("soak")
                                for c in spec_clients(s, RUN_CLIENTS)} - {CLIENT})
