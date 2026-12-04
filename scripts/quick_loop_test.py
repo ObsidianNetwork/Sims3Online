@@ -517,7 +517,10 @@ class RejoinWarm(unittest.TestCase):
     """rejoin:warm takes the client's running TS3W from crash_catch.live_games, not client-ts3.pid alone."""
 
     def rejoin(self, games: dict, controller: int | None = 7001) -> list[tuple[list[str], dict | None]]:
-        import crash_catch
+        try:
+            import crash_catch
+        except ImportError:
+            raise unittest.SkipTest('internal crash_catch helper excluded in public mirror')
 
         calls: list[tuple[list[str], dict | None]] = []
         with tempfile.TemporaryDirectory() as folder:
