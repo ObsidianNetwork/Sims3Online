@@ -1,7 +1,7 @@
 site_name: Sims3Online
 site_description: Documentation for Sims3Online, an experimental host-authoritative multiplayer framework for The Sims 3.
 site_author: ObsidianNetwork
-site_url: !ENV [MKDOCS_SITE_URL, "https://obsidiannetwork.github.io/Sims3Online-docs/"]
+site_url: !ENV [MKDOCS_SITE_URL, "https://wiki.sims3online.dev/"]
 repo_url: https://github.com/ObsidianNetwork/Sims3Online
 repo_name: ObsidianNetwork/Sims3Online
 edit_uri: edit/main/docs/
@@ -40,6 +40,9 @@ theme:
 
 extra_css:
   - stylesheets/site.css
+
+hooks:
+  - overrides/hooks/seo_meta.py
 
 nav:
   - Home: index.md

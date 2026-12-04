@@ -44,7 +44,7 @@ jobs:
           rust/simlink_headless_server/tests/fixtures/README.md tools/tester_kit/README.md
 
       - name: Test the checker
-        run: python -m unittest scripts.check_docs_test scripts.doc_gaps_test
+        run: python -m unittest scripts.check_docs_test scripts.doc_gaps_test scripts.seo_meta_test
 
       - name: Report documentation gaps (a tool this pull request adds without a page fails)
         if: github.event_name == 'pull_request'

@@ -1,6 +1,6 @@
 # Scripts catalog
 
-`git ls-files scripts` reports 356 tracked files: command-line entry points, libraries, tests, PowerShell helpers and fixtures. Most Python tests follow `<module>_test.py`; many files exercise code rather than define separate user commands. This page groups the tracked scripts by function and documents the safest front doors, not every internal helper as a supported CLI.
+`git ls-files scripts` reports 357 tracked files: command-line entry points, libraries, tests, PowerShell helpers and fixtures. Most Python tests follow `<module>_test.py`; many files exercise code rather than define separate user commands. This page groups the tracked scripts by function and documents the safest front doors, not every internal helper as a supported CLI.
 
 ## Maintained entry points
 
