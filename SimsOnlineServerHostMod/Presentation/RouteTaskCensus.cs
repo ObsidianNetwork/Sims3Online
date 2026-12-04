@@ -18,6 +18,10 @@ namespace SimsOnline.Presentation
         internal bool Pending;
         internal bool StopRequested;
         internal bool Current;
+        internal bool TurnOnly;
+        internal bool ServerEnded;
+        internal long AgeMs = -1L;      // since the entry's walk began (StartedUtc), -1 unknown
+        internal long StopAgeMs = -1L;  // since its stop was asked (StopRequestedUtc), -1 none
 
         internal string Describe()
         {
@@ -25,6 +29,17 @@ namespace SimsOnline.Presentation
             return Owner.ToString(c) + "|" + Generation.ToString(c) + "|" + Module + "|" + ModuleMvid
                 + "|" + (EntryKnown ? "1" : "0") + "|" + EntryGeneration.ToString(c) + "|" + (Running ? "1" : "0")
                 + "|" + (Pending ? "1" : "0") + "|" + (StopRequested ? "1" : "0") + "|" + (Current ? "1" : "0");
+        }
+
+        // The refusal's words for one task: sim@task(module) gen n/entry m, the entry's flags, the walk's kind and ages.
+        internal string Explain()
+        {
+            System.Globalization.CultureInfo c = System.Globalization.CultureInfo.InvariantCulture;
+            string text = Owner.ToString(c) + "@" + TaskId.ToString(c) + "(" + Module + " gen " + Generation.ToString(c);
+            if (!EntryKnown) return text + ", no entry)";
+            return text + "/entry " + EntryGeneration.ToString(c) + (Running ? " running" : "") + (Pending ? " pending" : "")
+                + (StopRequested ? " stop:" + StopAgeMs.ToString(c) + "ms" : "") + (Current ? " route" : " no-route")
+                + (TurnOnly ? " turn" : " walk") + (ServerEnded ? " server-ended" : "") + " age:" + AgeMs.ToString(c) + "ms)";
         }
     }
 
@@ -115,6 +130,18 @@ namespace SimsOnline.Presentation
             return field.GetValue(instance);
         }
 
+        private static object Optional(Type type, object instance, string name)
+        {
+            FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return field == null ? null : field.GetValue(instance);
+        }
+
+        private static long AgeMs(object utc)
+        {
+            if (!(utc is DateTime) || (DateTime)utc == default(DateTime)) return -1L;
+            return (long)(DateTime.UtcNow - (DateTime)utc).TotalMilliseconds;
+        }
+
         private static RouteTaskDetail Detail(Delegate callback, Type runner)
         {
             object target = callback.Target;
@@ -142,6 +169,12 @@ namespace SimsOnline.Presentation
                 FieldInfo current = entryType.GetField("Current", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 if (current == null) throw new InvalidOperationException("retained route current field unavailable");
                 detail.Current = current.GetValue(entry) != null;
+                // What the refusal names besides the flags: the walk's kind and how long it and its stop have been
+                // out. Optional: a retired generation's entry may not have them.
+                detail.TurnOnly = Optional(entryType, entry, "TurnOnly") as bool? ?? false;
+                detail.ServerEnded = Optional(entryType, entry, "ServerEnded") as bool? ?? false;
+                detail.AgeMs = AgeMs(Optional(entryType, entry, "StartedUtc"));
+                detail.StopAgeMs = detail.StopRequested ? AgeMs(Optional(entryType, entry, "StopRequestedUtc")) : -1L;
             }
             return detail;
         }

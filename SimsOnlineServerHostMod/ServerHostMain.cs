@@ -5597,7 +5597,9 @@ namespace SimsOnlineServerHost
                 else
                 {
                     sPushCursor = Math.Min(Math.Max(0L, cursor), SacsRecorder.Sequence);
-                    sPushTargets = ParsePushTargets(command.Parts.Length > 4 ? command.Parts[4] : "-");
+                    Dictionary<ulong, bool> armed = ParsePushTargets(command.Parts.Length > 4 ? command.Parts[4] : "-");
+                    RingStreamLeaves(sPushEnabled ? sPushTargets : null, armed);
+                    sPushTargets = armed;
                     sPushNextObserve = DateTime.MinValue;
                     sPushLastPage = DateTime.MinValue;
                     sPushEnabled = true;
@@ -5607,7 +5609,9 @@ namespace SimsOnlineServerHost
             }
             else if (action == "push-targets")
             {
-                sPushTargets = ParsePushTargets(command.Parts.Length > 3 ? command.Parts[3] : "-");
+                Dictionary<ulong, bool> retargeted = ParsePushTargets(command.Parts.Length > 3 ? command.Parts[3] : "-");
+                RingStreamLeaves(sPushEnabled ? sPushTargets : null, retargeted);
+                sPushTargets = retargeted;
                 sPushNextObserve = DateTime.MinValue; // adopt the new targets at the next tick, not up to 250 ms later
                 state = DescribePush();
             }
@@ -15146,6 +15150,7 @@ namespace SimsOnlineServerHost
                 + ",targets=" + sPushTargets.Count.ToString(c) + ",pages=" + sPushPages.ToString(c) + ",lines=" + sPushLines.ToString(c)
                 + ",drops=" + sPushDrops.ToString(c) + ",behind=" + sPushBehind.ToString(c) + ",errors=" + sPushErrors.ToString(c) + ",lastError=" + sPushLastError
                 + ",runs=" + sPushRuns.ToString(c) + ",every=" + sPushEvery.ToString(c) + ",simTick=" + SafeTick().ToString(c)
+                + ",streamLeaves=" + sStreamLeaves.ToString(c)
                 + ",sentByKind=" + LineKindCounts.Format(sSentByKind);
         }
 

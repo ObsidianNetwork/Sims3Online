@@ -368,7 +368,7 @@ namespace SimsOnline.Presentation
                 + ",overruns:" + sRoutesOverrun.ToString(c) + ",halts:" + sRoutesHalts.ToString(c) + "/" + sRoutesHaltsReceived.ToString(c)
                 + ",haltsTimed:" + sRoutesHaltsTimed.ToString(c) + ",haltsHeld:" + sRoutesHaltsHeld.ToString(c) + ",phaseSplits:" + sRoutesPhaseSplits.ToString(c)
                 + ",haltLate:" + (sRoutesHaltsTimed == 0 ? "-" : sHaltLateMin.ToString(c) + "/" + sHaltLateMax.ToString(c)) + (HaltClockTicks ? "t" : "ms")
-                + ",lead:" + StartLeadMs.ToString(c) + "ms/" + sRoutesLeadWaits.ToString(c) + ",pendingCaps:" + sRoutesPendingCaps.ToString(c) + ",wedged:" + sRoutesWedged.ToString(c) + ",stuck:" + sWalkStuck.ToString(c) + ",lateReturns:" + sRoutesLateReturns.ToString(c) + ",cancelledUnstarted:" + sRoutesCancelledUnstarted.ToString(c)
+                + ",lead:" + StartLeadMs.ToString(c) + "ms/" + sRoutesLeadWaits.ToString(c) + ",pendingCaps:" + sRoutesPendingCaps.ToString(c) + ",wedged:" + sRoutesWedged.ToString(c) + ",stuck:" + sWalkStuck.ToString(c) + ",streamLeft:" + sStreamLeft.ToString(c) + "/" + sStreamLeftStops.ToString(c) + ",lateReturns:" + sRoutesLateReturns.ToString(c) + ",cancelledUnstarted:" + sRoutesCancelledUnstarted.ToString(c)
                 + RecoveryReport()
                 + ",stairLegs:" + sStairLegs.ToString(c) + ",stairStalls:" + sStairStalls.ToString(c) + ",stairRecoveries:" + sStairRecoveries.ToString(c)
                 + ",stairStopsHeld:" + sStairStopsHeld.ToString(c) + ",stairStopsSent:" + sStairStopsSent.ToString(c)
@@ -1784,6 +1784,40 @@ namespace SimsOnline.Presentation
         internal static bool TakeRouteMotionEnd(string[] f, long atMs)
         {
             return TrackOn && RouteMotionEnd(f, atMs, true);
+        }
+
+        // Sl|<sim>: the server's stream stopped carrying this Sim (it left every player's targets; the shell's
+        // RingStreamLeaves). No later line of it comes, its walk's end (Re, Rh) included, so the walk this copy is making
+        // ends here, where it stands, as a stop of the server's does; a walk not yet begun is not begun. Played by the line
+        // delay after the Sim's last lines. When the Sim comes back, its fresh-target history places it.
+        private static long sStreamLeft;
+        private static long sStreamLeftStops;
+
+        internal static bool ReplayStreamLeft(string[] f)
+        {
+            ulong wire;
+            if (f.Length < 3 || !ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out wire))
+            {
+                return false;
+            }
+
+            sStreamLeft++;
+            ObjectGuid simId = PresentationApi.ReplayObject(wire);
+            ClientRoute entry;
+            if (!simId.IsValid || !sClientRoutes.TryGetValue(simId.Value, out entry))
+            {
+                return true; // no copy here, or it is not walking
+            }
+
+            entry.Pending = false;
+            entry.ServerEnded = true;
+            if (entry.Running && entry.Current != null && !entry.StopRequested)
+            {
+                StopClientRoute(simId.Value, entry, "left the stream");
+                sStreamLeftStops++;
+            }
+
+            return true;
         }
 
         private static bool RouteMotionEnd(string[] f, long ms, bool onArrival)

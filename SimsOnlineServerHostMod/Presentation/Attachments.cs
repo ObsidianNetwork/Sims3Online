@@ -46,7 +46,7 @@ namespace SimsOnline.Presentation
                 string text = "";
                 for (int i = 0; i < details.Length && i < 16; i++)
                 {
-                    text += (i == 0 ? "" : " ") + details[i].Owner.ToString(c) + "@" + details[i].TaskId.ToString(c) + "(" + details[i].Module + ")";
+                    text += (i == 0 ? "" : " ") + details[i].Explain();
                 }
 
                 return details.Length > 16 ? text + " +" + (details.Length - 16).ToString(c) + " more" : text;

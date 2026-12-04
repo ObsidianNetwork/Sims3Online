@@ -879,8 +879,9 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
-                // Stream clock ticks belong to the stream itself rather than any object; deliver to every client.
-                if (f[1] == "Ck")
+                // Stream clock ticks belong to the stream itself rather than any object; deliver to every client. So does
+                // Sl: it names a Sim that just left the targets, so the target test would drop it (RingStreamLeaves).
+                if (f[1] == "Ck" || f[1] == "Sl")
                 {
                     Emit(lines, line, ref chars, false);
                     continue;
