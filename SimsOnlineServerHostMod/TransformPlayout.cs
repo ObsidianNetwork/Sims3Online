@@ -52,6 +52,7 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, Track> sTracks = new Dictionary<ulong, Track>();
         private static readonly Dictionary<ulong, ulong> sRiderVehicle = new Dictionary<ulong, ulong>();
         private static readonly Dictionary<ulong, bool> sActiveRiders = new Dictionary<ulong, bool>();
+        private static readonly Dictionary<ulong, bool> sPlayoutDriven = new Dictionary<ulong, bool>();
         private static readonly List<ulong> sScratch = new List<ulong>();
         private static bool sScheduled;
         private static bool sApplyingDeferred;
@@ -99,6 +100,7 @@ namespace SimsOnlineServerHost
                 sTracks.Clear();
                 sRiderVehicle.Clear();
                 sActiveRiders.Clear();
+                sPlayoutDriven.Clear();
                 sLastUpdateMs = 0L;
                 return items;
             }
@@ -242,6 +244,11 @@ namespace SimsOnlineServerHost
             return HoldMs > 0.0 && sTracks.TryGetValue(localObjectId, out track) && Admit(track) && track.Queue.Count > 0;
         }
 
+        internal static bool IsPlayoutDriven(ulong localObjectId)
+        {
+            return OwnsObject(localObjectId) || (HoldMs > 0.0 && sPlayoutDriven.ContainsKey(localObjectId));
+        }
+
         internal static void BarrierForObject(ObjectGuid obj)
         {
             if (obj.IsValid && sTracks.Count > 0)
@@ -332,10 +339,16 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            if (sPlayoutDriven.Count >= 512 && !sPlayoutDriven.ContainsKey(obj.Value))
+            {
+                sPlayoutDriven.Clear();
+            }
+
+            sPlayoutDriven[obj.Value] = true;
             if (track.Queue.Count > 0)
             {
                 sBarriers++;
-                FinishCount(track, track.Queue.Count);
+                FinishThrough(track, sDelayed ? sLineArrivedMs : long.MaxValue);
             }
 
             if (track.Queue.Count == 0)
@@ -423,6 +436,16 @@ namespace SimsOnlineServerHost
                     track.Object = obj;
                     track.Stamp = SessionStamp.Bind(PresentationSession.Current, serverId);
                     sTracks[obj.Value] = track;
+                }
+
+                if (hold > 0.0)
+                {
+                    if (sPlayoutDriven.Count >= 512 && !sPlayoutDriven.ContainsKey(obj.Value))
+                    {
+                        sPlayoutDriven.Clear();
+                    }
+
+                    sPlayoutDriven[obj.Value] = true;
                 }
 
                 if (known)
@@ -865,6 +888,10 @@ namespace SimsOnlineServerHost
                     }
 
                     track.Playing = true;
+                    if (track.ShownMs == 0L)
+                    {
+                        track.ShownMs = track.FromMs;
+                    }
                 }
 
                 if (LineClock.Stamped)
@@ -887,7 +914,11 @@ namespace SimsOnlineServerHost
                     double rate = CatchUpRate;
                     int how;
                     long shown;
-                    long stillUntil = SamePlace(track.From, track.Queue[0].Transform) ? track.Queue[0].ArrivedMs : 0L;
+                    long stillUntil = 0L;
+                    for (int qi = 0; qi < track.Queue.Count && SamePlace(track.From, track.Queue[qi].Transform); qi++)
+                    {
+                        stillUntil = track.Queue[qi].ArrivedMs;
+                    }
                     shown = PlayoutClock.ShownAtOwnPace(track.ShownMs, track.FromMs, now, hold, dt, rate, stillUntil, out how);
                     if (how == PlayoutClock.LimitJump)
                     {
@@ -1127,6 +1158,11 @@ namespace SimsOnlineServerHost
         public static bool OwnsObject(ulong localObjectId)
         {
             return TransformPlayout.OwnsObject(localObjectId);
+        }
+
+        public static bool IsPlayoutDriven(ulong localObjectId)
+        {
+            return TransformPlayout.IsPlayoutDriven(localObjectId);
         }
 
         public static void BarrierForObject(ObjectGuid obj)

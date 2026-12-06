@@ -1493,9 +1493,13 @@ public sealed class AuthoritativeSession
     {
         PresentationHistory? history = gather.History.IsCompletedSuccessfully ? gather.History.Result : null;
         bool catchingUp = history != null && history.MaxCursor > _presentationSeq;
-        if (catchingUp) history = null;
-        string? failure = history != null ? null
-            : catchingUp ? "snapshot cutover not reached before gather deadline"
+        if (catchingUp)
+        {
+            history = history!.BoundarySnapshotOnly();
+            if (history.Count == 0) history = null;
+        }
+        string? failure = catchingUp ? "snapshot cutover not reached before gather deadline (boundary state kept)"
+            : history != null ? null
             : !gather.History.IsCompleted ? string.Create(CultureInfo.InvariantCulture, $"still running after {JoinGatherLimit.TotalSeconds:F0} s")
             : gather.History.Exception?.GetBaseException().Message ?? "cancelled";
         if (failure != null)
@@ -1751,7 +1755,7 @@ public sealed class AuthoritativeSession
             return null;
         }
 
-        string token = Guid.NewGuid().ToString("N");
+        string batchKey = Guid.NewGuid().ToString("N");
         Dictionary<uint, DriverGather> gathered = drivers.ToDictionary(handle => handle, _ => new DriverGather());
         List<uint> pending = new(drivers);
         bool first = true;
@@ -1760,9 +1764,9 @@ public sealed class AuthoritativeSession
             List<uint> ask = pending.Take(SimsOnlineServerHost.DriverHistoryBatch.MaxDrivers).ToList();
             string request = SimsOnlineServerHost.DriverHistoryBatch.FormatRequest(ask, ask.Select(handle => gathered[handle].Offset).ToList());
             string? report = await _host.SacsRecorderAsync(
-                new[] { "snapshot-drivers", request, token, PresentationStream.HistoryBulkChars.ToString(CultureInfo.InvariantCulture) },
+                new[] { "snapshot-drivers", request, batchKey, PresentationStream.HistoryBulkChars.ToString(CultureInfo.InvariantCulture) },
                 cancellationToken);
-            List<PresentationStream.DriverHistoryBlock>? blocks = PresentationStream.ParseDriverBlocks(report, token);
+            List<PresentationStream.DriverHistoryBlock>? blocks = PresentationStream.ParseDriverBlocks(report, batchKey);
             if (blocks == null)
             {
                 if (first) return null;

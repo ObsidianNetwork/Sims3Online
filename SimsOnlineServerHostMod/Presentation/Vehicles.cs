@@ -36,6 +36,12 @@ namespace SimsOnline.Presentation
             }
 
             [MethodImpl(MethodImplOptions.NoInlining)]
+            internal static bool IsPlayoutDriven(ulong localVehicle)
+            {
+                return localVehicle != 0uL && VehiclePlayoutBridge.IsPlayoutDriven(localVehicle);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
             internal static void Barrier(ObjectGuid localVehicle)
             {
                 VehiclePlayoutBridge.BarrierForObject(localVehicle);
@@ -75,6 +81,18 @@ namespace SimsOnline.Presentation
             catch (Exception)
             {
                 return false;
+            }
+        }
+
+        private static bool PlayoutDrivesVehicle(ulong localVehicle)
+        {
+            try
+            {
+                return PlayoutHooks.IsPlayoutDriven(localVehicle);
+            }
+            catch (Exception)
+            {
+                return PlayoutOwnsVehicle(localVehicle);
             }
         }
 
@@ -416,7 +434,7 @@ namespace SimsOnline.Presentation
                         continue;
                     }
 
-                    if (PlayoutOwnsVehicle(localVehObj.Value))
+                    if (PlayoutOwnsVehicle(localVehObj.Value) || PlayoutDrivesVehicle(localVehObj.Value))
                     {
                         sApplied[pair.Key] = pair.Value;
                         continue;

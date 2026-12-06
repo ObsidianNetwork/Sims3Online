@@ -8268,8 +8268,13 @@ namespace SimsOnlineServerHost
                         try
                         {
                             long before = SacsRecorder.Sequence;
-                            SacsRecorder.RingLine("Po|" + id.ToString(c) + "|" + posture);
-                            if (SacsRecorder.Sequence > before) sStreamPostures.PublishedAt(id, SacsRecorder.Sequence);
+                            string postureLine = "Po|" + id.ToString(c) + "|" + posture;
+                            SacsRecorder.RingLine(postureLine);
+                            if (SacsRecorder.Sequence > before)
+                            {
+                                sStreamPostures.PublishedAt(id, SacsRecorder.Sequence);
+                                BoundaryState.Remember("Po|" + id.ToString(c), postureLine, true);
+                            }
                             else sStreamPostures.Forget(id);
                         }
                         catch (Exception)
@@ -8396,12 +8401,55 @@ namespace SimsOnlineServerHost
             if (uint.TryParse(f[4], NumberStyles.None, CultureInfo.InvariantCulture, out stateHash))
             {
                 isExitOrEnterState = stateHash == ResourceUtils.HashString32("Exit")
-                    || stateHash == ResourceUtils.HashString32("Enter");
+                    || stateHash == ResourceUtils.HashString32("Enter")
+                    || stateHash == ResourceUtils.HashString32("ExitStanding");
             }
 
-            return CopyReconcile.ShouldEnterSeatedJoinState(
+            if (CopyReconcile.ShouldEnterSeatedJoinState(
                 true, bridge, serverOnSeat, postureDriver, serverDriver,
-                postureKnownForJoin, isSeatPostureMachine, isExitOrEnterState);
+                postureKnownForJoin, isSeatPostureMachine, isExitOrEnterState))
+            {
+                return true;
+            }
+
+            return postureKnownForJoin && !isExitOrEnterState
+                && postureDriver != 0u && postureDriver == serverDriver
+                && ServerSimInContainerPosture(localActorId);
+        }
+
+        // Driver.Tail on an idle posture machine can re-emit the same 0|R|...|state across adjacent join/tail
+        // batches (e.g. standing_idle 101 ms apart). When the replay driver already reached that (actor, state)
+        // on the idle machine, skip the duplicate RequestState so the copy's idle clip does not restart.
+        private static bool IsIdleHistoryRepeat(string[] f, uint serverDriver, uint bridge)
+        {
+            if (f == null || f.Length <= 4 || f[0] != "0" || bridge != 0u || serverDriver == 0u)
+            {
+                return false;
+            }
+
+            string acquireLine;
+            if (!sReplayAcquireLines.TryGetValue(serverDriver, out acquireLine) || acquireLine == null)
+            {
+                return false;
+            }
+
+            string[] acquireFields = acquireLine.Split('|');
+            ulong machineInstanceId;
+            if (acquireFields.Length <= 6
+                || !ulong.TryParse(acquireFields[6], NumberStyles.None, CultureInfo.InvariantCulture, out machineInstanceId)
+                || machineInstanceId != ResourceUtils.HashString64("idle"))
+            {
+                return false;
+            }
+
+            uint actorHash;
+            uint stateHash;
+            uint prevActor;
+            uint prevState;
+            return uint.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out actorHash)
+                && uint.TryParse(f[4], NumberStyles.None, CultureInfo.InvariantCulture, out stateHash)
+                && sReplayStates.TryGet(serverDriver, out prevActor, out prevState)
+                && prevActor == actorHash && prevState == stateHash;
         }
         // STOPGAP(boundary-recording): posture-enter-clip a 3 s guess at the enter clip's length; wait for the copy's machine to reach the server's state instead.
         private static TimeSpan PostureEnterClip { get { return Tunables.Seconds("posture.enter-clip", 3.0); } }
@@ -9885,6 +9933,12 @@ namespace SimsOnlineServerHost
             uint state;
             bool known = sReplayStates.Latest(servers, out serverIdle, out actor, out state);
             int plan = IdleRepairPlan.Decide(true, true, streamOwns, servers.Count > 0, known);
+            if (plan == IdleRepairPlan.EngineDefault && streamOwns && label == "repair:z")
+            {
+                // 0|Z| arrives before the Sim's 0|A| baseline on split join batches; enter standing_idle
+                // instead of StartHighLODIdle ("standing") so replay never layers standing -> standing_idle restarts.
+                plan = IdleRepairPlan.StandingIdle;
+            }
             StateMachineClient sm = null;
             if (plan != IdleRepairPlan.EngineDefault)
             {
@@ -9918,6 +9972,11 @@ namespace SimsOnlineServerHost
                 }
                 else
                 {
+                    if (sRepairDupDrop.Value > 0f && handle != 0u)
+                    {
+                        sRepairEntries.Mark(handle, ResourceUtils.HashString32(IdleRepairPlan.StandingIdleState), RepairEntryTicks());
+                    }
+
                     sm.EnterState("x", IdleRepairPlan.StandingIdleState);
                 }
 
@@ -16671,6 +16730,18 @@ namespace SimsOnlineServerHost
                                 TransformGuard.AfterLine(f, new Converter<ulong, ObjectGuid>(ReplayObject)); // a facing the game left invalid
                                 TransformPlayout.AfterDirectPlacement(f, new Converter<ulong, ObjectGuid>(ReplayObject)); // the object's track starts from it
                                 PresentationModules.Placed(f); // the module's position mirror follows the server's placement
+                                ulong placedServerId;
+                                if (f.Length > 3 && (f[3].StartsWith("SetPosition", StringComparison.Ordinal)
+                                    || f[3].StartsWith("SetTransform", StringComparison.Ordinal)
+                                    || f[3].StartsWith("SetLocation", StringComparison.Ordinal))
+                                    && ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out placedServerId))
+                                {
+                                    Sims3.Gameplay.Actors.Sim placedSim = ReplayObject(placedServerId).ObjectFromId<Sims3.Gameplay.Actors.Sim>();
+                                    if (placedSim != null)
+                                    {
+                                        PromoteSimAndLotDetail(placedSim, placedSim.Position);
+                                    }
+                                }
                             }
                         }
                         else
@@ -17081,13 +17152,18 @@ namespace SimsOnlineServerHost
                             }
 
                             Sims3.SimIFace.SACS.ResultCodes result;
-                            if (repairDup)
+                            if (repairDup || IsIdleHistoryRepeat(f, serverDriver, bridge))
                             {
                                 result = Sims3.SimIFace.SACS.ResultCodes.kSuccess;
-                                idleRepairDupDroppedCount++;
+                                if (repairDup)
+                                {
+                                    idleRepairDupDroppedCount++;
+                                }
+
                                 if (f.Length > 6)
                                 {
-                                    MotionWatch.Note(ReplayObject(ulong.Parse(f[6], c)).Value, "R dropped: repair entry not yet pumped (state " + f[4] + ")");
+                                    MotionWatch.Note(ReplayObject(ulong.Parse(f[6], c)).Value,
+                                        (repairDup ? "R dropped: repair entry not yet pumped (state " : "R dropped: idle history repeat (state ") + f[4] + ")");
                                 }
                             }
                             else if (ShouldEnterSeatedJoinStateForLine(f, serverDriver, bridge))

@@ -23,6 +23,7 @@ namespace SimsOnlineServerHost
         private readonly PoseReader mRead;
         private readonly PoseWriter mWrite;
         private readonly List<Entry> mRoutes = new List<Entry>();
+        private readonly Dictionary<ulong, string> mLastByOwner = new Dictionary<ulong, string>();
         internal long Overflow;
         internal long Emitted;
         internal long Errors;
@@ -73,6 +74,12 @@ namespace SimsOnlineServerHost
                 if (!mWrite(pose)) return true;
                 entry.Owner = owner;
                 entry.Last = pose;
+                if (mLastByOwner.Count >= 512 && !mLastByOwner.ContainsKey(owner))
+                {
+                    mLastByOwner.Clear();
+                }
+
+                mLastByOwner[owner] = pose;
                 Emitted++;
                 return !final;
             }
@@ -93,7 +100,17 @@ namespace SimsOnlineServerHost
             }
             catch (Exception) { Errors++; return false; }
             if (owner != 0uL && pose != null && (owner != entry.Owner || pose != entry.Last))
+            {
+                string lastByOwner;
+                if (mLastByOwner.TryGetValue(owner, out lastByOwner) && lastByOwner == pose)
+                {
+                    entry.Owner = owner;
+                    entry.Last = pose;
+                    return active && !finishing;
+                }
+
                 return Write(entry, owner, pose, finishing || !active);
+            }
             return active && !finishing;
         }
 
@@ -117,6 +134,6 @@ namespace SimsOnlineServerHost
             }
         }
 
-        internal void Clear() { mRoutes.Clear(); }
+        internal void Clear() { mRoutes.Clear(); mLastByOwner.Clear(); }
     }
 }

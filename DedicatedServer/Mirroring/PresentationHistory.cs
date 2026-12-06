@@ -61,6 +61,20 @@ internal sealed class PresentationHistory : List<string>
         RemoveAll(line => TryParseDriverLine(line, out uint handle, out _, out _) && handle == driver);
     }
 
+    /// <summary>Returns a copy containing only non-driver boundary snapshot lines (e.g. Ob, Sl, Po, Au, Wd).</summary>
+    internal PresentationHistory BoundarySnapshotOnly()
+    {
+        PresentationHistory snapshot = new();
+        foreach (string line in this)
+        {
+            if (!TryParseDriverLine(line, out _, out _, out _))
+            {
+                snapshot.Add(line);
+            }
+        }
+        return snapshot;
+    }
+
     public List<string> FollowedBy(IReadOnlyList<string> held)
     {
         List<string> result = new(this);
