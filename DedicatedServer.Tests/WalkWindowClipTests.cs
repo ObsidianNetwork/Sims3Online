@@ -20,5 +20,12 @@ internal static partial class Program
         Assert(!WalkTrack.WindowYieldsToClip(5000.0, hold, 0.5f, 30f), "no clip for longer than the hold: nothing to yield to");
         Assert(!WalkTrack.WindowYieldsToClip(-1.0, hold, 0.5f, 30f), "never animated: nothing to yield to");
         Assert(WalkTrack.RecordYieldsToClip(100.0, hold), "the standing facing keeps the plain rule");
+
+        // stairs-sit 234356: non-idle posture clips (e.g. sit_template:Enter_N) cannot move the root while
+        // OpenWindow holds RootMotion off, so WindowYieldsToClip yields immediately when postureClip is recent.
+        Assert(WalkTrack.WindowYieldsToClip(100.0, 100.0, hold, 0f, 0f),
+            "non-idle posture clip unlocks RootMotion immediately even before root displacement occurs");
+        Assert(!WalkTrack.WindowYieldsToClip(100.0, 5000.0, hold, 0f, 0f),
+            "standing idle without non-idle posture clip still waits for real root motion");
     }
 }

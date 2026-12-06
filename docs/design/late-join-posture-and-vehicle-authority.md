@@ -52,3 +52,15 @@ On a standing Sim, `LoopIdle` repeatedly calls `RequestState("x", "standing_idle
      - In `TransformPlayout.EndVehicleRoute`, flush only poses up to `sDelayed ? sLineArrivedMs : long.MaxValue` (`FinishThrough`) and record the vehicle in `sPlayoutDrivenVehicles` (cleared on `SessionOwner.Drop`, when `AfterDirectPlacement` runs, or when a new non-playout state resets it).
      - Expose `VehiclePlayoutBridge.IsPlayoutDriven(ulong localObjectId)` (`OwnsObject || sPlayoutDrivenVehicles.ContainsKey(...)`) and use it in `Vehicles.Tick()` so `Ve` never overwrites a vehicle whose transform is driven by `IObjects` `Ob|SetTransform:m`.
    - In `RoutedObjectPoseCapture`, track `mLastByOwner` (cleared on `Clear()`) so consecutive route legs for the same owner at an identical pose do not emit duplicate `Ob|SetTransform:m` lines.
+
+
+## 3. Follow-Up Snapshot & Reset Boundary Hardening (`2026-12-07`)
+
+1. **`BoundaryState` `0|Ob|...|SetTransform:m` exclusion from `TransformPlayout`:**
+   - `LineDelay.Arrive` sends every `Ob|SetTransform:m` through `TransformPlayout.TakeOnArrival` without checking `seq == "0"`.
+   - When `TakeCore` took `0|Ob|<sim>|SetTransform:m`, it extracted it out of the join snapshot ahead of `0|Z|` and held it `HoldMs` (`200 ms`), bypassing `ServerHostMain.PromoteSimAndLotDetail` and `TransformGuard.AfterLine`, and marking stationary parked vehicles `sPlayoutDriven`.
+   - `TransformPlayout.TakeCore` now barriers and returns `false` on `f[0] == "0"` so late-join snapshots apply atomically at the `IObjects` / `IWorld` boundary.
+2. **`scenarios.py` bounded post-place spot settle loop (`three-park-meet` `RESET-FAILED`):**
+   - Settling one busy/drifted Sim (`Jennifer`) left other placed Sims (`Iliana`) un-rechecked if they picked up autonomous socials (`SocialInteractionB`) during `settle`/`place`. `reset` now re-checks all `spots` in a 3-pass bounded loop until clean.
+3. **Remaining multi-client `~1.8 s` vehicle freeze finding (`000519`, `014102`, `233929`):**
+   - Archived `client2.log` (`000519` at `13:05:38.923..40.724Z`) proves `SimLinkClientShadowSession` (`mode=ring`, `full_fallback=0`, `p99=50.875 ms`) delivered valid moving `Ob|SetTransform:m` + `Ck` every `33 ms` throughout the freeze, and `014102` froze two separate vehicles synchronously on both clients for `1768-1864 ms` while SACS `AnimationDone` and `MotionWatch` ran normally without frame stalls before jumping `+1.8 s` (`CatchUpMostMs = 1500` / `MaxQueue = 48`). Live mod-side `TransformPlayout.Report()` instrumentation is pending user resume of `TS3W.exe` runs.

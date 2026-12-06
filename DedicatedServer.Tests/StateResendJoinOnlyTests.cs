@@ -96,5 +96,20 @@ internal static partial class Program
         string body = main.Substring(at, end - at);
         Assert(body.Contains("sObjectAliases.ContainsKey(id)", StringComparison.Ordinal) && !body.Contains("FindSim(", StringComparison.Ordinal),
             "resolving a held line reads the alias and object tables, never the scan of every Sim");
+
+        // Guard ReplayProp("H") against redundant World.ObjectSetHiddenFlags native calls, remember H/Pl into
+        // BoundaryState for joiners instead of RingLine resend storms, and track non-idle posture clips cleanly.
+        Assert(main.Contains("World.ObjectGetHiddenFlags(obj) != flags", StringComparison.Ordinal),
+            "ReplayProp H skips redundant World.ObjectSetHiddenFlags calls");
+        Assert(main.Contains("BoundaryState.Remember(\"H|\"", StringComparison.Ordinal)
+            && main.Contains("BoundaryState.Remember(\"Pl|\"", StringComparison.Ordinal),
+            "H and Pl changes are remembered in BoundaryState for targeted joiner snapshots");
+        Assert(!main.Contains("last != flags || resendHands", StringComparison.Ordinal)
+            && !main.Contains("resend || !sPropPlacements", StringComparison.Ordinal),
+            "H and Pl do not rebroadcast unchanged state onto RingLine on snapshot");
+        Assert(main.Contains("machine != SacsRecorder.IdleMachine", StringComparison.Ordinal)
+            && main.Contains("machine != SacsRecorder.FacialIdleMachine", StringComparison.Ordinal)
+            && main.Contains("StreamPostureClipUtc", StringComparison.Ordinal),
+            "NoteStreamAnimated tracks non-idle interaction posture clips separately from idle");
     }
 }

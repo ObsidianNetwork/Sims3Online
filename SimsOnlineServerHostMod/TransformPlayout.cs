@@ -387,6 +387,14 @@ namespace SimsOnlineServerHost
                     return false;
                 }
 
+                // BoundaryState join snapshots (seq 0) must apply inline in snapshot order (after Z, before Po/A/E/R),
+                // run TransformGuard + PromoteSimAndLotDetail, and never mark parked snapshot vehicles as playout-driven.
+                if (f[0] == "0")
+                {
+                    Barrier(obj);
+                    return false;
+                }
+
                 Track track;
                 bool known = sTracks.TryGetValue(obj.Value, out track);
                 if (known && !Admit(track))

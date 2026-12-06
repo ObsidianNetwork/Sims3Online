@@ -663,4 +663,42 @@ internal static partial class Program
             "After the newest point its facing holds, the final turn included.");
         Assert(!buffer.FacingAt(1010L, out fx, out fz), "Before the first faced point there is none.");
     }
+
+    [Test("WalkTrack.StartWalkPreservesShownMsAfterFrameStall")]
+    private static void WalkTrackStartWalkPreservesShownMsAfterFrameStall()
+    {
+        // stairs-sit 234356 (12:44:44): after two ~300 ms stall frames, ShownMs trails now - delay by ~400 ms.
+        // A continuing leg arriving where the copy stands (At(ShownMs)) must keep the buffer and ShownMs
+        // instead of clearing and jumping forward on the next AdvanceShown tick.
+        WalkTrackBuffer buffer = new WalkTrackBuffer();
+        for (int i = 0; i <= 40; i++)
+        {
+            buffer.Add(1000L + i * 50L, 0f, i * 0.12f); // 2.4 m/s along +z from t=1000..3000
+        }
+
+        // Advance normally up to shown = 1800 (now = 2150, delay = 350).
+        long shown = buffer.AdvanceShown(1350L, 350f, 33.0, 2.0, false);
+        Assert(shown == 1000L, "Seeded at delayed target.");
+        for (int t = 1400; t <= 2150; t += 50)
+        {
+            shown = buffer.AdvanceShown(t, 350f, 50.0, 2.0, false);
+        }
+
+        Assert(shown == 1800L, "Tracked evenly at 1800 ms.");
+        // Two 300 ms stalls advance real clock to 2750, but DtClampMs (100 ms per frame) limits shown to 2002 ms (100 + 1 ms
+        // per PlayoutClock.Shown tick), while target (now - 350 = 2400 ms) is at z=3.36 m (> ContinuityMetres = 0.75 m away).
+        shown = buffer.AdvanceShown(2450L, 350f, 100.0, 2.0, false);
+        shown = buffer.AdvanceShown(2750L, 350f, 100.0, 2.0, false);
+        Assert(shown == 2002L, "After stalls, ShownMs trails at 2002 ms (z=2.40 m): " + shown);
+
+        float copyX;
+        float copyZ;
+        Assert(buffer.At(shown, out copyX, out copyZ), "Copy position exists at ShownMs.");
+        WalkTrackStart start = buffer.StartWalk(2780L, 350f, copyX, copyZ);
+        Assert(start == WalkTrackStart.Kept, "Continuing walk from ShownMs stays Kept, not Pruned: " + start);
+        Assert(buffer.ShownMs == 2002L, "ShownMs is preserved across StartWalk: " + buffer.ShownMs);
+
+        long nextShown = buffer.AdvanceShown(2813L, 350f, 33.0, 2.0, false);
+        Assert(nextShown == 2036L, "Next tick advances 1x own pace without catch-up jump: " + nextShown);
+    }
 }

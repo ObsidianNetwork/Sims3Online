@@ -2386,7 +2386,9 @@ namespace SimsOnline.Presentation
                     float movedBy = entry.WindowLeftSet ? WalkTrack.Distance(here.x, here.z, entry.WindowLeftX, entry.WindowLeftZ) : 0f;
                     float turnedBy = entry.WindowLeftSet
                         ? WalkTrack.TurnDegrees(entry.WindowLeftFx, entry.WindowLeftFz, facing.x, facing.z) : 0f;
-                    if (WalkTrack.WindowYieldsToClip((DateTime.UtcNow - PresentationApi.StreamAnimatedUtc(id)).TotalMilliseconds,
+                    DateTime utcNow = DateTime.UtcNow;
+                    if (WalkTrack.WindowYieldsToClip((utcNow - PresentationApi.StreamAnimatedUtc(id)).TotalMilliseconds,
+                        (utcNow - PresentationApi.StreamPostureClipUtc(id)).TotalMilliseconds,
                         MirrorAnimHold.TotalMilliseconds, movedBy, turnedBy))
                     {
                         // The stream's clip places and turns the copy now, as the mirror and reconcile already hold for

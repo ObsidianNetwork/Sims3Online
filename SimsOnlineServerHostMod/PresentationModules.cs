@@ -568,6 +568,12 @@ namespace SimsOnlineServerHost
             return ServerHostMain.StreamAnimatedUtc(localSim);
         }
 
+        // When the stream last moved one of this copy's non-idle posture/interaction machines (excluding idle/facial_idle).
+        public static DateTime StreamPostureClipUtc(ulong localSim)
+        {
+            return ServerHostMain.StreamPostureClipUtc(localSim);
+        }
+
         // When this copy's late-join history last began (its seq-0 StopAllAnimation); DateTime.MinValue when never.
         public static DateTime JoinResetUtc(ulong localSim)
         {

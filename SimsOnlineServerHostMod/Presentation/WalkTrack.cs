@@ -366,6 +366,14 @@ namespace SimsOnline.Presentation
             float tz;
             At(nowMs - delay, out tx, out tz);
             float near = Math.Min(WalkTrack.Distance(x, z, tx, tz), WalkTrack.Distance(x, z, NewestX, NewestZ));
+            // After a client frame stall, mShownMs trails nowMs - delay: a re-route starting where the copy stands now
+            // (At(mShownMs)) must keep the buffer and its playout cursor rather than resetting mShownMs to 0.
+            float sx;
+            float sz;
+            if (mShownMs != 0L && At(mShownMs, out sx, out sz))
+            {
+                near = Math.Min(near, WalkTrack.Distance(x, z, sx, sz));
+            }
             if (near > WalkTrack.ContinuityMetres)
             {
                 Clear();
@@ -753,6 +761,20 @@ namespace SimsOnline.Presentation
         {
             return RecordYieldsToClip(msSinceStreamAnimated, holdMs)
                 && (movedMetres >= DeadZone || turnedDegrees >= ClipTurnDegrees);
+        }
+
+        // Non-idle interaction posture clips (e.g. sit_template:Enter_N) cannot move or turn the root until OpenWindow
+        // turns native RootMotion back on, so the window must yield immediately rather than waiting for root displacement.
+        // Standing idle clips keep the 4-arg root-displacement guard above (docs/design/copy-walk-end-facing.md).
+        public static bool WindowYieldsToClip(double msSinceStreamAnimated, double msSincePostureClip, double holdMs,
+            float movedMetres, float turnedDegrees)
+        {
+            if (RecordYieldsToClip(msSincePostureClip, holdMs))
+            {
+                return true;
+            }
+
+            return WindowYieldsToClip(msSinceStreamAnimated, holdMs, movedMetres, turnedDegrees);
         }
 
         // The record ends the copy's walk when the server's walk was cut: an end line (Rx) whose "by" is inactive (the

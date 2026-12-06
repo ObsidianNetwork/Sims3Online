@@ -68,6 +68,8 @@ internal static partial class Program
         Assert(vehiclesSrc.Contains("private static bool PlayoutDrivesVehicle(ulong localVehicle)", StringComparison.Ordinal)
             && vehiclesSrc.Contains("if (PlayoutOwnsVehicle(localVehObj.Value) || PlayoutDrivesVehicle(localVehObj.Value))", StringComparison.Ordinal),
             "Vehicles.Tick yields permanently to TransformPlayout/IObjects for any playout-driven vehicle.");
+        Assert(playoutSrc.Contains("if (f[0] == \"0\")", StringComparison.Ordinal),
+            "TransformPlayout leaves seq-0 BoundaryState snapshot placements to atomic BoundaryReplay + lot promotion.");
     }
 
     [Test("WaveW1.ContainerPostureAndIdleRepeatContracts")]

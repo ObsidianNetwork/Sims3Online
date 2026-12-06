@@ -4127,6 +4127,43 @@ class Households(unittest.TestCase):
         self.assertEqual(order.count("place"), 4)  # server and client, then again after the drift
         self.assertEqual(jennifer_clears[0], 2)
 
+    def test_reset_rechecks_all_placed_sims_after_settling_another(self) -> None:
+        # Regression guard for three-park-meet RESET-FAILED: settling Jennifer let Iliana start SocialInteractionB,
+        # and the second pass only re-checked post_busy (Jennifer), leaving Iliana active when reset_check ran.
+        park = {
+            "Jennifer": [968.0, 1072.5, 0.0, 1.0],
+            "Iliana": [971.0, 1074.25, -1.0, 0.0],
+        }
+        settled: list[str] = []
+        iliana_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs: tuple) -> tuple[int, str]:
+            if "--place-all" in args:
+                return 0, "placed=Jennifer,Iliana"
+            if "--clear" in args:
+                if args[0] == "Jennifer":
+                    was = "Chat" if "Jennifer" not in settled else "-"
+                    at = "968.00,1072.50"
+                    return 0, f"actor=Jennifer was={was} queued=0 autonomyOff=1 room=0 at={at}"
+                if args[0] == "Iliana":
+                    iliana_clears[0] += 1
+                    # Clean on initial pass, picks up SocialInteractionB while Jennifer settles, clean on pass 3.
+                    was = "SocialInteractionB" if "Jennifer" in settled and "Iliana" not in settled else "-"
+                    at = "971.00,1074.25"
+                    return 0, f"actor=Iliana was={was} queued=0 autonomyOff=1 room=0 at={at}"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            (Path(tmp) / "park.json").write_text(json.dumps(park), encoding="utf-8")
+            with mock.patch.object(sc, "HOME", home), mock.patch.object(sc, "python", fake_python), \
+                    mock.patch.object(sc.time, "sleep"), \
+                    mock.patch.object(sc, "settle", side_effect=lambda n: settled.append(n)), \
+                    mock.patch.object(sc, "camera", return_value=[]):
+                sc.reset("park", [self.C1], household=["Jennifer", "Iliana"])
+        self.assertEqual(settled, ["Jennifer", "Iliana"])
+        self.assertGreaterEqual(iliana_clears[0], 3)
+
     def test_a_player_2_that_never_lands_on_its_sim_fails_the_reset_before_it(self) -> None:
         # a player that is not on the Sim the scenario is about is the reset's failure, not the scenario's
         spec = {"name": "fam", "summary": "", "clients": [1, 2], "player2": "Iliana", "steps": ["sleep:1"], "expect": "pass"}

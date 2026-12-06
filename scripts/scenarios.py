@@ -989,15 +989,17 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
         # off) she held the spot at 0.00 m, so nothing occupies it. Cancel and settle before selection/camera and
         # reset_check run.
         if spots:
-            post_busy = clear_placed(spots)
-            if post_busy:
+            # Re-check every spot after settling/re-placing: settling one Sim can give another placed Sim enough ticks
+            # to pick up an autonomous social interaction (suite three-park-meet RESET-FAILED on Iliana).
+            for _ in range(3):
+                post_busy = clear_placed(spots)
+                if not post_busy:
+                    break
                 for name in post_busy:
                     settle(name)
                 if any((off_spot(act_fields(python("scripts/sim_act.py", name)[1]), spots[name]) or 0.0) > START_OFF_M
-                       for name in post_busy):
+                       for name in spots):
                     place()
-                    for name in clear_placed(post_busy):
-                        settle(name)
 
         reselect_players()
         # Every game's camera on the household's spot. A game walks a Sim out of its camera's view at a steady full

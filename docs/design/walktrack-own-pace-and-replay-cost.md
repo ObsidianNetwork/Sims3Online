@@ -40,3 +40,20 @@ Addresses Suite 16 (`20261206-211216`) Tier 1 failures in `sleep-bed` (`212445`,
 
 5. **Out-of-scope companion items (to report to `@coordinator`):**
    - `ServerHostMain.cs` (`IsEventQueueValid` per-batch cache at `:16980`, O(1) `sReplaySetup` param map at `:17197`) and `LineDelay.cs` (`WorkBudget.On` / `UpdateApplyMs`) are outside this worker's file ownership and remain untouched here.
+
+
+## Run #2 (`20261206-233036`) Follow-Up: StartWalk Continuity, Posture Clip Root-Motion Unlock, and Prop/Snapshot Storms
+
+Three remaining root causes isolated in Run #2 (`sleep-bed` `234237`, `stairs-sit` `234356`, `two-lots-apart` `235026`, `fridge-snack` `233213`):
+
+1. **`StartWalk` continuity after slow frames (`stairs-sit` `234356`, `1.79x` pace at `12:44:44–45`):**
+   - When `mShownMs` trails `nowMs - delay` after a slow frame, `WalkTrackBuffer.StartWalk` tested continuity only against `At(nowMs - delay)` and `Newest`. Because the copy at `At(mShownMs)` was `> ContinuityMetres` behind `nowMs - delay`, `StartWalk` called `Clear()` (resetting `mShownMs = 0L`) and re-seeded at `nowMs`, causing the next `AdvanceShown` to jump straight to `nowMs - delay` (`+400 ms` -> `1.79x` sprint).
+   - **Fix (`WalkTrack.cs`):** Also test `At(mShownMs)` as a continuity candidate whenever `mShownMs != 0L` so mid-walk legs continuing from the copy's live playout cursor preserve the buffer and `mShownMs` at `1x` own pace.
+
+2. **`WindowYieldsToClip` root-motion lock on non-idle posture clips (`stairs-sit` `234356` c1 `! pos` / `! facing`):**
+   - `OpenWindow` keeps `RootMotion` disabled (`SwitchRootMotion(id, true)`). On client 1, `sit_template:Enter_N` (`5c500c0de441695c:1630450194`) replayed at `12:44:55.473` and entered native SACS (`StateEntered` at `55.870`) while `TrackWindow` remained open because `WindowYieldsToClip` waited for `movedBy >= DeadZone || turnedBy >= ClipTurnDegrees`, which cannot trigger while `RootMotion` is disabled. `WindowStep` also called `SetForward` at `55.889` mid-clip and only closed `~400 ms` later (`played out`), chopping `Enter_N`'s `180°` root-motion turn to `+131°` along `-4°`.
+   - **Fix (`ISacsProxy` + `WalkTrack`):** Track non-idle interaction animations separately from `SacsRecorder.IdleMachine` / `FacialIdleMachine` in `ServerHostMain.NoteStreamAnimated` (`StreamPostureClipUtc`), and yield/close `TrackWindow` immediately in `WalkTrack.WindowYieldsToClip` when a non-idle interaction clip plays while `!routing`. Standing `idle` clips continue to wait for actual root motion (`movedBy` / `turnedBy`) per `docs/design/copy-walk-end-facing.md`.
+
+3. **Unchanged `H`/`Pl`/`Iv` broadcast storms and redundant `World.ObjectSetHiddenFlags` (`PollPropVisibility` / `ReplayProp`):**
+   - `action == "snapshot"` sets global `sStateResendWanted = true`, re-dumping all watched props (`H|`, `Pl|`) and inventories (`Iv|`) onto the shared `SacsRecorder.RingLine` broadcast stream for already-live clients (`70–84 ms` each in `drain.lines.H`/`Pl`/`Iv`, pushing client frames to `202–808 ms` and causing `PlayoutClock.DtClampMs` `0.54x–0.76x` slow-pace windows). On clients, `ReplayProp("H")` also called `World.ObjectSetHiddenFlags` unconditionally even when flags already matched (`Wd ObjectSetHiddenFlags:u/0`).
+   - **Fix (`IWorld` + `BoundaryState`):** Guard `ReplayProp("H")` with `World.ObjectGetHiddenFlags(obj) != flags`; remember `H|` and `Pl|` changes into `BoundaryState` (`BoundaryState.Lines` already sends `H|`, `Pl|`, and `InventorySnapshotLines` directly to joiners via `SnapshotBoundaryFrozen`) and emit `H|`, `Pl|`, `Iv|` onto `SacsRecorder.RingLine` only on state changes rather than rebroadcasting full tables to already-connected clients.

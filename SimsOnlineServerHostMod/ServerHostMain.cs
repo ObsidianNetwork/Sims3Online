@@ -6667,6 +6667,7 @@ namespace SimsOnlineServerHost
         private static void ReleaseReplayDriver(ISacsProxy proxy, uint serverDriver, uint driver)
         {
             sReplayAcquireLines.Remove(serverDriver);
+            sReplayDriverMachines.Remove(serverDriver);
             sReplayWalkersCopied.Remove(serverDriver);
             sReplaySetup.Forget(serverDriver);
             sReplayStates.Forget(serverDriver);
@@ -7624,7 +7625,10 @@ namespace SimsOnlineServerHost
             if (kind == "H")
             {
                 uint flags = uint.Parse(f[3], c);
-                World.ObjectSetHiddenFlags(obj, flags);
+                if (World.ObjectGetHiddenFlags(obj) != flags)
+                {
+                    World.ObjectSetHiddenFlags(obj, flags);
+                }
                 if (flags != 0u)
                 {
                     DetachSimsFromParent(obj, true);
@@ -7775,11 +7779,13 @@ namespace SimsOnlineServerHost
 
                     uint flags = World.ObjectGetHiddenFlags(propId);
                     uint last;
-                    // On change, and in a join's full resend.
-                    if (!sPropHidden.TryGetValue(id, out last) || last != flags || resendHands)
+                    // Remember in BoundaryState for targeted joiner snapshots; only changes go onto RingLine.
+                    if (!sPropHidden.TryGetValue(id, out last) || last != flags)
                     {
                         sPropHidden[id] = flags;
-                        SacsRecorder.RingLine("H|" + id.ToString(CultureInfo.InvariantCulture) + "|" + flags.ToString(CultureInfo.InvariantCulture));
+                        string hiddenLine = "H|" + id.ToString(CultureInfo.InvariantCulture) + "|" + flags.ToString(CultureInfo.InvariantCulture);
+                        BoundaryState.Remember("H|" + id.ToString(CultureInfo.InvariantCulture), hiddenLine, true);
+                        SacsRecorder.RingLine(hiddenLine);
                     }
 
                     PublishPlacement(propId, resendHands, found);
@@ -7835,10 +7841,12 @@ namespace SimsOnlineServerHost
             }
 
             string last;
-            if (state != "sim" && (resend || !sPropPlacements.TryGetValue(id, out last) || last != state))
+            if (state != "sim" && (!sPropPlacements.TryGetValue(id, out last) || last != state))
             {
                 sPropPlacements[id] = state;
-                SacsRecorder.RingLine("Pl|" + id.ToString(c) + "|" + state);
+                string placementLine = "Pl|" + id.ToString(c) + "|" + state;
+                BoundaryState.Remember("Pl|" + id.ToString(c), placementLine, true);
+                SacsRecorder.RingLine(placementLine);
             }
 
             try
@@ -10940,6 +10948,8 @@ namespace SimsOnlineServerHost
         // each local object that machine's lines concern (NoteDriverObjects). Borrowed drivers are the copy's own idles and
         // do not count. A recorder only: the position mirror decides what to hold (Walks.SettleMirror, mirror.anim-hold).
         private static readonly Dictionary<ulong, DateTime> sStreamAnimatedUtc = new Dictionary<ulong, DateTime>();
+        private static readonly Dictionary<ulong, DateTime> sStreamPostureClipUtc = new Dictionary<ulong, DateTime>();
+        private static readonly Dictionary<uint, ulong> sReplayDriverMachines = new Dictionary<uint, ulong>();
         private static long sStreamAnimatedStamps;
 
         private static void NoteStreamAnimated(uint serverDriver)
@@ -10950,10 +10960,18 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            ulong machine;
+            bool nonIdleClip = sReplayDriverMachines.TryGetValue(serverDriver, out machine)
+                && machine != SacsRecorder.IdleMachine
+                && machine != SacsRecorder.FacialIdleMachine;
             DateTime now = DateTime.UtcNow;
             for (int i = 0; i < objects.Count; i++)
             {
                 sStreamAnimatedUtc[objects[i]] = now;
+                if (nonIdleClip)
+                {
+                    sStreamPostureClipUtc[objects[i]] = now;
+                }
             }
 
             sStreamAnimatedStamps++;
@@ -10964,6 +10982,13 @@ namespace SimsOnlineServerHost
         {
             DateTime at;
             return sStreamAnimatedUtc.TryGetValue(objectId, out at) ? at : DateTime.MinValue;
+        }
+
+        // DateTime.MinValue when the stream has not animated this object through a non-idle interaction machine.
+        internal static DateTime StreamPostureClipUtc(ulong objectId)
+        {
+            DateTime at;
+            return sStreamPostureClipUtc.TryGetValue(objectId, out at) ? at : DateTime.MinValue;
         }
 
         // The Sim this driver line must wait for, or 0.
@@ -13718,7 +13743,6 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, InventoryWatch> sInventoryWatches = new Dictionary<ulong, InventoryWatch>();
         private static readonly List<ulong> sInventoryOrder = new List<ulong>();
         private static int sInventoryPass;
-        private static int sInventoryResendAt;
         private static long sInventoryLines;
         private static long sInventoryResent;
         private static long sInventoryTooLarge;
@@ -13761,7 +13785,7 @@ namespace SimsOnlineServerHost
                     sInventoryFindMaxTicks = Math.Max(sInventoryFindMaxTicks, found);
                 }
 
-                PublishWatchedInventories(resend);
+                PublishWatchedInventories();
             }
             finally
             {
@@ -13772,7 +13796,7 @@ namespace SimsOnlineServerHost
             }
         }
 
-        private static void PublishWatchedInventories(bool resend)
+        private static void PublishWatchedInventories()
         {
             sInventoryReads += sInventoryWatches.Count;
             List<ulong> gone = new List<ulong>();
@@ -13811,35 +13835,7 @@ namespace SimsOnlineServerHost
             {
                 ForgetInventory(gone[i]);
             }
-
-            if (!resend || sInventoryOrder.Count == 0)
-            {
-                return;
-            }
-
-            // A join's resend sends every watched inventory: the joiner has none (a slice per pass relied on the 10 s resend).
-            for (int i = 0; i < sInventoryOrder.Count; i++)
-            {
-                if (sInventoryResendAt >= sInventoryOrder.Count)
-                {
-                    sInventoryResendAt = 0;
-                }
-
-                InventoryWatch watch;
-                if (sInventoryWatches.TryGetValue(sInventoryOrder[sInventoryResendAt++], out watch))
-                {
-                    try
-                    {
-                        PublishInventory(watch, true);
-                    }
-                    catch (Exception)
-                    {
-                        sInventorySnapshots.Record(watch.Owner, -1, null);
-                        watch.Sent = null;
-                        sInventoryErrors++;
-                    }
-                }
-            }
+            // BoundaryState.Lines sends sInventorySnapshots directly to joiners in SnapshotBoundaryFrozen; no RingLine rebroadcast needed.
         }
 
         // The streamed Sims' own inventories first, then every object (not a Sim) with an inventory near one of them.
@@ -15774,6 +15770,7 @@ namespace SimsOnlineServerHost
                 sReplayBorrowed.Clear();
                 sReplayAcquiredOn.Clear();
                 sReplayAcquireLines.Clear();
+                sReplayDriverMachines.Clear();
                 sReplayWalkersCopied.Clear();
                 sReplaySetup.Clear();
                 sReplayStates.Clear();
@@ -15784,6 +15781,7 @@ namespace SimsOnlineServerHost
                 sReplayDriverObjects.Clear();
                 sOverlayDrivers.Clear();
                 sStreamAnimatedUtc.Clear();
+                sStreamPostureClipUtc.Clear();
                 sJoinResetUtc.Clear();
                 sRouteHeldLines.Clear();
                 sRouteReleaseGate.Clear();
@@ -17008,6 +17006,7 @@ namespace SimsOnlineServerHost
                         sReplayDrivers[serverDriver] = acquired;
                         sRepairEntries.NoteLine(acquired, kind); // a fresh driver: a handle reused since a repair is not its entry
                         sReplayAcquireLines[serverDriver] = line;
+                        sReplayDriverMachines[serverDriver] = key.InstanceId;
                         if (host.ObjectFromId<Sim>() != null)
                         {
                             sReplayAcquiredOn[serverDriver] = new KeyValuePair<ulong, ulong>(host.Value, key.InstanceId);
