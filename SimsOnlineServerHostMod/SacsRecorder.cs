@@ -2657,7 +2657,10 @@ namespace SimsOnlineServerHost
                         }
                     }
 
-                    Remember(driverHandle, kind + "|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(stateHash) + "|" + U(flags) + "|" + U(actor) + rest);
+                    if (RingEnabled || !Replaying)
+                    {
+                        Remember(driverHandle, kind + "|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(stateHash) + "|" + U(flags) + "|" + U(actor) + rest);
+                    }
                     // A state asked of the machine makes it current; whether it has finished is the engine's to say
                     // (DriverFinished, on the machine's idle and the liveness sweep), never the state's name.
                     driver.HasActiveState = true;
@@ -3247,8 +3250,11 @@ namespace SimsOnlineServerHost
                 }
 
                 sDrivers[handle] = driver;
-                Remember(handle, "A|" + U(handle) + "|" + U(driver.Host) + "|" + U(stateMachineKey.TypeId) + "|" + U(stateMachineKey.GroupId) + "|"
-                    + U(stateMachineKey.InstanceId) + "|" + priority.ToString(CultureInfo.InvariantCulture));
+                if (RingEnabled || !Replaying)
+                {
+                    Remember(handle, "A|" + U(handle) + "|" + U(driver.Host) + "|" + U(stateMachineKey.TypeId) + "|" + U(stateMachineKey.GroupId) + "|"
+                        + U(stateMachineKey.InstanceId) + "|" + priority.ToString(CultureInfo.InvariantCulture));
+                }
                 if (!RingEnabled && !driver.Cosmetic && driver.Machine == IdleMachine && IdleNote != null)
                 {
                     IdleNote(driver.Host, handle, driver.Machine, IdleNoteAcquire, Replaying, RepairLabel.IsRepair(LocalContext));
@@ -3378,7 +3384,10 @@ namespace SimsOnlineServerHost
                 if (sDrivers.TryGetValue(driverHandle, out driver))
                 {
                     driver.Actors[actorHash] = actorObjectId.Value;
-                    Remember(driverHandle, "S|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(actorObjectId.Value));
+                    if (RingEnabled || !Replaying)
+                    {
+                        Remember(driverHandle, "S|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(actorObjectId.Value));
+                    }
                 }
 
                 if (RingEnabled && !IsCosmeticDriver(driverHandle)) Ring("S|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(actorObjectId.Value));
@@ -3420,9 +3429,16 @@ namespace SimsOnlineServerHost
         }
 
         // item 4: each SetParam is held when it is the copy's own on a driver the replay drives (HoldOwn), and
-        // otherwise also noted as the driver's latest value for that parameter (NoteParam).
+        // otherwise also noted as the driver's latest value for that parameter (NoteParam). Replayed server lines
+        // on a client (!RingEnabled) bypass self-recording and forward directly to mInner.
         public void SetParam(uint driverHandle, uint paramHash, uint valueHash)
         {
+            if (Replaying && !RingEnabled)
+            {
+                mInner.SetParam(driverHandle, paramHash, ForcedParam(paramHash, valueHash));
+                return;
+            }
+
             if (HoldOwn(driverHandle, ParamAuthority.HashName(paramHash)))
             {
                 return;
@@ -3438,6 +3454,12 @@ namespace SimsOnlineServerHost
 
         public void SetParam(uint driverHandle, uint paramHash, string value)
         {
+            if (Replaying && !RingEnabled)
+            {
+                mInner.SetParam(driverHandle, paramHash, value);
+                return;
+            }
+
             if (HoldOwn(driverHandle, ParamAuthority.HashName(paramHash)))
             {
                 return;
@@ -3452,6 +3474,12 @@ namespace SimsOnlineServerHost
 
         public void SetParam(uint driverHandle, string paramPrefix, string paramName, string value)
         {
+            if (Replaying && !RingEnabled)
+            {
+                mInner.SetParam(driverHandle, paramPrefix, paramName, value);
+                return;
+            }
+
             if (HoldOwn(driverHandle, (paramPrefix ?? "") + ":" + (paramName ?? "")))
             {
                 return;
@@ -3466,6 +3494,12 @@ namespace SimsOnlineServerHost
 
         public void SetParam(uint driverHandle, string paramPrefix, string paramName, uint valueHash)
         {
+            if (Replaying && !RingEnabled)
+            {
+                mInner.SetParam(driverHandle, paramPrefix, paramName, valueHash);
+                return;
+            }
+
             if (HoldOwn(driverHandle, (paramPrefix ?? "") + ":" + (paramName ?? "")))
             {
                 return;
@@ -3612,7 +3646,10 @@ namespace SimsOnlineServerHost
 
         public void Interrupt(uint driverHandle, uint actorHash)
         {
-            Remember(driverHandle, "I|" + U(driverHandle) + "|" + U(actorHash));
+            if (RingEnabled || !Replaying)
+            {
+                Remember(driverHandle, "I|" + U(driverHandle) + "|" + U(actorHash));
+            }
             if (RingEnabled && !IsCosmeticDriver(driverHandle)) Ring("I|" + U(driverHandle) + "|" + U(actorHash));
             mInner.Interrupt(driverHandle, actorHash);
         }
@@ -3627,7 +3664,10 @@ namespace SimsOnlineServerHost
             bool paused = mInner.Pause(driverHandle, actorHash);
             if (paused)
             {
-                Remember(driverHandle, "Pa|" + U(driverHandle) + "|" + U(actorHash));
+                if (RingEnabled || !Replaying)
+                {
+                    Remember(driverHandle, "Pa|" + U(driverHandle) + "|" + U(actorHash));
+                }
                 if (RingEnabled && !IsCosmeticDriver(driverHandle)) Ring("Pa|" + U(driverHandle) + "|" + U(actorHash));
             }
 
@@ -3642,7 +3682,10 @@ namespace SimsOnlineServerHost
                 driver.Exited = false;
             }
 
-            Remember(driverHandle, "Co|" + U(driverHandle) + "|" + U(actorHash));
+            if (RingEnabled || !Replaying)
+            {
+                Remember(driverHandle, "Co|" + U(driverHandle) + "|" + U(actorHash));
+            }
             if (RingEnabled && !IsCosmeticDriver(driverHandle)) Ring("Co|" + U(driverHandle) + "|" + U(actorHash));
             mInner.Continue(driverHandle, actorHash);
         }

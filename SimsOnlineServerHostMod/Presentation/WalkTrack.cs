@@ -1,6 +1,7 @@
 // C#2 ONLY. Engine-free; source-linked into DedicatedServer.Tests (Linked\WalkTrack.cs).
 // NO var, NO LINQ, NO lambdas, NO auto-properties, NO engine types.
 using System;
+using SimsOnlineServerHost;
 
 namespace SimsOnline.Presentation
 {
@@ -74,8 +75,11 @@ namespace SimsOnline.Presentation
         private readonly float[] mY = new float[Capacity];
         private int mStart;
         private int mCount;
+        private long mShownMs;
 
         public int Count { get { return mCount; } }
+
+        public long ShownMs { get { return mShownMs; } }
 
         public long NewestMs { get { return mCount == 0 ? 0L : mMs[Index(mCount - 1)]; } }
 
@@ -204,6 +208,118 @@ namespace SimsOnline.Presentation
         {
             mStart = 0;
             mCount = 0;
+            mShownMs = 0L;
+        }
+
+        // The timestamp up to which the buffer remains stationary from ms (same position, height and no facing turn), or
+        // 0 when the record is moving at ms. Used by PlayoutClock.ShownAtOwnPace so catch-up runs only during stands.
+        public long StillUntil(long ms)
+        {
+            if (mCount == 0)
+            {
+                return 0L;
+            }
+
+            int startIdx = -1;
+            int first = Index(0);
+            if (ms < mMs[first])
+            {
+                startIdx = 0;
+            }
+            else
+            {
+                int newest = Index(mCount - 1);
+                if (ms >= mMs[newest])
+                {
+                    return 0L;
+                }
+
+                for (int i = 0; i < mCount - 1; i++)
+                {
+                    if (mMs[Index(i)] <= ms && ms < mMs[Index(i + 1)])
+                    {
+                        startIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            if (startIdx < 0)
+            {
+                return 0L;
+            }
+
+            int anchor = Index(startIdx);
+            int lastStill = startIdx;
+            for (int j = startIdx + 1; j < mCount; j++)
+            {
+                int next = Index(j);
+                if (!SameStationarySample(anchor, next))
+                {
+                    break;
+                }
+
+                lastStill = j;
+            }
+
+            if (lastStill == startIdx && ms >= mMs[anchor])
+            {
+                return 0L;
+            }
+
+            return mMs[Index(lastStill)];
+        }
+
+        private bool SameStationarySample(int a, int b)
+        {
+            if (WalkTrack.Distance(mX[a], mZ[a], mX[b], mZ[b]) > WalkTrack.DeadZone)
+            {
+                return false;
+            }
+
+            if (!float.IsNaN(mY[a]) && !float.IsNaN(mY[b]) && Math.Abs(mY[b] - mY[a]) > WalkTrack.DeadZone)
+            {
+                return false;
+            }
+
+            if (WalkTrack.IsGroundDirection(mFx[a], mFz[a]) && WalkTrack.IsGroundDirection(mFx[b], mFz[b])
+                && WalkTrack.TurnDegrees(mFx[a], mFz[a], mFx[b], mFz[b]) > WalkTrack.StandFacedDegrees)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        // Advances the buffer's playout cursor via PlayoutClock.ShownAtOwnPace: clamped dt (100 ms), 1x real time while
+        // moving, catch-up only across stationary spans or post-Re holds, never advancing past NewestMs while active.
+        public long AdvanceShown(long nowMs, float delayMs, double dtMs, double rate, bool serverEnded)
+        {
+            long delay = WalkTrack.DelayOf(delayMs);
+            if (mCount == 0)
+            {
+                mShownMs = 0L;
+                return nowMs - delay;
+            }
+
+            long oldestMs = mMs[Index(0)];
+            long newestMs = mMs[Index(mCount - 1)];
+            long target = nowMs - delay;
+            long stillUntil = 0L;
+            if (mShownMs != 0L)
+            {
+                stillUntil = mShownMs >= newestMs ? (serverEnded && target > newestMs ? target : 0L) : StillUntil(mShownMs);
+            }
+
+            int how;
+            long shown = PlayoutClock.ShownAtOwnPace(mShownMs, oldestMs, nowMs, (double)delay, dtMs, rate, stillUntil, out how);
+            if (!serverEnded && shown > newestMs)
+            {
+                shown = newestMs;
+            }
+
+            mShownMs = shown;
+            return shown;
         }
 
         // A new walk of the server's (Rs), the copy at (x, z) now. Rs replays before the same batch's Pz, so the newest
@@ -223,6 +339,7 @@ namespace SimsOnline.Presentation
             if (mCount == 0)
             {
                 Append(nowMs, x, z);
+                mShownMs = 0L;
                 return WalkTrackStart.Seeded;
             }
 
@@ -235,7 +352,13 @@ namespace SimsOnline.Presentation
             if (mCount == 0)
             {
                 Append(nowMs, x, z);
+                mShownMs = 0L;
                 return WalkTrackStart.Reseeded;
+            }
+
+            if (trimmed && mShownMs != 0L && mShownMs < mMs[Index(0)])
+            {
+                mShownMs = 0L;
             }
 
             long delay = WalkTrack.DelayOf(delayMs);
@@ -810,12 +933,47 @@ namespace SimsOnline.Presentation
             return (long)ms;
         }
 
+        public static float StepLimitForDt(float maxStep, double dtMs)
+        {
+            float baseLimit = float.IsNaN(maxStep) || float.IsInfinity(maxStep) || maxStep <= 0f
+                ? DefaultMaxStep : Math.Min(maxStep, StepCeiling);
+            if (dtMs <= 34.0 || double.IsNaN(dtMs) || double.IsInfinity(dtMs))
+            {
+                return baseLimit;
+            }
+
+            double clampedDt = dtMs > PlayoutClock.DtClampMs ? PlayoutClock.DtClampMs : dtMs;
+            float scaled = (float)(baseLimit * (clampedDt / (1000.0 / 30.0)));
+            float teleportCap = (float)(clampedDt * 0.0055);
+            if (scaled > teleportCap)
+            {
+                scaled = teleportCap;
+            }
+
+            return scaled > baseLimit ? scaled : baseLimit;
+        }
+
         // The update's move. prevX/prevZ: where the tracker put the copy last update (hasPrev false at a walk's first
         // update: the copy's place now counts). The move is bounded around that place, so the game's own step this
         // update and the tracker's together stay under maxStep (clamped to StepCeiling). The give-up gap is measured from
         // that place too, so the game's own route moving the copy between two updates never ends the tracking.
         public static WalkTrackStep Decide(bool routing, bool carried, bool climbing, WalkTrackBuffer buffer,
             long nowMs, float delayMs, float copyX, float copyZ, bool hasPrev, float prevX, float prevZ, float maxStep, float maxGap)
+        {
+            return DecideCore(routing, carried, climbing, buffer, nowMs - DelayOf(delayMs), copyX, copyZ,
+                hasPrev, prevX, prevZ, maxStep, maxGap, 0.0);
+        }
+
+        // Own-pace entry: queries buffer directly at the playout cursor sampleAtMs and scales step allowance to clamped dtMs.
+        public static WalkTrackStep DecideAt(bool routing, bool carried, bool climbing, WalkTrackBuffer buffer,
+            long sampleAtMs, float copyX, float copyZ, bool hasPrev, float prevX, float prevZ, float maxStep, float maxGap, double dtMs)
+        {
+            return DecideCore(routing, carried, climbing, buffer, sampleAtMs, copyX, copyZ,
+                hasPrev, prevX, prevZ, maxStep, maxGap, dtMs);
+        }
+
+        private static WalkTrackStep DecideCore(bool routing, bool carried, bool climbing, WalkTrackBuffer buffer,
+            long sampleAtMs, float copyX, float copyZ, bool hasPrev, float prevX, float prevZ, float maxStep, float maxGap, double dtMs)
         {
             WalkTrackStep result = new WalkTrackStep();
             if (!routing || carried || climbing)
@@ -828,7 +986,7 @@ namespace SimsOnline.Presentation
             float tz;
             if (buffer == null || float.IsNaN(copyX) || float.IsNaN(copyZ)
                 || float.IsInfinity(copyX) || float.IsInfinity(copyZ)
-                || !buffer.At(nowMs - DelayOf(delayMs), out tx, out tz))
+                || !buffer.At(sampleAtMs, out tx, out tz))
             {
                 result.Action = WalkTrackAction.NoData;
                 return result;
@@ -855,7 +1013,7 @@ namespace SimsOnline.Presentation
                 return result;
             }
 
-            float limit = float.IsNaN(maxStep) || float.IsInfinity(maxStep) || maxStep <= 0f ? DefaultMaxStep : Math.Min(maxStep, StepCeiling);
+            float limit = StepLimitForDt(maxStep, dtMs);
             float wx = tx - fromX;
             float wz = tz - fromZ;
             float want = (float)Math.Sqrt(wx * wx + wz * wz);
@@ -892,12 +1050,17 @@ namespace SimsOnline.Presentation
         // past the newest point (no more of the walk to play) and the copy is within EndTolerance of it.
         public static bool Drained(WalkTrackBuffer buffer, long nowMs, float delayMs, float copyX, float copyZ)
         {
+            return DrainedAt(buffer, nowMs - DelayOf(delayMs), copyX, copyZ);
+        }
+
+        public static bool DrainedAt(WalkTrackBuffer buffer, long atMs, float copyX, float copyZ)
+        {
             if (buffer == null || buffer.Count == 0)
             {
                 return true; // nothing to play: the walk's end places the copy
             }
 
-            return nowMs - DelayOf(delayMs) >= buffer.NewestMs && Distance(copyX, copyZ, buffer.NewestX, buffer.NewestZ) <= EndTolerance;
+            return atMs >= buffer.NewestMs && Distance(copyX, copyZ, buffer.NewestX, buffer.NewestZ) <= EndTolerance;
         }
 
         // Whether a recorded route end (Re) ends the copy's walk, given the server's legs left with the current one (the
@@ -938,7 +1101,7 @@ namespace SimsOnline.Presentation
         public static bool LastLegHandsOff(bool copyOnLastWalkingLeg, int serverLegsLeft, float copyPathLeft, float recordPathLeft)
         {
             return copyOnLastWalkingLeg && serverLegsLeft == 1 && IsFiniteNumber(copyPathLeft) && IsFiniteNumber(recordPathLeft)
-                && copyPathLeft < recordPathLeft;
+                && copyPathLeft <= StandMetres && copyPathLeft < recordPathLeft;
         }
 
         public static bool RecordedEndEndsWalk(uint type, int copyLegsLeft)
@@ -952,12 +1115,17 @@ namespace SimsOnline.Presentation
         // that point. Both are the record's: no distance tolerance beyond DeadZone and no wait.
         public static bool AtRecordedEnd(long nowMs, float delayMs, long endMs, float copyX, float copyZ, float endX, float endZ)
         {
+            return AtRecordedEndAt(nowMs - DelayOf(delayMs), endMs, copyX, copyZ, endX, endZ);
+        }
+
+        public static bool AtRecordedEndAt(long atMs, long endMs, float copyX, float copyZ, float endX, float endZ)
+        {
             if (float.IsNaN(copyX) || float.IsNaN(copyZ) || float.IsNaN(endX) || float.IsNaN(endZ))
             {
                 return false;
             }
 
-            return nowMs - DelayOf(delayMs) >= endMs && Distance(copyX, copyZ, endX, endZ) <= DeadZone;
+            return atMs >= endMs && Distance(copyX, copyZ, endX, endZ) <= DeadZone;
         }
 
         // A facing the record carries: a direction on the ground (the recorder sends 0,0 when it could not read one).
@@ -981,6 +1149,12 @@ namespace SimsOnline.Presentation
         public static bool StandingFacing(WalkTrackBuffer buffer, long nowMs, float delayMs, float x, float z, float copyFx,
             float copyFz, out float fx, out float fz)
         {
+            return StandingFacingAt(buffer, nowMs - DelayOf(delayMs), x, z, copyFx, copyFz, out fx, out fz);
+        }
+
+        public static bool StandingFacingAt(WalkTrackBuffer buffer, long at, float x, float z, float copyFx,
+            float copyFz, out float fx, out float fz)
+        {
             fx = 0f;
             fz = 0f;
             if (buffer == null || buffer.Count == 0 || !IsFiniteNumber(x) || !IsFiniteNumber(z))
@@ -988,7 +1162,6 @@ namespace SimsOnline.Presentation
                 return false;
             }
 
-            long at = nowMs - DelayOf(delayMs);
             long pointMs;
             float rfx;
             float rfz;

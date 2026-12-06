@@ -315,6 +315,11 @@ namespace SimsOnline.Presentation
 
             sClientRoutes.Clear();
             sMirrorTargets.Clear();
+            sMirrorPending.Clear();
+            sMirrorBackground.Clear();
+            sMirrorWork.Clear();
+            sMirrorSweepCursor = 0;
+            sTrackLastUpdateMs = 0L;
             sPendingFacingTurns.Clear();
             sJoinSettledUtc.Clear();
             sVehiclePendingRoutes.Clear();
@@ -528,6 +533,7 @@ namespace SimsOnline.Presentation
                         {
                             ReportSettled(sim, pending);
                         }
+                        MarkMirrorTarget(id);
                         continue;
                     }
 
@@ -644,6 +650,7 @@ namespace SimsOnline.Presentation
         internal static void ForgetMirror(ulong localSim)
         {
             sMirrorTargets.Remove(localSim);
+            sMirrorPending.Remove(localSim);
             sPendingFacingTurns.Remove(localSim);
         }
 
@@ -766,6 +773,7 @@ namespace SimsOnline.Presentation
             if (Vehicles.HoldsPosition(simId.Value))
             {
                 sMirrorTargets.Remove(simId.Value);
+                sMirrorPending.Remove(simId.Value);
                 sVehicleDismounts.OnVehicleHold(simId.Value);
                 return ApplyAnswer.Applied();
             }
@@ -799,7 +807,8 @@ namespace SimsOnline.Presentation
             // The server's Sim's newest place and facing, always (also mid-walk: a target left from before a walk would pull
             // the copy back to where the walk began). SettleMirror applies them once both are at rest.
             MirrorTarget pending;
-            if (!sMirrorTargets.TryGetValue(simId.Value, out pending))
+            bool createdMirror = !sMirrorTargets.TryGetValue(simId.Value, out pending);
+            if (createdMirror)
             {
                 pending = new MirrorTarget();
                 DateTime settled;
@@ -819,7 +828,8 @@ namespace SimsOnline.Presentation
 
             pending.SampleMs = sampleMs;
 
-            if (!pending.HasPosition || (pending.Position - target).Length() >= PositionStep)
+            bool targetChanged = !pending.HasPosition || (pending.Position - target).Length() >= PositionStep;
+            if (targetChanged)
             {
                 MarkServerMoved(pending, DateTime.UtcNow);
             }
@@ -837,6 +847,7 @@ namespace SimsOnline.Presentation
                     if (!pending.HasForward || FacingCos(pending.Forward, forward) < ForwardStepCos)
                     {
                         MarkServerMoved(pending, DateTime.UtcNow);
+                        targetChanged = true;
                     }
 
                     pending.Forward = forward;
@@ -846,6 +857,7 @@ namespace SimsOnline.Presentation
 
             if (!RootPlacementAllowed(simId.Value, sim) || Attachments.Order.HasRuns(simId.Value))
             {
+                MarkMirrorTarget(simId.Value);
                 return AttachmentHoldAnswer(simId.Value, serverId, sim);
             }
 
@@ -853,12 +865,14 @@ namespace SimsOnline.Presentation
             // walk ended (ReleaseRouteHold).
             if (IsRouteHeldCore(simId.Value, target))
             {
+                MarkMirrorTarget(simId.Value);
                 return ApplyAnswer.Deferred(ApplyWhy.ClientWalk);
             }
 
             if (TryApplyVehicleDismount(simId.Value, sim, pending,
                 PresentationApi.ServerSimOnObject(simId.Value), PresentationApi.ServerSimStanding(simId.Value), UtcMs()))
             {
+                MarkMirrorTarget(simId.Value);
                 return ApplyAnswer.Applied();
             }
 
@@ -867,12 +881,19 @@ namespace SimsOnline.Presentation
             {
                 if (distance <= PostureSnapDistance)
                 {
+                    if (createdMirror || targetChanged || pending.PositionOwed.Owed || copyState != 0
+                        || sVehicleDismounts.IsPending(simId.Value)
+                        || PresentationApi.JoinResetUtc(simId.Value) > pending.JoinSettledUtc)
+                    {
+                        MarkMirrorTarget(simId.Value);
+                    }
                     sStreamPositionPostured++;
                     return ApplyAnswer.Applied(); // within the posture's tolerance of the server's place
                 }
 
                 if (PresentationApi.ServerSimRecentlyPostured(simId.Value))
                 {
+                    MarkMirrorTarget(simId.Value);
                     sStreamPositionPostured++;
                     return ApplyAnswer.Deferred(ApplyWhy.Posture);
                 }
@@ -895,6 +916,7 @@ namespace SimsOnline.Presentation
                 {
                     PresentationApi.LocalContext = postureContext;
                 }
+                MarkMirrorTarget(simId.Value);
                 sStreamPositionPostureSnaps++;
                 sLastPostureSnap = (sim.FullName ?? "?").Replace(' ', '_') + ":" + distance.ToString("F2", c) + "m";
                 return ApplyAnswer.Applied();
@@ -902,17 +924,26 @@ namespace SimsOnline.Presentation
 
             if (!PresentationApi.ServerSimStanding(simId.Value) && PresentationApi.ServerSimRecentlyPostured(simId.Value))
             {
+                MarkMirrorTarget(simId.Value);
                 sStreamPositionPostured++;
                 return ApplyAnswer.Deferred(ApplyWhy.Posture);
             }
 
             if (distance <= StreamPositionDeadband)
             {
+                bool facingOff = pending.HasForward && FacingCos(sim.ForwardVector, pending.Forward) < FacingApplyCos;
+                if (createdMirror || targetChanged || pending.PositionOwed.Owed || facingOff || copyState != 0
+                    || sVehicleDismounts.IsPending(simId.Value)
+                    || PresentationApi.JoinResetUtc(simId.Value) > pending.JoinSettledUtc)
+                {
+                    MarkMirrorTarget(simId.Value);
+                }
                 sStreamPositionDeadband++;
                 return ApplyAnswer.Applied(); // the copy is already where the line says
             }
 
             // Kept as the mirror's target: SettleMirror places the copy once it and the server's Sim are at rest.
+            MarkMirrorTarget(simId.Value);
             return ApplyAnswer.Deferred(ApplyWhy.MirrorSettle);
         }
 
@@ -1265,6 +1296,7 @@ namespace SimsOnline.Presentation
         private static bool sTrackTask;
         private static int sTrackGeneration;
         private static int sTrackIdle;
+        private static long sTrackLastUpdateMs;
         private static double sTrackEpoch;
         // Per telemetry.epoch: points kept, updates looked at, moves, holds, skips (not routing, carried, climbing), no
         // data, give-ups, the largest update step and error, the mean error over moves; walks ended (the walk's end with
@@ -1546,14 +1578,14 @@ namespace SimsOnline.Presentation
 
         // The tracker has just put the copy at (x, z). When that is the server's recorded end at its moment, the copy's
         // route ends here and the copy faces as the server's Sim did. True when this update ended the walk.
-        private static bool TrackRecordedEnd(ulong id, ClientRoute entry, Sim sim, long now, float delay, float x, float z)
+        private static bool TrackRecordedEnd(ulong id, ClientRoute entry, Sim sim, long now, long shownAt, float x, float z)
         {
             if (!entry.TrackEnd || entry.TrackEndApplied || entry.StopRequested || entry.StopHeld || entry.Current == null)
             {
                 return false;
             }
 
-            if (!WalkTrack.AtRecordedEnd(now, delay, entry.TrackEndMs, x, z, entry.TrackEndX, entry.TrackEndZ))
+            if (!WalkTrack.AtRecordedEndAt(shownAt, entry.TrackEndMs, x, z, entry.TrackEndX, entry.TrackEndZ))
             {
                 return false;
             }
@@ -1718,6 +1750,7 @@ namespace SimsOnline.Presentation
                     + here.x.ToString("F2", CultureInfo.InvariantCulture) + "," + here.z.ToString("F2", CultureInfo.InvariantCulture));
             }
 
+            MarkMirrorTarget(id);
             EnsureTrackTask();
         }
 
@@ -1779,6 +1812,7 @@ namespace SimsOnline.Presentation
 
             sWindowCloses++;
             sWindowLastClose = why;
+            MarkMirrorTarget(id);
         }
 
         private static int SwitchRootMotion(ulong id, bool off)
@@ -1799,14 +1833,14 @@ namespace SimsOnline.Presentation
             return PresentationApi.RootMotion(id, off);
         }
 
-        // The copy faces the record at the delayed time (an open window only), taking its facings in order
+        // The copy faces the record at the playout time (an open window only), taking its facings in order
         // (WalkTrackBuffer.NextFacing).
-        private static void FaceRecord(ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long now, float delay)
+        private static void FaceRecord(ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long shownAt)
         {
             float fx;
             float fz;
             Vector3 own = sim.ForwardVector;
-            if (!entry.TrackWindow || buffer == null || !NextRecordFacing(entry, buffer, now, delay, own.x, own.z, out fx, out fz))
+            if (!entry.TrackWindow || buffer == null || !NextRecordFacing(entry, buffer, shownAt, own.x, own.z, out fx, out fz))
             {
                 return;
             }
@@ -1830,11 +1864,11 @@ namespace SimsOnline.Presentation
 
         // The record's next facing for this copy (WalkTrackBuffer.NextFacing from the walk's cursor), the cursor moved to
         // the sample taken. False: no ground facing recorded.
-        private static bool NextRecordFacing(ClientRoute entry, WalkTrackBuffer buffer, long now, float delay, float copyFx,
+        private static bool NextRecordFacing(ClientRoute entry, WalkTrackBuffer buffer, long shownAt, float copyFx,
             float copyFz, out float fx, out float fz)
         {
             long pointMs;
-            if (!buffer.NextFacing(entry.TrackFacedMs, now - WalkTrack.DelayOf(delay), copyFx, copyFz, out fx, out fz, out pointMs)
+            if (!buffer.NextFacing(entry.TrackFacedMs, shownAt, copyFx, copyFz, out fx, out fz, out pointMs)
                 || !WalkTrack.IsGroundDirection(fx, fz))
             {
                 return false;
@@ -1850,19 +1884,18 @@ namespace SimsOnline.Presentation
 
         // An open window with the copy's own route not walking (returned, or stopped at the recorded end): the record
         // alone places and faces the copy until it is played out.
-        private static void WindowStep(ulong id, ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long now, float delay)
+        private static void WindowStep(ulong id, ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long now, long shownAt, float delay)
         {
-            long at = now - WalkTrack.DelayOf(delay);
             float x;
             float z;
-            if (buffer == null || !buffer.At(at, out x, out z))
+            if (buffer == null || !buffer.At(shownAt, out x, out z))
             {
                 CloseWindow(id, entry, "no record");
                 return;
             }
 
             Vector3 here = sim.Position;
-            float y = WalkTrack.PlaceHeight(buffer, at, here.y); // the record's height: a stair leg plays on the server's floor
+            float y = WalkTrack.PlaceHeight(buffer, shownAt, here.y); // the record's height: a stair leg plays on the server's floor
             if ((WalkTrack.Distance(here.x, here.z, x, z) >= WalkTrack.DeadZone || Math.Abs(y - here.y) >= WalkTrack.DeadZone)
                 && WalkTrack.IsValidWorldPoint(x, y, z))
             {
@@ -1880,11 +1913,21 @@ namespace SimsOnline.Presentation
                 sWindowPlaced++;
             }
 
-            FaceRecord(entry, sim, buffer, now, delay);
-            long past = at - buffer.NewestMs;
-            if (past >= 0L && (entry.ServerEnded || WalkTrack.DrainOverdue(past, delay, TrackDrainGraceMs)))
+            FaceRecord(entry, sim, buffer, shownAt);
+            if (entry.ServerEnded)
             {
-                CloseWindow(id, entry, entry.ServerEnded ? "played out" : "record dry");
+                if (shownAt >= buffer.NewestMs)
+                {
+                    CloseWindow(id, entry, "played out");
+                }
+            }
+            else
+            {
+                long dryMs = (now - WalkTrack.DelayOf(delay)) - buffer.NewestMs;
+                if (dryMs >= 0L && WalkTrack.DrainOverdue(dryMs, delay, TrackDrainGraceMs))
+                {
+                    CloseWindow(id, entry, "record dry");
+                }
             }
         }
 
@@ -1967,12 +2010,16 @@ namespace SimsOnline.Presentation
 
             if (sClientRoutes.Count == 0 && sTrackBuffers.Count == 0)
             {
+                sTrackLastUpdateMs = 0L;
                 sTrackIdle++;
                 return true;
             }
 
             long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-            int standing = StandUpdate(now);
+            double dtMs = sTrackLastUpdateMs == 0L ? (1000.0 / 30.0) : PlayoutClock.Dt(now, sTrackLastUpdateMs);
+            sTrackLastUpdateMs = now;
+            double catchUpRate = Tunables.Get("playout.catchup-rate", 2.0);
+            int standing = StandUpdate(now, dtMs, catchUpRate);
             sTrackIds.Clear();
             foreach (KeyValuePair<ulong, ClientRoute> pair in sClientRoutes)
             {
@@ -1991,7 +2038,7 @@ namespace SimsOnline.Presentation
             sTrackIdle = 0;
             for (int i = 0; i < sTrackIds.Count; i++)
             {
-                TrackStep(sTrackIds[i], now);
+                TrackStep(sTrackIds[i], now, dtMs, catchUpRate);
             }
 
             return true;
@@ -2011,7 +2058,7 @@ namespace SimsOnline.Presentation
         private static long sStandYields;
 
         // The copies with a record still playing and no walk: each faced (StandStep). Their count keeps the task alive.
-        private static int StandUpdate(long now)
+        private static int StandUpdate(long now, double dtMs, double catchUpRate)
         {
             sStandIds.Clear();
             if (sTrackBuffers.Count == 0)
@@ -2022,7 +2069,7 @@ namespace SimsOnline.Presentation
             long at = now - WalkTrack.DelayOf(TrackDelayMs);
             foreach (KeyValuePair<ulong, WalkTrackBuffer> pair in sTrackBuffers)
             {
-                if (pair.Value.Count == 0 || at - pair.Value.NewestMs > WalkTrack.StaleMs)
+                if (pair.Value.Count == 0 || (at - pair.Value.NewestMs > WalkTrack.StaleMs && pair.Value.ShownMs >= pair.Value.NewestMs))
                 {
                     continue;
                 }
@@ -2038,13 +2085,13 @@ namespace SimsOnline.Presentation
 
             for (int i = 0; i < sStandIds.Count; i++)
             {
-                StandStep(sStandIds[i], now);
+                StandStep(sStandIds[i], now, dtMs, catchUpRate);
             }
 
             return sStandIds.Count;
         }
 
-        private static void StandStep(ulong id, long now)
+        private static void StandStep(ulong id, long now, double dtMs, double catchUpRate)
         {
             WalkTrackBuffer buffer;
             if (!sTrackBuffers.TryGetValue(id, out buffer))
@@ -2073,11 +2120,12 @@ namespace SimsOnline.Presentation
                 }
 
                 sStandTicks++;
+                long shownAt = buffer.AdvanceShown(now, TrackDelayMs, dtMs, catchUpRate, false);
                 Vector3 here = sim.Position;
                 Vector3 facing = sim.ForwardVector;
                 float fx;
                 float fz;
-                if (!WalkTrack.StandingFacing(buffer, now, TrackDelayMs, here.x, here.z, facing.x, facing.z, out fx, out fz))
+                if (!WalkTrack.StandingFacingAt(buffer, shownAt, here.x, here.z, facing.x, facing.z, out fx, out fz))
                 {
                     return;
                 }
@@ -2295,7 +2343,7 @@ namespace SimsOnline.Presentation
             }
         }
 
-        private static void TrackStep(ulong id, long now)
+        private static void TrackStep(ulong id, long now, double dtMs, double catchUpRate)
         {
             ClientRoute entry;
             if (!sClientRoutes.TryGetValue(id, out entry) || (!entry.Running && !entry.TrackWindow))
@@ -2326,6 +2374,7 @@ namespace SimsOnline.Presentation
                 WalkTrackBuffer buffer;
                 sTrackBuffers.TryGetValue(id, out buffer);
                 float delay = TrackDelayMs;
+                long shownAt = buffer != null ? buffer.AdvanceShown(now, delay, dtMs, catchUpRate, entry.ServerEnded) : now - WalkTrack.DelayOf(delay);
                 if (entry.TrackWindow && (carried || climbing))
                 {
                     CloseWindow(id, entry, carried ? "carried" : "portal leg"); // a slot or the portal's traversal places it now
@@ -2347,7 +2396,7 @@ namespace SimsOnline.Presentation
                         return;
                     }
 
-                    WindowStep(id, entry, sim, buffer, now, delay);
+                    WindowStep(id, entry, sim, buffer, now, shownAt, delay);
                     if (entry.TrackWindow)
                     {
                         Vector3 left = sim.Position;
@@ -2394,8 +2443,8 @@ namespace SimsOnline.Presentation
                     }
                 }
 
-                WalkTrackStep step = WalkTrack.Decide(routing, carried, climbing, buffer, now, delay, here.x, here.z,
-                    entry.TrackHasPrev, entry.TrackPrevX, entry.TrackPrevZ, TrackMaxStep, TrackMaxGap);
+                WalkTrackStep step = WalkTrack.DecideAt(routing, carried, climbing, buffer, shownAt, here.x, here.z,
+                    entry.TrackHasPrev, entry.TrackPrevX, entry.TrackPrevZ, TrackMaxStep, TrackMaxGap, dtMs);
                 sTrackTicks++;
                 if (!routing && entry.TrackWasRouting)
                 {
@@ -2445,14 +2494,14 @@ namespace SimsOnline.Presentation
                         // the window still shut FaceRecord faced nothing. The copy stood as it was and took the whole
                         // turn in one update at its first step (run 20261205-074503, motion 081323-c2).
                         OpenWindow(id, entry);
-                        FaceRecord(entry, sim, buffer, now, delay); // a turn in place is all record
-                        if (TrackRecordedEnd(id, entry, sim, now, delay, here.x, here.z))
+                        FaceRecord(entry, sim, buffer, shownAt); // a turn in place is all record
+                        if (TrackRecordedEnd(id, entry, sim, now, shownAt, here.x, here.z))
                         {
                             return;
                         }
 
-                        HandOffLastLeg(id, entry, sim, buffer, now, delay);
-                        TrackDrain(id, entry, buffer, now, delay, here.x, here.z);
+                        HandOffLastLeg(id, entry, sim, buffer, shownAt);
+                        TrackDrain(id, entry, buffer, shownAt, delay, here.x, here.z);
                         return;
                     case WalkTrackAction.Move:
                         entry.TrackGapNoted = false;
@@ -2461,7 +2510,7 @@ namespace SimsOnline.Presentation
                         return;
                 }
 
-                float stepY = WalkTrack.PlaceHeight(buffer, now - WalkTrack.DelayOf(delay), here.y);
+                float stepY = WalkTrack.PlaceHeight(buffer, shownAt, here.y);
                 if (!WalkTrack.IsValidWorldPoint(step.X, stepY, step.Z))
                 {
                     entry.TrackHasPrev = false;
@@ -2478,7 +2527,7 @@ namespace SimsOnline.Presentation
                 float fz = baseZ;
                 float rfx = 0f;
                 float rfz = 0f;
-                bool recorded = entry.TrackWindow && buffer != null && NextRecordFacing(entry, buffer, now, delay, baseX, baseZ, out rfx, out rfz);
+                bool recorded = entry.TrackWindow && buffer != null && NextRecordFacing(entry, buffer, shownAt, baseX, baseZ, out rfx, out rfz);
                 if (recorded)
                 {
                     fx = rfx;
@@ -2519,13 +2568,13 @@ namespace SimsOnline.Presentation
                 sTrackErrSum += step.Error;
                 if (step.Step > sTrackStepMax) sTrackStepMax = step.Step;
                 if (step.Error > sTrackErrMax) sTrackErrMax = step.Error;
-                if (TrackRecordedEnd(id, entry, sim, now, delay, step.X, step.Z))
+                if (TrackRecordedEnd(id, entry, sim, now, shownAt, step.X, step.Z))
                 {
                     return;
                 }
 
-                HandOffLastLeg(id, entry, sim, buffer, now, delay);
-                TrackDrain(id, entry, buffer, now, delay, step.X, step.Z);
+                HandOffLastLeg(id, entry, sim, buffer, shownAt);
+                TrackDrain(id, entry, buffer, shownAt, delay, step.X, step.Z);
             }
             catch (Exception)
             {
@@ -2541,7 +2590,7 @@ namespace SimsOnline.Presentation
         // walk's end (ReleaseRouteHold) find the copy at the server's end, not 0.6 m short of it (a snap, a teleport, or a
         // slide with no route) nor past it on the copy's own plan (190512: 0.41 m on to its stair slot). Bounded: a copy
         // not there within the delay + walk.track-drain-grace-ms of Rx is stopped anyway, and the hold cap still applies.
-        private static void TrackDrain(ulong id, ClientRoute entry, WalkTrackBuffer buffer, long now, float delay, float x, float z)
+        private static void TrackDrain(ulong id, ClientRoute entry, WalkTrackBuffer buffer, long shownAt, float delay, float x, float z)
         {
             if (!entry.ServerEnded || entry.TrackDrainStopped || entry.StopRequested || entry.StopHeld || entry.Current == null)
             {
@@ -2550,7 +2599,7 @@ namespace SimsOnline.Presentation
 
             long since = (DateTime.UtcNow - entry.ServerEndedUtc).Ticks / TimeSpan.TicksPerMillisecond;
             // A walk with a recorded end (Re) ends on it (TrackRecordedEnd); only the bound below still applies to it.
-            bool drained = !entry.TrackEnd && WalkTrack.Drained(buffer, now, delay, x, z);
+            bool drained = !entry.TrackEnd && WalkTrack.DrainedAt(buffer, shownAt, x, z);
             if (!drained && !WalkTrack.DrainOverdue(since, delay, TrackDrainGraceMs))
             {
                 return;
@@ -2716,6 +2765,7 @@ namespace SimsOnline.Presentation
             pending.CopyForward = forward;
             pending.CopyMovedUtc = now;
             sMirrorPlaced++;
+            MarkMirrorTarget(simId.Value);
             return true;
         }
 
@@ -2728,6 +2778,20 @@ namespace SimsOnline.Presentation
         private const string MirrorApplyStage = "walks:mirror-apply";
 
         // Every replay batch.
+        private static readonly Dictionary<ulong, bool> sMirrorPending = new Dictionary<ulong, bool>();
+        private static readonly List<ulong> sMirrorPendingKeys = new List<ulong>();
+        private static readonly List<ulong> sMirrorBackground = new List<ulong>();
+        private static readonly List<KeyValuePair<ulong, MirrorTarget>> sMirrorWork = new List<KeyValuePair<ulong, MirrorTarget>>();
+        private static int sMirrorSweepCursor;
+
+        private static void MarkMirrorTarget(ulong id)
+        {
+            if (id != 0UL && sMirrorTargets.ContainsKey(id))
+            {
+                sMirrorPending[id] = true;
+            }
+        }
+
         // STOPGAP(boundary-recording): mirror-settle drift correction (1.5 s at rest, 0.25 m; clip guesses anim-hold 3 s, join-ticks 150); the transform and walk boundaries should leave it nothing to correct.
         internal static void SettleMirror()
         {
@@ -2736,11 +2800,63 @@ namespace SimsOnline.Presentation
                 return;
             }
 
+            sMirrorWork.Clear();
+            sMirrorPendingKeys.Clear();
+            foreach (ulong pendingId in sMirrorPending.Keys)
+            {
+                MirrorTarget target;
+                if (sMirrorTargets.TryGetValue(pendingId, out target))
+                {
+                    sMirrorWork.Add(new KeyValuePair<ulong, MirrorTarget>(pendingId, target));
+                }
+                else
+                {
+                    sMirrorPendingKeys.Add(pendingId);
+                }
+            }
+
+            for (int i = 0; i < sMirrorPendingKeys.Count; i++)
+            {
+                sMirrorPending.Remove(sMirrorPendingKeys[i]);
+            }
+
+            // Also inspect one non-dirty copy per pass so external state changes (late-join reset, anim hold, posture
+            // cooldown, dismount expiry) cannot stall indefinitely without polling every idle copy every frame.
+            sMirrorBackground.Clear();
+            foreach (ulong targetId in sMirrorTargets.Keys)
+            {
+                if (!sMirrorPending.ContainsKey(targetId))
+                {
+                    sMirrorBackground.Add(targetId);
+                }
+            }
+
+            if (sMirrorBackground.Count > 0)
+            {
+                if (sMirrorSweepCursor < 0 || sMirrorSweepCursor >= sMirrorBackground.Count)
+                {
+                    sMirrorSweepCursor = 0;
+                }
+
+                ulong sweepId = sMirrorBackground[sMirrorSweepCursor];
+                sMirrorSweepCursor = (sMirrorSweepCursor + 1) % sMirrorBackground.Count;
+                MirrorTarget sweepTarget;
+                if (sMirrorTargets.TryGetValue(sweepId, out sweepTarget))
+                {
+                    sMirrorWork.Add(new KeyValuePair<ulong, MirrorTarget>(sweepId, sweepTarget));
+                }
+            }
+
+            if (sMirrorWork.Count == 0)
+            {
+                return;
+            }
+
             DateTime now = DateTime.UtcNow;
             long nowMs = now.Ticks / TimeSpan.TicksPerMillisecond;
             long ticks = Simulator.TicksElapsed(); // one read for the pass, not one per copy
             List<ulong> gone = null;
-            foreach (KeyValuePair<ulong, MirrorTarget> pair in sMirrorTargets)
+            foreach (KeyValuePair<ulong, MirrorTarget> pair in sMirrorWork)
             {
                 if (Vehicles.HoldsPosition(pair.Key))
                 {
@@ -2771,16 +2887,18 @@ namespace SimsOnline.Presentation
                     if (!RootPlacementAllowed(pair.Key, sim))
                     {
                         sAttachedPlacementsLeft++;
+                        sMirrorPending.Remove(pair.Key);
                         continue;
                     }
 
                     bool onObject = PresentationApi.ServerSimOnObject(pair.Key);
                     bool serverStanding = PresentationApi.ServerSimStanding(pair.Key);
-                    Vehicles.EscapeStrandedForSim(sim.ObjectId, serverStanding || !onObject);
+                    bool walking = IsWalking(pair.Key);
+                    bool nativeRoute = sim.IsRouting;
 
-                    // The dismount check runs for every copy as before (it also drops expired entries); the ledger
+                    // The dismount check runs for every visited copy as before (it also drops expired entries); the ledger
                     // switches to mirror-apply only for the copy that has a dismount to apply, not twice for every copy.
-                    if (sVehicleDismounts.ShouldApplyNow(pair.Key, false, IsWalking(pair.Key), sim.IsRouting,
+                    if (sVehicleDismounts.ShouldApplyNow(pair.Key, false, walking, nativeRoute,
                         onObject, serverStanding, nowMs))
                     {
                         PresentationApi.Stage(MirrorApplyStage);
@@ -2793,11 +2911,13 @@ namespace SimsOnline.Presentation
                             PresentationApi.Stage(MirrorStage);
                         }
 
+                        sMirrorPending[pair.Key] = true;
                         continue;
                     }
 
                     if (sPendingFacingTurns.ContainsKey(pair.Key))
                     {
+                        sMirrorPending.Remove(pair.Key);
                         continue;
                     }
 
@@ -2813,8 +2933,6 @@ namespace SimsOnline.Presentation
                     // Evidence for what holds the mirror off a copy: a walk of ours (mirrorWalkHolds), or a native route
                     // with no walk of ours (mirrorOrphanRoutes, noted once per spell). A walk ends from the record (Rx; a cut
                     // walk stops at the end line), so an orphan route is a bug to name: what the copy's route is doing.
-                    bool walking = IsWalking(pair.Key);
-                    bool nativeRoute = sim.IsRouting;
                     if (walking)
                     {
                         sMirrorWalkHolds++;
@@ -2842,6 +2960,7 @@ namespace SimsOnline.Presentation
                         pending.CopyPosition = position;
                         pending.CopyForward = forward;
                         pending.CopyMovedUtc = now;
+                        sMirrorPending[pair.Key] = true;
                         continue;
                     }
 
@@ -2861,6 +2980,15 @@ namespace SimsOnline.Presentation
                         {
                             MarkJoinSettled(pair.Key, pending, joined);
                             sJoinInPlace++;
+                            sMirrorPending.Remove(pair.Key);
+                        }
+                        else if (joinDue)
+                        {
+                            sMirrorPending[pair.Key] = true;
+                        }
+                        else
+                        {
+                            sMirrorPending.Remove(pair.Key);
                         }
 
                         continue;
@@ -2869,6 +2997,7 @@ namespace SimsOnline.Presentation
                     if (now - pending.CopyMovedUtc < MirrorSettle || ServerStill(pending, now) < MirrorSettle)
                     {
                         sMirrorWaits++;
+                        sMirrorPending[pair.Key] = true;
                         continue;
                     }
 
@@ -2889,6 +3018,7 @@ namespace SimsOnline.Presentation
 
                         sMirrorAnimHolds++;
                         pending.CopyMovedUtc = now;
+                        sMirrorPending[pair.Key] = true;
                         continue;
                     }
 
@@ -2902,6 +3032,7 @@ namespace SimsOnline.Presentation
                         if (!joinReady)
                         {
                             sJoinWaits++; // the game has not yet run the history's clips (mirror.join-ticks)
+                            sMirrorPending[pair.Key] = true;
                             continue;
                         }
 
@@ -2909,14 +3040,24 @@ namespace SimsOnline.Presentation
                         if (onObject)
                         {
                             sJoinOnObject++;
+                            sMirrorPending.Remove(pair.Key);
                             continue;
                         }
 
                         sJoinStanding++; // not on an object: the standing mirror below places it, as for any copy
                     }
 
-                    if (onObject || (!PresentationApi.ServerSimStanding(pair.Key) && PresentationApi.ServerSimRecentlyPostured(pair.Key)))
+                    if (onObject || (!serverStanding && PresentationApi.ServerSimRecentlyPostured(pair.Key)))
                     {
+                        if (onObject)
+                        {
+                            sMirrorPending.Remove(pair.Key);
+                        }
+                        else
+                        {
+                            sMirrorPending[pair.Key] = true;
+                        }
+
                         continue;
                     }
 
@@ -2938,10 +3079,13 @@ namespace SimsOnline.Presentation
 
                         ReportSettled(sim, pending);
                     }
+
+                    sMirrorPending[pair.Key] = true;
                 }
                 catch (Exception)
                 {
                     // The copy is gone or would not move: the next tick tries again.
+                    sMirrorPending[pair.Key] = true;
                 }
             }
 
@@ -2950,6 +3094,7 @@ namespace SimsOnline.Presentation
                 for (int i = 0; i < gone.Count; i++)
                 {
                     sMirrorTargets.Remove(gone[i]);
+                    sMirrorPending.Remove(gone[i]);
                 }
             }
         }
@@ -3256,6 +3401,7 @@ namespace SimsOnline.Presentation
         internal static void TakeVehicleOwnership(ulong localSim)
         {
             sMirrorTargets.Remove(localSim);
+            sMirrorPending.Remove(localSim);
             sVehicleDismounts.OnVehicleHold(localSim);
             ClientRoute entry;
             if (sClientRoutes.TryGetValue(localSim, out entry))
@@ -3278,6 +3424,7 @@ namespace SimsOnline.Presentation
         internal static void ReleaseVehicleOwnership(ulong localSim)
         {
             sVehicleDismounts.OnVehicleRelease(localSim, UtcMs());
+            MarkMirrorTarget(localSim);
             Vehicles.EscapeStrandedForSim(new ObjectGuid(localSim),
                 PresentationApi.ServerSimStanding(localSim) || !PresentationApi.ServerSimOnObject(localSim));
             string[] pending;
@@ -4013,7 +4160,7 @@ namespace SimsOnline.Presentation
         // two-nap-refused). KillRoute(true) stops the follower where it is (Route.Stop with the stop mode only; the native
         // side is not told success or cancel) and writes no place; the walk window then places the rest from the record
         // until it is played out (433). Once per walk.
-        private static void HandOffLastLeg(ulong id, ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long now, float delay)
+        private static void HandOffLastLeg(ulong id, ClientRoute entry, Sim sim, WalkTrackBuffer buffer, long shownAt)
         {
             if (entry.TrackLastLegHandedOff || entry.TrackEndApplied || entry.StopRequested || entry.StopHeld || entry.Current == null
                 || !entry.TrackWindow || buffer == null)
@@ -4032,7 +4179,7 @@ namespace SimsOnline.Presentation
 
                 bool lastWalkingLeg = CopyLegsLeft(sim) == 1 && !StartsWithPortalPath(leg);
                 float copyLeft = lastWalkingLeg ? route.GetDistanceRemaining() : float.NaN;
-                float recordLeft = buffer.PathAfter(now - WalkTrack.DelayOf(delay));
+                float recordLeft = buffer.PathAfter(shownAt);
                 if (entry.TrackEnd)
                 {
                     recordLeft += WalkTrack.Distance(buffer.NewestX, buffer.NewestZ, entry.TrackEndX, entry.TrackEndZ);
@@ -5293,6 +5440,17 @@ namespace SimsOnline.Presentation
                     entry.Current.ExitReasonsInterrupt = entry.ExitMask;
                 }
 
+                if (mode == StopMode.kStop_Hard)
+                {
+                    Sim sim = new ObjectGuid(id).ObjectFromId<Sim>();
+                    if (sim != null && sim.RoutingComponent != null && FollowedLeg(sim) != null)
+                    {
+                        sim.RoutingComponent.KillRoute(false);
+                        sRoutesStopped++;
+                        return;
+                    }
+                }
+
                 entry.Current.Stop(mode);
                 sRoutesStopped++;
             }
@@ -6127,8 +6285,11 @@ namespace SimsOnline.Presentation
                 MirrorTarget pending;
                 sMirrorTargets.TryGetValue(id, out pending);
                 long nowMs = UtcMs();
-                if (sVehicleDismounts.ShouldApplyNow(id, Vehicles.HoldsPosition(id), false, false,
-                    PresentationApi.ServerSimOnObject(id), PresentationApi.ServerSimStanding(id), nowMs))
+                bool onObject = PresentationApi.ServerSimOnObject(id);
+                bool serverStanding = PresentationApi.ServerSimStanding(id);
+                bool dismountApply = sVehicleDismounts.ShouldApplyNow(id, Vehicles.HoldsPosition(id), false, false,
+                    onObject, serverStanding, nowMs);
+                if (dismountApply)
                 {
                     Vector3 desiredForward = Vector3.Zero;
                     bool hasForward = false;
@@ -6158,7 +6319,23 @@ namespace SimsOnline.Presentation
 
                     sVehicleDismounts.MarkApplied(id, nowMs);
                 }
+                else if (entry.HasServerEndForward && !onObject && !Vehicles.HoldsPosition(id)
+                    && !sim.IsRouting && sim.Parent == null
+                    && !WalkTrack.RecordYieldsToClip((DateTime.UtcNow - PresentationApi.StreamAnimatedUtc(id)).TotalMilliseconds,
+                        MirrorAnimHold.TotalMilliseconds)
+                    && VehicleTravel.NeedsFacingCorrection(
+                        sim.ForwardVector.x, sim.ForwardVector.z, entry.ServerEndForward.x, entry.ServerEndForward.z, FacingApplyCos))
+                {
+                    ApplyFacing(sim, entry.ServerEndForward);
+                    if (pending != null)
+                    {
+                        pending.CopyPosition = sim.Position;
+                        pending.CopyForward = sim.ForwardVector;
+                        pending.CopyMovedUtc = DateTime.UtcNow;
+                    }
+                }
 
+                MarkMirrorTarget(id);
                 return RouteEndPath.Placed;
             }
             catch (Exception)

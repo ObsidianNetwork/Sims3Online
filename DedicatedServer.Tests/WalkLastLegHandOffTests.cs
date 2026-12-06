@@ -19,6 +19,10 @@ internal static partial class Program
         Assert(!WalkTrack.LastLegHandsOff(true, -1, 0.03f, 0.22f), "the server's legs not known");
         Assert(!WalkTrack.LastLegHandsOff(true, 1, float.NaN, 0.22f) && !WalkTrack.LastLegHandsOff(true, 1, 0.03f, float.NaN),
             "a length that cannot be read decides nothing");
+        Assert(!WalkTrack.LastLegHandsOff(true, 1, 6.83f, 6.85f),
+            "212601 stairs-sit: never hand off 6.83 m from the route end");
+        Assert(WalkTrack.LastLegHandsOff(true, 1, 0.45f, 0.90f),
+            "hands off inside StandMetres when the follower would still finish early");
     }
 
     [Test("WalkTrackBuffer.PathAfterIsTheRecordsPathFromTheDelayedPointToTheNewest")]
@@ -39,11 +43,11 @@ internal static partial class Program
     {
         string walks = File.ReadAllText(Path.Combine(SolutionRoot(), "SimsOnlineServerHostMod", "Presentation", "Walks.cs"));
         int calls = 0;
-        for (int at = walks.IndexOf("HandOffLastLeg(id, entry, sim, buffer, now, delay);", StringComparison.Ordinal); at > 0;
-            at = walks.IndexOf("HandOffLastLeg(id, entry, sim, buffer, now, delay);", at + 1, StringComparison.Ordinal))
+        for (int at = walks.IndexOf("HandOffLastLeg(id, entry, sim, buffer, shownAt);", StringComparison.Ordinal); at > 0;
+            at = walks.IndexOf("HandOffLastLeg(id, entry, sim, buffer, shownAt);", at + 1, StringComparison.Ordinal))
         {
-            int end = walks.LastIndexOf("TrackRecordedEnd(id, entry, sim, now, delay", at, StringComparison.Ordinal);
-            int drain = walks.IndexOf("TrackDrain(id, entry, buffer, now, delay", at, StringComparison.Ordinal);
+            int end = walks.LastIndexOf("TrackRecordedEnd(id, entry, sim, now, shownAt", at, StringComparison.Ordinal);
+            int drain = walks.IndexOf("TrackDrain(id, entry, buffer, shownAt", at, StringComparison.Ordinal);
             Assert(end > 0 && at - end < 300 && drain > at && drain - at < 120, "after the recorded end's check, before the drain");
             calls++;
         }
@@ -56,8 +60,8 @@ internal static partial class Program
         string handOff = walks.Substring(body, bodyEnd - body);
         Assert(handOff.Contains("WalkTrack.LastLegHandsOff(lastWalkingLeg, entry.ServerPathsLeft, copyLeft, recordLeft)", StringComparison.Ordinal)
             && handOff.Contains("route.GetDistanceRemaining()", StringComparison.Ordinal)
-            && handOff.Contains("buffer.PathAfter(now - WalkTrack.DelayOf(delay))", StringComparison.Ordinal),
-            "two path lengths: the copy's route and the record's");
+            && handOff.Contains("buffer.PathAfter(shownAt)", StringComparison.Ordinal),
+            "two path lengths: the copy's route and the record's at shownAt");
         Assert(handOff.Contains("sim.RoutingComponent.KillRoute(true);", StringComparison.Ordinal)
             && handOff.IndexOf("entry.TrackLastLegHandedOff = true;", StringComparison.Ordinal)
                 < handOff.IndexOf("sim.RoutingComponent.KillRoute(true);", StringComparison.Ordinal)

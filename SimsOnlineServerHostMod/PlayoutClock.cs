@@ -41,12 +41,12 @@ namespace SimsOnlineServerHost
     //     before. MaxQueue waiting poses restart in both modes (a backlog of 1.5 s or more at 33 ms).
     //   - A dry track (no pose waiting) is kept while a resume may still come (KeepDry), so its next pose finds it.
     //   - Shown is the stamped playout's shown time exactly as TransformPlayout.Update computed it.
-    internal static class PlayoutClock
+    public static class PlayoutClock
     {
         internal const long FrameStallMs = 250;   // the playout's last update longer ago than this: a client frame stall
         internal const int MaxQueue = 48;         // this many poses waiting: the playout is not keeping up
         internal const long CatchUpMostMs = 1500; // further behind than this the shown time jumps
-        internal const double DtClampMs = 100.0;  // an update advances at most this much real time
+        public const double DtClampMs = 100.0;    // an update advances at most this much real time
 
         // Decide's answers. The Restart* ones finish the track at its newest pose and start it over (today's rule).
         internal const int Queue = 0;             // queue the pose as any other
@@ -120,7 +120,7 @@ namespace SimsOnlineServerHost
         }
 
         // An update's real time step: since the last update, clamped to [0, DtClampMs].
-        internal static double Dt(long nowMs, long lastUpdateMs)
+        public static double Dt(long nowMs, long lastUpdateMs)
         {
             return Math.Max(0.0, Math.Min(nowMs - lastUpdateMs, DtClampMs));
         }
@@ -164,7 +164,7 @@ namespace SimsOnlineServerHost
         // The lag is made up only where the record stands still: stillUntilMs is the stamp of the next pose when it is
         // the pose the copy shows now (the same position), and there the shown time may run at rate up to that stamp,
         // where nothing it skips can show. 0 when the object moves. rate under 1: Shown as before (the jump).
-        internal static long ShownAtOwnPace(long shownMs, long fromMs, long nowMs, double holdMs, double dtMs, double rate,
+        public static long ShownAtOwnPace(long shownMs, long fromMs, long nowMs, double holdMs, double dtMs, double rate,
             long stillUntilMs, out int how)
         {
             if (rate < 1.0)

@@ -29,7 +29,7 @@ internal static partial class Program
         Assert(open > note && open < leave && walks.IndexOf("OpenWindow(id, entry);", open, StringComparison.Ordinal) < leave,
             "The not-laid walk opens the window before the runner leaves it.");
 
-        int step = walks.IndexOf("private static void TrackStep(ulong id, long now)", StringComparison.Ordinal);
+        int step = walks.IndexOf("private static void TrackStep(ulong id, long now", StringComparison.Ordinal);
         Assert(step > 0 && walks.IndexOf("(!entry.Running && !entry.TrackWindow)", step, StringComparison.Ordinal) > step
             && walks.IndexOf("else if (entry.TrackWindow && (!routing || !entry.Running))", step, StringComparison.Ordinal) > step,
             "TrackStep runs the window for a copy that neither runs a walk nor routes.");

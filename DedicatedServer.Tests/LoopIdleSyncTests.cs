@@ -69,7 +69,7 @@ internal static partial class Program
             && walks.Contains("steering.AvoidanceEnabled = false;", StringComparison.Ordinal),
             "Walks clears DestinationObstructedEnabled and AvoidanceEnabled on active copy legs.");
 
-        int trackStepAt = walks.IndexOf("private static void TrackStep(ulong id, long now)", StringComparison.Ordinal);
+        int trackStepAt = walks.IndexOf("private static void TrackStep(ulong id, long now", StringComparison.Ordinal);
         int trackDrainAt = walks.IndexOf("private static void TrackDrain(", trackStepAt, StringComparison.Ordinal);
         Assert(trackStepAt >= 0 && trackDrainAt > trackStepAt, "Walks.TrackStep must exist.");
         string trackStepBody = walks.Substring(trackStepAt, trackDrainAt - trackStepAt);
