@@ -109,5 +109,5 @@ internal sealed class PresentationHistory : List<string>
         right.Length >= 8 && Enumerable.Range(2, 6).All(i => left[i] == right[i]);
 
     private static bool IsDriverKind(string kind) => kind is
-        "A" or "AS" or "S" or "P" or "Ps" or "Pn" or "Ph" or "E" or "R" or "I" or "Pa" or "Co" or "Se" or "X" or "AW";
+        "A" or "AS" or "S" or "P" or "Ps" or "Pn" or "Ph" or "E" or "R" or "I" or "Pa" or "Co" or "Se" or "Xe" or "X" or "AW";
 }

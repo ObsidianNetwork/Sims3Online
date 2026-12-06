@@ -81,6 +81,16 @@ namespace SimsOnline.DedicatedServer.Tests
             public object Current = new();
         }
 
+        [Test("RouteAttachment.TaskDetailReadsServerEndedWithoutANullableUnbox")]
+        private static void RouteAttachmentTaskDetailReadsServerEndedWithoutANullableUnbox()
+        {
+            // `as bool?` threw NullReferenceException (unbox) in the game's Mono at entry-ages.
+            Assert(RouteTaskCensus.Flag(true), "a boxed true reads true");
+            Assert(!RouteTaskCensus.Flag(false), "a boxed false reads false");
+            Assert(!RouteTaskCensus.Flag(null), "an absent field reads false");
+            Assert(!RouteTaskCensus.Flag(1), "a field of another type reads false");
+        }
+
         [Test("RouteAttachment.TaskDetailsKeepUnknownLegacyGenerationAndMissingEntry")]
         private static void RouteAttachmentTaskDetailsDistinguishRetiredGenerationAndMissingEntry()
         {
@@ -112,6 +122,28 @@ namespace SimsOnline.DedicatedServer.Tests
             internal CensusModernRunner(RouteAttachmentOrder.Run run) { mRun = run; }
         }
 
+        [Test("RouteAttachment.TaskCensusReportsOrderTokensWithoutInventingTaskCompletion")]
+        private static void RouteAttachmentTaskCensusReportsOrderTokensWithoutInventingTaskCompletion()
+        {
+            var order = new RouteAttachmentOrder();
+            var first = order.Begin(42, 3);
+            var second = order.Begin(42, 3);
+            first.RegisteredTask = 701;
+            first.ServerRouteHandle = 630613288;
+            first.NativeWork = new object();
+            first.Cancelled = true;
+            first.StopSent = true;
+            second.RegisteredTask = 702;
+            var task = new RouteTaskDetail { Owner = 42, Generation = 3, TaskId = 702, RunReference = second };
+            string report = RouteTaskCensus.DescribeOrder(order, new[] { task });
+            Assert(report == "42|3|701|0|630613288|1|1|1|0\n42|3|702|702|0|0|0|0|0",
+                "Only the identical token joins a callback; registration and current native lookup are separate observations.");
+            Assert(order.HasRuns(42) && !first.Finished && first.NativeWork != null,
+                "Census leaves an unmatched cancelled token and its native work untouched.");
+            Assert(!order.Finish(first) && order.Finish(second), "Only explicit completion releases the owner's runs.");
+            Assert(RouteTaskCensus.DescribeOrder(order, new[] { task }) == "", "An empty order stays empty even with an observed callback.");
+        }
+
         [Test("RouteAttachment.TaskDetailsReadModernOwnershipGenerationAndRefuseMissingOwner")]
         private static void RouteAttachmentTaskDetailsReadModernOwnershipGenerationAndRefuseMissingOwner()
         {
@@ -129,6 +161,34 @@ namespace SimsOnline.DedicatedServer.Tests
             catch (InvalidOperationException) { refused = true; }
             Assert(refused, "A missing owner is incomplete diagnostic data, not a target for cleanup.");
             CensusRegistry.Tasks.Clear();
+        }
+
+        // park-menu-parity 20261206-011727 and three-park-meet x3: the stuck run's census read census-unread:
+        // NullReferenceException with no step and no frame, so leak B's parked-or-discarded was never answered.
+        [Test("RouteAttachment.CensusUnreadNamesTheStepAndFrame")]
+        private static void RouteAttachmentCensusUnreadNamesTheStepAndFrame()
+        {
+            Exception caught = null!;
+            try
+            {
+                try { string? missing = null; _ = missing!.Length; }
+                catch (NullReferenceException ex) { throw new InvalidOperationException("retained route detail unreadable at entry-flags: NullReferenceException", ex); }
+            }
+            catch (InvalidOperationException ex) { caught = ex; }
+
+            string word = RouteTaskCensus.Unread(caught);
+            Assert(word.StartsWith("InvalidOperationException:retained route detail unreadable at entry-flags", StringComparison.Ordinal),
+                "the type and the step: " + word);
+            Assert(word.Contains("@") && word.Contains("RouteAttachmentCensusUnreadNamesTheStepAndFrame"), "and the frame that threw: " + word);
+            Assert(word.IndexOfAny(new[] { '+', ',', ';', '=', '|', '\r', '\n' }) < 0 && word.Length <= 240,
+                "one report word: none of the status separators");
+            Assert(RouteTaskCensus.Unread(new NullReferenceException()).StartsWith("NullReferenceException:", StringComparison.Ordinal)
+                && RouteTaskCensus.Unread(new NullReferenceException()).EndsWith("@-", StringComparison.Ordinal), "never thrown: no frame");
+
+            string census = File.ReadAllText(Path.Combine(SolutionRoot(), "SimsOnlineServerHostMod", "Presentation", "RouteTaskCensus.cs"));
+            Assert(census.Contains("RouteTaskDetail detail = Detailed(calls[i], owner);"), "the census reads each runner through the step wrapper");
+            string attachments = File.ReadAllText(Path.Combine(SolutionRoot(), "SimsOnlineServerHostMod", "Presentation", "Attachments.cs"));
+            Assert(attachments.Contains("unread = \"census-unread:\" + RouteTaskCensus.Unread(ex);"), "stuckRuns= carries it");
         }
     }
 }

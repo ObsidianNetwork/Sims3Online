@@ -163,6 +163,33 @@ namespace SimsOnlineServerHost
             return rows;
         }
 
+        // The slowest kept search that ended at or after sinceTicks (UTC), as one stall word:
+        // ms.<copy|game>.entry.result.name.to (no '/',
+        // ':', '=', ';' or ','), "-" when none. The client ring's re-arm reports it (RingStallWords): suite 6's STUCK
+        // (client 2, 2026-12-05 14:44:13-14:44:32) was the simulation thread inside the native planner (LotPlan_Inner,
+        // RoomToRoomAStar, InRoomPlan, QuadTreeCellAStar in the hang dump), and the words named no part of it.
+        internal string SlowestSince(long sinceTicks)
+        {
+            RoutePlanRow slowest = null;
+            foreach (RoutePlanRow row in Rows())
+            {
+                if (row != null && row.AtTicks >= sinceTicks && (slowest == null || row.Ms > slowest.Ms))
+                {
+                    slowest = row;
+                }
+            }
+
+            if (slowest == null)
+            {
+                return "-";
+            }
+
+            CultureInfo c = CultureInfo.InvariantCulture;
+            return slowest.Ms.ToString(c) + "." + (slowest.CopyWalk ? "copy" : "game") + "." + RoutePlanRow.EntryName(slowest.Entry)
+                + "." + Short(slowest.Result, 32) + "."
+                + Short(slowest.Name, 40) + "." + Short(slowest.To, 40);
+        }
+
         private string NameOf(ulong sim)
         {
             string name;

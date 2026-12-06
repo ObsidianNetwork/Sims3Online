@@ -36,7 +36,6 @@ internal static partial class Program
 
     // A client walk that failed this soon after its start is a fast fail (the module's rule is one game tick; the car
     // exit's walks died in 1 to 2 ms). scripts/reconcile_fixture.py's FAST_FAIL_MS.
-    private const long ReplayFastFailMs = 50L;
 
     private sealed class ReplayFixture
     {
@@ -189,17 +188,12 @@ internal static partial class Program
         run.Reconcile = reconcile;
         reconcile.Watch(null!, delegate(ulong who, string what) { run.Notes.Add(new ReplayNote(now, what)); });
 
-        // Piece 6: the copy's walks through CopyAuthority as the walk runner drives it, at each event's own time. Arm off
-        // (today's order): the server's walk is an own plan, a recorded plan failure is its refusal (own-plan-failed).
-        // Arm on: the same walk is laid on the server's path, and a recorded fast fail puts it on rails (fast-fail).
+        // Piece 6: the copy's walks through CopyAuthority as the walk runner drives it, at each event's own time: a
+        // recorded plan failure is a walk with no route (not-laid), a recorded walk start a laid walk.
         long eventNow = 0L;
         CopyNote authorityNote = delegate(ulong who, string what) { run.Notes.Add(new ReplayNote(eventNow, what)); };
-        CopyAuthority armOff = new CopyAuthority();
-        armOff.Watch(null!, authorityNote);
-        CopyAuthority armOn = new CopyAuthority();
-        armOn.Arm = true;
-        armOn.Watch(null!, authorityNote);
-        long walkStartMs = long.MinValue;
+        CopyAuthority authority = new CopyAuthority();
+        authority.Watch(null!, authorityNote);
 
         // The copy's parent ids mapped to the server's: the n-th client parent event pairs with the n-th server one.
         List<string> clientParents = new List<string>();
@@ -271,7 +265,7 @@ internal static partial class Program
             {
                 (long t, string side, string kind, string[] args) = fx.Events[eventAt++];
                 eventNow = t;
-                ReplayAuthority(armOff, armOn, sim, t, side, kind, args, ref walkStartMs);
+                ReplayAuthority(authority, sim, side, kind, args);
                 if (side == "s" && kind == "route-start")
                 {
                     serverRoutes = true;
@@ -389,44 +383,17 @@ internal static partial class Program
         return run;
     }
 
-    // One recorded event through both authorities: a server route start is a new walk (its route number the handle), a
-    // client plan failure the current plan's refusal, a client walk start the plan taking, a client walk that failed
-    // within ReplayFastFailMs of its start a fast fail, and a server route end the walk's end.
-    private static void ReplayAuthority(CopyAuthority armOff, CopyAuthority armOn, ulong sim, long t, string side, string kind,
-        string[] args, ref long walkStartMs)
+    // One recorded event through the authority: a client plan failure is a walk with no route (the copy stands), and a
+    // client walk start a walk laid from the server's path.
+    private static void ReplayAuthority(CopyAuthority authority, ulong sim, string side, string kind, string[] args)
     {
-        if (side == "s" && kind == "route-start" && args.Length > 0)
+        if (side == "c" && kind == "plan-failed")
         {
-            ulong handle = ulong.Parse(args[0], CultureInfo.InvariantCulture);
-            armOff.Choose(sim, new CopyWalk { Handle = handle });
-            armOn.Choose(sim, new CopyWalk { Handle = handle, HasWaypoints = true });
-        }
-        else if (side == "c" && kind == "plan-failed")
-        {
-            armOff.Refused(sim, args.Length > 0 ? args[0] : null);
+            authority.NotLaid(sim, args.Length > 0 ? args[0] : null);
         }
         else if (side == "c" && kind == "walk-start")
         {
-            walkStartMs = t;
-            armOff.Took(sim);
-            armOn.Took(sim);
-        }
-        else if (side == "c" && kind == "walk-end" && args.Length > 0 && args[0] == "failed")
-        {
-            if (walkStartMs != long.MinValue && t - walkStartMs <= ReplayFastFailMs)
-            {
-                string exit = args.Length > 1 ? args[1] : "-";
-                Assert(!armOff.FastFail(sim, exit), "arm off: a fast fail waits for the walk end");
-                armOn.FastFail(sim, exit);
-            }
-
-            walkStartMs = long.MinValue;
-        }
-        else if (side == "s" && kind == "route-end" && args.Length > 0)
-        {
-            ulong handle = ulong.Parse(args[0], CultureInfo.InvariantCulture);
-            armOff.Ended(sim, handle, 0.0);
-            armOn.Ended(sim, handle, 0.0);
+            authority.Laid(sim, false);
         }
     }
 
@@ -477,10 +444,6 @@ internal static partial class Program
             case "tail":
             case "double-place":
                 return run.Any(from, to, n => n.StartsWith("reconcile " + token + " ", StringComparison.Ordinal));
-            case "fast-fail":
-                // The arm puts the walk on rails at once (CopyAuthority.FastFail's note).
-                return run.Any(from, to, n => n.StartsWith("authority fast-fail:", StringComparison.Ordinal)
-                    && n.EndsWith(" rails for the rest of the walk", StringComparison.Ordinal));
         }
 
         if (token.StartsWith("snap:", StringComparison.Ordinal))
@@ -490,9 +453,9 @@ internal static partial class Program
             return run.Any(from, to, n => n.StartsWith("reconcile snap ", StringComparison.Ordinal) && ReplaySnapContext(n) == context);
         }
 
-        if (token.StartsWith("own-plan-failed:", StringComparison.Ordinal))
+        if (token.StartsWith("not-laid:", StringComparison.Ordinal))
         {
-            // Arm off: the copy's own plan was refused and it stands (CopyAuthority's fallback note).
+            // The copy's walk has no route and it stands (CopyAuthority's fallback note).
             return run.Any(from, to, n => n == "authority " + token + " stands");
         }
 
@@ -624,14 +587,14 @@ internal static partial class Program
     [Test("CopyReconcileReplay.P6Rig332TailThenWalkEndSnap")]
     private static void CopyReconcileReplayP6Rig332TailThenWalkEndSnap() => ReplayCheck("p6-rig-332");
 
-    // Piece 6, p6-rig-336 (200731), arm off: the copy's own plans fail (no path, then a locked door) and it stands.
+    // Piece 6, p6-rig-336 (200731): the copy's own plans fail (no path, then a locked door) and it stands.
     [Test("CopyReconcileReplay.P6Rig336OwnPlansFailed")]
     private static void CopyReconcileReplayP6Rig336OwnPlansFailed() => ReplayCheck("p6-rig-336");
 
-    // Piece 6, p6-rig-337 (212238-c2): two walks die within 2 ms after the car exit (the arm puts each on rails), then
-    // the 12.09 m walk end snap.
-    [Test("CopyReconcileReplay.P6Rig337FastFailsThenWalkEndSnap")]
-    private static void CopyReconcileReplayP6Rig337FastFailsThenWalkEndSnap() => ReplayCheck("p6-rig-337");
+    // Piece 6, p6-rig-337 (212238-c2): two walks die within 2 ms after the car exit, then the 12.09 m walk end snap
+    // (a recorded placement the comparator names).
+    [Test("CopyReconcileReplay.P6Rig337WalkEndSnap")]
+    private static void CopyReconcileReplayP6Rig337WalkEndSnap() => ReplayCheck("p6-rig-337");
 
     // Piece 6, p6-meas-p5-1 (000558): the position rung's placement, then the walk end snap back within a second.
     [Test("CopyReconcileReplay.P6MeasP51DoublePlace")]

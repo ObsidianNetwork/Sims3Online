@@ -1642,6 +1642,7 @@ def quote_args(items):
 class Args:
     """Holds parsed args globally for verb functions."""
     save = DEFAULT_SAVE
+    save_explicit = False
     endpoint = PUBLIC_ENDPOINT
     claim_sim = DEFAULT_CLAIM_SIM
     claim_sim2 = 0
@@ -1717,7 +1718,7 @@ def main():
                               help="permit a stock launch only when the physical fork census is empty")
     global_flags.add_argument("--no-auto-up", action="store_true",
                               help="reload-mod: don't auto-up afterwards")
-    global_flags.add_argument("--save", default=DEFAULT_SAVE, help="save name")
+    global_flags.add_argument("--save", help="boot save name (otherwise use the selected controller's default)")
     global_flags.add_argument("--endpoint", default=PUBLIC_ENDPOINT, help="public listener endpoint")
     global_flags.add_argument("--claim-sim", type=str, default=str(DEFAULT_CLAIM_SIM),
                               help="auto-claimed Sim objectId")
@@ -1825,7 +1826,8 @@ def main():
     # Populate the global Args struct
     plat = Platform()
     A = Args()
-    A.save = args.save
+    A.save_explicit = args.save is not None
+    A.save = args.save if A.save_explicit else DEFAULT_SAVE
     A.endpoint = args.endpoint
     A.claim_sim = int(args.claim_sim) if args.claim_sim.isdigit() else 0
     A.claim_sim2 = int(args.claim_sim2) if args.claim_sim2.isdigit() else 0
@@ -2557,7 +2559,10 @@ def _build_server_args(args, attach_pid=None):
         pid = attach_pid if attach_pid is not None else resolve_server_ts3_pid_for_reattach()
         if not pid:
             raise SystemExit("--front-door requires an identifiable, already-running server TS3W PID")
-        return [binary, "--pid", str(pid), "--serve", "--public", args.endpoint]
+        command = [binary, "--pid", str(pid), "--serve", "--public", args.endpoint]
+        if args.save_explicit:
+            command += ["--save", args.save]
+        return command
     build_arg = [] if args.build else ["--no-build"]
     exe = slot_binary("server", args)
     cmd_args = ["run", "--project", "DedicatedServer"] + build_arg + ["-c", "Debug", "--",
@@ -3754,6 +3759,28 @@ def run_script_tests():
             assert_true(launch.call_args.args[1].front_door)
             assert_eq("cli.exe", launch.call_args.args[1].front_door_bin)
     test("FrontDoor.EnvRequiresExactOptInAndCliWins", front_door_env)
+
+    def front_door_explicit_boot_save():
+        import tempfile
+        from unittest.mock import patch
+        checkpoint = "Separate checkpoint.sims3"
+        for name in ("Disposable town.sims3", DEFAULT_SAVE):
+            with patch.dict(os.environ, {"SIMSONLINE_CHECKPOINT_SAVE": checkpoint}), \
+                 patch.object(sys, "argv", ["stackctl.py", "launch-server", "--front-door", "--save", name,
+                                           "--front-door-bin", "front-door.exe"]), \
+                 patch(__name__ + ".launch_fork_census", return_value={"state": "fork"}), \
+                 patch.object(fork_census, "write_evidence"), patch(__name__ + ".sync_ts3_pid_files"), \
+                 patch(__name__ + ".cmd_launch", return_value=0) as launch:
+                assert_eq(0, main())
+                with patch(__name__ + ".os.path.isfile", return_value=True):
+                    command = _build_server_args(launch.call_args.args[1], 123)
+                assert_eq(name, command[command.index("--save") + 1])
+                with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as create, \
+                     patch(__name__ + ".resolve_windows_desktop", return_value=None):
+                    launch_controller(command, "server", os.path.join(tmp, "server.log"), tmp)
+                    assert_eq(checkpoint, create.call_args.kwargs["env"]["SIMSONLINE_CHECKPOINT_SAVE"])
+                    assert_false("--checkpoint-save" in command)
+    test("FrontDoor.ExplicitBootSaveAndIndependentCheckpoint", front_door_explicit_boot_save)
 
     def front_door_process_isolation():
         from types import SimpleNamespace

@@ -199,30 +199,6 @@ internal static partial class Program
             "Secondary machine on a known seated Sim keeps RequestState.");
     }
 
-    [Test("Wave7.SeatedJoinSettleGuardsDeferAndSkipWithinPostureTolerance")]
-    private static void Wave7SeatedJoinSettleGuardsDeferAndSkipWithinPostureTolerance()
-    {
-        Assert(SettlePolicy.ShouldDeferSeatedJoinSettle(true, true),
-            "Seated join settle defers while server posture change window is recent.");
-        Assert(!SettlePolicy.ShouldDeferSeatedJoinSettle(true, false),
-            "Seated join settle stops deferring once recent posture window passes.");
-        Assert(!SettlePolicy.ShouldDeferSeatedJoinSettle(false, true),
-            "Non-seat object postures (bed) are not deferred by seated join-settle guard.");
-
-        Assert(SettlePolicy.ShouldSkipSeatedJoinSettle(true, true, 0.58f, 1.5f),
-            "Seated copy on container within posture snap distance skips join-settle snap.");
-        Assert(SettlePolicy.ShouldSkipSeatedJoinSettle(true, true, 1.5f, 1.5f),
-            "Exact posture snap distance boundary skips join-settle snap.");
-        Assert(!SettlePolicy.ShouldSkipSeatedJoinSettle(true, true, 1.6f, 1.5f),
-            "Seated copy far outside posture snap distance still recovers via join settle.");
-        Assert(!SettlePolicy.ShouldSkipSeatedJoinSettle(true, false, 0.58f, 1.5f),
-            "Copy that is not yet seated in its container still recovers via join settle.");
-        Assert(!SettlePolicy.ShouldSkipSeatedJoinSettle(false, true, 0.58f, 1.5f),
-            "Non-seat object (bed) never skips join settle.");
-        Assert(!SettlePolicy.ShouldSkipSeatedJoinSettle(true, true, float.NaN, 1.5f),
-            "Non-finite offset does not silently skip.");
-    }
-
     [Test("Wave7.SourceContractsForWave7SettleAndSeatedFixes")]
     private static void Wave7SourceContractsForWave7SettleAndSeatedFixes()
     {
@@ -234,10 +210,11 @@ internal static partial class Program
             "Walks.Tick must advance pending stepped facing turns.");
         Assert(walks.Contains("SettlePolicy.StepPlanarFacing("),
             "ApplyFacing/StepPendingFacings must clamp single-tick rotation via StepPlanarFacing.");
-        Assert(walks.Contains("SettlePolicy.ShouldDeferSeatedJoinSettle("),
-            "SettleMirror must defer join settle while a seated Sim is recently postured.");
-        Assert(walks.Contains("SettlePolicy.ShouldSkipSeatedJoinSettle("),
-            "JoinSettle must skip snapping a copy already seated within posture tolerance.");
+        Assert(!walks.Contains("JoinSettle(") && !walks.Contains("ShouldDeferSeatedJoinSettle")
+            && walks.Contains("sJoinOnObject++;"),
+            "A copy on an object is placed by the record: the mirror marks its join played out and never moves it.");
+        Assert(!walks.Contains("ShouldSkipSeatedJoinSettle") && !walks.Contains("mirror.join-seats"),
+            "A seated copy is not left to a seat settle: the mirror places it at the server's place.");
         Assert(hostMain.Contains("sReplayAcquireLines.TryGetValue(serverDriver, out acquireLine)")
             && hostMain.Contains("ResourceUtils.HashString64(\"sit_template\")"),
             "ShouldEnterSeatedJoinStateForLine must recognize sit_template history before Po arrives.");

@@ -459,6 +459,7 @@ namespace SimsOnlineServerHost
             }
 
             Dictionary<ulong, bool> announcedObjects = new Dictionary<ulong, bool>();
+            Dictionary<ulong, bool> placedVehicles = new Dictionary<ulong, bool>();
             List<string> ordered = sStore.OrderedLines();
             for (int i = 0; i < ordered.Count; i++)
             {
@@ -484,7 +485,7 @@ namespace SimsOnlineServerHost
 
                 string[] auFields = kind == "Au" ? line.Split('|') : null;
                 bool isPropValid = includeGlobalAndProps && SacsRecorder.Props.ContainsKey(obj) && IsValidObject(obj);
-                bool vehicleConcerns = (kind == "Vp" || kind == "Vs") && VehicleRecorder.Concerns(obj, targets);
+                bool vehicleConcerns = kind == "Vs" && VehicleRecorder.Concerns(obj, targets);
                 bool audioChild = auFields != null && AudioSyncProtocol.AnyChildIn(auFields, 0, targets, includeGlobalAndProps ? SacsRecorder.Props : null);
                 bool relevant = BoundarySnapshotScope.ShouldIncludeRememberedKind(
                     kind, obj, targets, includeGlobalAndProps, isPropValid, vehicleConcerns, audioChild);
@@ -501,9 +502,15 @@ namespace SimsOnlineServerHost
                     ulong.TryParse(vehField, NumberStyles.None, CultureInfo.InvariantCulture, out vehicle);
                 }
 
-                if ((kind == "Vh" || kind == "Vp" || kind == "Vs") && vehicle != 0uL)
+                if ((kind == "Vh" || kind == "Vs") && vehicle != 0uL)
                 {
                     SacsRecorder.DescribeSnapshotObject(vehicle, lines, announcedObjects);
+                    if (!placedVehicles.ContainsKey(vehicle))
+                    {
+                        // Where the vehicle is now (Ob SetTransform:m, read from the engine), once, before its riders.
+                        placedVehicles[vehicle] = true;
+                        AddTransform(vehicle, lines);
+                    }
                 }
 
                 if (kind == "Hd")

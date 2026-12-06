@@ -111,6 +111,8 @@ namespace SimsOnlineServerHost
             internal string FenceId;        // not null: the copy's lines wait behind an attachment fence, no walk run
             internal long FenceStartMs;     // when the fence hold started (its clock: HoldLimitMs to Stuck)
             internal bool ReconcileAsked;   // piece 4's rung 3 asked the stop (ReconcileStop): the next Update asks it
+            internal bool Clocked;          // retired by a session reset with runs out: its stop clock keeps running
+            internal bool ClockPending;     // Clocked, and the clock starts at the next Update (a reset has no time)
             internal readonly List<ulong> Runs = new List<ulong>();
             internal readonly List<long> Repairs = new List<long>();
             internal readonly List<long> ReconcileRepairs = new List<long>(); // piece 4's resyncs: the shared budget
@@ -254,15 +256,68 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // The live record's state; a run a session reset retired that is Stuck or Faulted now reads through when it is
+        // the more severe (Faulted over Stuck over the rest), so the reconcile still sees a copy whose old task never
+        // returned.
         internal CopyRecoveryState StateOf(ulong sim)
         {
             Record record;
-            return mLive.TryGetValue(sim, out record) ? record.State : CopyRecoveryState.Idle;
+            CopyRecoveryState live = mLive.TryGetValue(sim, out record) ? record.State : CopyRecoveryState.Idle;
+            CopyRecoveryState retired = ClockedStateOf(sim);
+            if (retired == CopyRecoveryState.Faulted || (retired == CopyRecoveryState.Stuck && live != CopyRecoveryState.Faulted))
+            {
+                return retired;
+            }
+
+            return live;
         }
 
-        // The Sims with a live record, for the caller's per-update loop (Update each one).
+        // The most severe state of this Sim's reset-retired records with runs out: Faulted, Stuck, StopRequested, or Idle
+        // when none.
+        internal CopyRecoveryState ClockedStateOf(ulong sim)
+        {
+            CopyRecoveryState worst = CopyRecoveryState.Idle;
+            for (int i = 0; i < mRetired.Count; i++)
+            {
+                Record retired = mRetired[i];
+                if (retired.Sim != sim || !retired.Clocked || retired.Runs.Count == 0)
+                {
+                    continue;
+                }
+
+                if (retired.State == CopyRecoveryState.Faulted
+                    || (retired.State == CopyRecoveryState.Stuck && worst != CopyRecoveryState.Faulted)
+                    || (retired.State == CopyRecoveryState.StopRequested && worst == CopyRecoveryState.Idle))
+                {
+                    worst = retired.State;
+                }
+            }
+
+            return worst;
+        }
+
+        // The Sims with a live record, and those with a reset-retired run out (its clock moves in Update), for the
+        // caller's per-update loop (Update each one).
         internal ulong[] Sims()
         {
+            List<ulong> clocked = new List<ulong>();
+            for (int i = 0; i < mRetired.Count; i++)
+            {
+                Record retired = mRetired[i];
+                if (retired.Clocked && retired.Runs.Count > 0 && !mLive.ContainsKey(retired.Sim) && !clocked.Contains(retired.Sim))
+                {
+                    clocked.Add(retired.Sim);
+                }
+            }
+
+            if (clocked.Count > 0)
+            {
+                ulong[] all = new ulong[mLive.Count + clocked.Count];
+                mLive.Keys.CopyTo(all, 0);
+                clocked.CopyTo(all, mLive.Count);
+                return all;
+            }
+
             ulong[] sims = new ulong[mLive.Count];
             mLive.Keys.CopyTo(sims, 0);
             return sims;
@@ -401,6 +456,7 @@ namespace SimsOnlineServerHost
         // Moves the clock for this Sim and returns what the caller must do now.
         internal CopyRecoveryAction Update(ulong sim, long nowMs)
         {
+            AdvanceClocked(sim, nowMs);
             Record record;
             if (!mLive.TryGetValue(sim, out record))
             {
@@ -469,6 +525,37 @@ namespace SimsOnlineServerHost
                     return CopyRecoveryAction.None;
                 default:
                     return CopyRecoveryAction.None;
+            }
+        }
+
+        // A reset-retired record of this Sim with runs out keeps its stop clock: the reset asked the stop (the module's
+        // reset stops every attachment run), so it waits ConfirmLimitMs for the return, then Stuck, then Faulted after
+        // StuckLimitMs, which the reconcile reads as needs-rebuild. Nothing is asked of the caller: the stop was sent.
+        private void AdvanceClocked(ulong sim, long nowMs)
+        {
+            for (int i = 0; i < mRetired.Count; i++)
+            {
+                Record retired = mRetired[i];
+                if (retired.Sim != sim || !retired.Clocked || retired.Runs.Count == 0)
+                {
+                    continue;
+                }
+
+                if (retired.ClockPending)
+                {
+                    retired.ClockPending = false;
+                    retired.SinceMs = nowMs;
+                    continue;
+                }
+
+                if (retired.State == CopyRecoveryState.StopRequested && nowMs - retired.SinceMs >= mLimits.ConfirmLimitMs)
+                {
+                    Enter(retired, CopyRecoveryState.Stuck, nowMs);
+                }
+                else if (retired.State == CopyRecoveryState.Stuck && nowMs - retired.SinceMs >= mLimits.StuckLimitMs)
+                {
+                    Enter(retired, CopyRecoveryState.Faulted, nowMs);
+                }
             }
         }
 
@@ -693,7 +780,8 @@ namespace SimsOnlineServerHost
 
         // A presentation reset: live records with runs out move to the retired list under their old generation (a later
         // return confirms them and applies nothing); the rest end. New records take newGeneration. Returns the live
-        // runs retired, for the session's retiredNative.
+        // runs retired, for the session's retiredNative. A retired record is not left without an owner: its stop clock
+        // keeps running (AdvanceClocked), from StopRequested (the reset's stop) or from the Stuck or Faulted it had.
         internal int Retire(int newGeneration)
         {
             int runs = 0;
@@ -702,6 +790,15 @@ namespace SimsOnlineServerHost
                 if (record.Runs.Count > 0)
                 {
                     runs += record.Runs.Count;
+                    record.Clocked = true;
+                    record.FenceId = null;
+                    if (record.State != CopyRecoveryState.Stuck && record.State != CopyRecoveryState.Faulted)
+                    {
+                        record.State = CopyRecoveryState.StopRequested;
+                        record.StopAsked = true;
+                        record.ClockPending = true;
+                    }
+
                     mRetired.Add(record);
                 }
             }
@@ -827,6 +924,28 @@ namespace SimsOnlineServerHost
             return text.Length == 0 ? "-" : text;
         }
 
+        // The reset-retired records with runs out, "+"-joined: sim@state:ageMs:task:gen (task: the oldest run's id; gen:
+        // the session it began in; ageMs -1 before its clock starts). "-" when none.
+        internal string ResetRunsList(long nowMs)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string text = string.Empty;
+            for (int i = 0; i < mRetired.Count; i++)
+            {
+                Record retired = mRetired[i];
+                if (!retired.Clocked || retired.Runs.Count == 0)
+                {
+                    continue;
+                }
+
+                text += (text.Length > 0 ? "+" : string.Empty) + retired.Sim.ToString(c) + "@" + StateName(retired.State) + ":"
+                    + (retired.ClockPending ? -1L : nowMs - retired.SinceMs).ToString(c) + ":" + retired.Runs[0].ToString(c)
+                    + ":" + retired.Generation.ToString(c);
+            }
+
+            return text.Length == 0 ? "-" : text;
+        }
+
         internal string Report(long nowMs, CopyStairWaiter stairWaiter)
         {
             return "recovery=" + Counts() + ";faulted=" + FaultedList(nowMs, stairWaiter);
@@ -906,8 +1025,11 @@ namespace SimsOnlineServerHost
         //   A                  Acquire      kept; starts a lifetime of the driver (a re-acquire releases the old one)
         //   AS S P Ps Pn Ph    Setup        per ReplaySetupCache.KeyOf key, the latest in each stretch between kept
         //                                   lines of the lifetime; earlier ones with that key in the stretch dropped
-        //   E R                State        the latest per actor (f3) of the lifetime kept, earlier ones dropped; an R
-        //                                   with a bridge (f9 not 0, a hand-off between drivers) is always kept
+        //   E R                State        the latest per actor (f3) of the lifetime kept, and the actor's latest E
+        //                                   before it; the others dropped. An R asks for a path from the state the
+        //                                   actor is in, so without its E it fails and the actor is in no state (run
+        //                                   20261205-141505: a copy stood beside the chair its Sim sat on). An R with
+        //                                   a bridge (f9 not 0, a hand-off between drivers) is always kept
         //   X                  Release      kept; ends a lifetime (setup and state forgotten)
         //   AW I Se Pa Co      DriverOther  kept in order; dropped only with a whole dead lifetime
         //   T Tx B U H         Obligation   slot, parent and attachment lines: kept in order, never merged
@@ -948,6 +1070,7 @@ namespace SimsOnlineServerHost
             roles["AW"] = RoleDriverOther;
             roles["I"] = RoleDriverOther;
             roles["Se"] = RoleDriverOther;
+            roles["Xe"] = RoleState; // the server machine's own exit: a state like E
             roles["Pa"] = RoleDriverOther;
             roles["Co"] = RoleDriverOther;
             roles["T"] = RoleObligation;
@@ -1116,15 +1239,22 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
-                // State: the latest per actor, and every bridged request.
+                // State: the latest per actor, the entry it starts from (the actor's latest E), and every bridged
+                // request.
                 Dictionary<string, int> latest = new Dictionary<string, int>();
+                Dictionary<string, int> latestEnter = new Dictionary<string, int>();
                 for (int j = 0; j < lifetime.Lines.Count; j++)
                 {
                     int i = lifetime.Lines[j];
                     if (roles[i] == RoleState)
                     {
                         string[] f = fields[i];
-                        latest[f.Length > 3 ? f[3] : string.Empty] = i;
+                        string actor = f.Length > 3 ? f[3] : string.Empty;
+                        latest[actor] = i;
+                        if (f[1] == "E")
+                        {
+                            latestEnter[actor] = i;
+                        }
                     }
                 }
 
@@ -1135,7 +1265,9 @@ namespace SimsOnlineServerHost
                     {
                         string[] f = fields[i];
                         bool bridged = f[1] == "R" && f.Length > 9 && f[9] != "0" && f[9].Length > 0;
-                        keep[i] = bridged || latest[f.Length > 3 ? f[3] : string.Empty] == i;
+                        string actor = f.Length > 3 ? f[3] : string.Empty;
+                        int enter;
+                        keep[i] = bridged || latest[actor] == i || (latestEnter.TryGetValue(actor, out enter) && enter == i);
                     }
                 }
 

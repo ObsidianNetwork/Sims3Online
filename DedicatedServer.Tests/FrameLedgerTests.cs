@@ -8,6 +8,29 @@ namespace SimsOnline.DedicatedServer.Tests;
 /// </summary>
 internal static partial class Program
 {
+    [Test("FrameLedger.ALongFrameSaysWhetherItHeldACollection")]
+    private static void FrameLedgerALongFrameSaysWhetherItHeldACollection()
+    {
+        FrameLedger ledger = new FrameLedger();
+        ledger.Begin(1000.0, 0, 7L);
+        ledger.Spend(FrameLedger.Stage("walks:mirror"), 180.0);
+        string note = ledger.Begin(1250.0, 9, 8L);
+        Assert(note != null && note.EndsWith(", ticks 9, gc 1", System.StringComparison.Ordinal), "one collection in the frame: " + note);
+        ledger.Spend(FrameLedger.DrainLines, 200.0);
+        note = ledger.Begin(1500.0, 9, 8L);
+        Assert(note != null && note.EndsWith(", ticks 9, gc 0", System.StringComparison.Ordinal), "none: " + note);
+        ledger.Spend(FrameLedger.DrainLines, 200.0);
+        note = ledger.Begin(1750.0, 9, -1L);
+        Assert(note != null && note.EndsWith(", ticks 9", System.StringComparison.Ordinal), "unread: no gc field: " + note);
+        ledger.Spend(FrameLedger.DrainLines, 200.0);
+        note = ledger.Begin(2000.0, 9);
+        Assert(note != null && note.EndsWith(", ticks 9", System.StringComparison.Ordinal), "the old Begin reads none: " + note);
+        System.Text.RegularExpressions.Regex parser = new System.Text.RegularExpressions.Regex(
+            @"frame (\d+(?:\.\d+)?) ms: own (\d+(?:\.\d+)?) \(([^)]*)\), rest (\d+(?:\.\d+)?), ticks (\d+)");
+        Assert(parser.IsMatch("frame 250 ms: own 180 (drain.batch-end.walks.mirror 180), rest 70, ticks 9, gc 1"),
+            "scripts/gap_attrib.py's FRAME_NOTE still reads the note");
+    }
+
     private static bool FrameReportIsOneField(string report)
     {
         return report.IndexOf(';') < 0 && report.IndexOf('|') < 0 && report.IndexOf(',') < 0 && report.IndexOf('=') < 0
@@ -122,5 +145,23 @@ internal static partial class Program
         Assert(report.EndsWith("/kindUs:Z:90000"), "The kinds' running cost: " + report);
         string[] fields = report.Split('/');
         Assert(fields.Length == 6, "Six sub-fields: n, hist, own, ownMax, worst, kindUs.");
+    }
+
+    // Test 4.
+    [Test("FrameLedger.AStageNameIsBuiltOnceAndReadTheSame")]
+    private static void FrameLedgerAStageNameIsBuiltOnceAndReadTheSame()
+    {
+        string first = FrameLedger.Stage("walks:mirror");
+        string again = FrameLedger.Stage("walks:mirror");
+        Assert(first == "drain.batch-end.walks.mirror", "The class as before: " + first);
+        Assert(object.ReferenceEquals(first, again), "The second switch to a stage builds no new string.");
+        Assert(FrameLedger.Stage("") == FrameLedger.BatchEnd && FrameLedger.Stage(null) == FrameLedger.BatchEnd,
+            "No stage: the batch end itself.");
+        for (int i = 0; i < 100; i++)
+        {
+            string name = "probe:stage" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert(FrameLedger.Stage(name) == "drain.batch-end.probe.stage" + i.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "Past the names kept a stage is still named, built as before: " + name);
+        }
     }
 }

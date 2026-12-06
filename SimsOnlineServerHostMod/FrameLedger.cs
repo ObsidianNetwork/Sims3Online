@@ -19,6 +19,7 @@ namespace SimsOnlineServerHost
     //
     // Use, once per update on the game thread:
     //   string note = ledger.Begin(nowMs, ticksSincePreviousBegin);   // closes the previous frame; note for a long one
+    //   string note = ledger.Begin(nowMs, ticks, gcCollections);      // the same, and the collections in that frame
     //   ledger.Spend(FrameLedger.DrainLines, ms);                     // any number of spans, any class
     //   ledger.SpendLines(FrameLedger.DrainLines, ms, lines);         // a batch's time shared out by its line kinds
     //   ledger.End(nowMs);                                            // the mod's work for this update is over
@@ -62,6 +63,9 @@ namespace SimsOnlineServerHost
             internal double Ms;
             internal double OwnMs;
             internal int Ticks;
+            // Garbage collections the runtime ran during the frame (GC.CollectionCount difference), -1 when not read. A
+            // collection stops the game thread wherever it lands, so its pause is booked to whichever class was running.
+            internal long Gc = -1L;
             internal readonly Dictionary<string, double> Classes = new Dictionary<string, double>();
             internal readonly Dictionary<string, double> Kinds = new Dictionary<string, double>();
 
@@ -92,8 +96,10 @@ namespace SimsOnlineServerHost
 
         private bool mOpen;
         private double mBeganMs;
+        private long mGcAtBegin = -1L;
         private Frame mCurrent = new Frame();
         private long mFrames;
+        private double mOwnTotal;
         private readonly long[] mHist = new long[5];
         private readonly Dictionary<string, double> mOwn = new Dictionary<string, double>();
         private readonly Dictionary<string, double> mOwnMax = new Dictionary<string, double>();
@@ -102,15 +108,46 @@ namespace SimsOnlineServerHost
         private readonly Dictionary<string, long> mKindLines = new Dictionary<string, long>();
         private double mSelfMs;
 
-        // A batch-end stage as a class: "drain.batch-end.walks.expire" for SetReplayStage's "walks:expire".
+        // A batch-end stage as a class: "drain.batch-end.walks.expire" for SetReplayStage's "walks:expire". Each name is
+        // built once: the position mirror switches stage for its copies on every pass, and each switch built two strings
+        // and a StringBuilder (suite 8: walks.mirror 36-42% of the mod's own frame time). The names are the modules'
+        // constants, so the cache holds a handful; past StageNamesKept a name is built as before, never refused.
+        private const int StageNamesKept = 64;
+        private static readonly Dictionary<string, string> sStageNames = new Dictionary<string, string>();
+
         internal static string Stage(string stage)
         {
-            return string.IsNullOrEmpty(stage) ? BatchEnd : BatchEnd + "." + Clean(stage);
+            if (string.IsNullOrEmpty(stage))
+            {
+                return BatchEnd;
+            }
+
+            string name;
+            if (sStageNames.TryGetValue(stage, out name))
+            {
+                return name;
+            }
+
+            name = BatchEnd + "." + Clean(stage);
+            if (sStageNames.Count < StageNamesKept)
+            {
+                sStageNames[stage] = name;
+            }
+
+            return name;
         }
 
         // A new update begins at nowMs; ticks: the game ticks since the previous Begin. Closes the previous frame and
         // returns its motion watch note when it lasted NoteMs or more, else null.
         internal string Begin(double nowMs, int ticks)
+        {
+            return Begin(nowMs, ticks, -1L);
+        }
+
+        // Suite 12: 364 client frames of 200 ms or more, 89% of them booked to the mod's own classes (walks.mirror, the
+        // line drain), on heaps of 120-270 MB. Whether a long frame held a collection says whether its classes did the
+        // work or a collection paused them. gcCollections: GC.CollectionCount now, or -1 when it could not be read.
+        internal string Begin(double nowMs, int ticks, long gcCollections)
         {
             string note = null;
             if (mOpen)
@@ -118,6 +155,7 @@ namespace SimsOnlineServerHost
                 Frame frame = mCurrent;
                 frame.Ms = nowMs - mBeganMs > 0.0 ? nowMs - mBeganMs : 0.0;
                 frame.Ticks = ticks;
+                frame.Gc = gcCollections >= 0L && mGcAtBegin >= 0L && gcCollections >= mGcAtBegin ? gcCollections - mGcAtBegin : -1L;
                 Close(frame);
                 if (frame.Ms >= NoteMs)
                 {
@@ -127,6 +165,7 @@ namespace SimsOnlineServerHost
 
             mOpen = true;
             mBeganMs = nowMs;
+            mGcAtBegin = gcCollections;
             mCurrent = new Frame();
             return note;
         }
@@ -235,6 +274,12 @@ namespace SimsOnlineServerHost
             get { return mWorst.AsReadOnly(); }
         }
 
+        // The closed frames' own work, every class together.
+        internal double OwnTotalMs
+        {
+            get { return mOwnTotal; }
+        }
+
         internal double OwnMs(string workClass)
         {
             double ms;
@@ -319,12 +364,18 @@ namespace SimsOnlineServerHost
             }
 
             text.Append(", rest ").Append(frame.RestMs.ToString("F0", c)).Append(", ticks ").Append(frame.Ticks.ToString(c));
+            if (frame.Gc >= 0L)
+            {
+                text.Append(", gc ").Append(frame.Gc.ToString(c));
+            }
+
             return text.ToString();
         }
 
         private void Close(Frame frame)
         {
             mFrames++;
+            mOwnTotal += frame.OwnMs;
             // No static array initializer: the game's runtime can overwrite the fields next to one (FieldRVA).
             int bucket = frame.Ms < 50.0 ? 0 : frame.Ms < 100.0 ? 1 : frame.Ms < 250.0 ? 2 : frame.Ms < 500.0 ? 3 : 4;
 

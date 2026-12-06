@@ -80,7 +80,10 @@ public sealed class AuthoritativeSession
 
     // lot-tiered mirror scope (claimed-sim lots = Tier 1). Disabled via --no-interest-scope.
     private bool _interestScopedMirroring = true;
-    private SimulationSnapshot? _interestLotIndexSnapshot;
+    private sealed record InterestLotIndex(SimulationSnapshot Snapshot, long WorldGeneration);
+    private readonly object _interestLotIndexGate = new();
+    private volatile InterestLotIndex? _interestLotIndex;
+    private SimulationSnapshot? _interestLotIndexSnapshot => _interestLotIndex?.Snapshot;
     private readonly Dictionary<int, LotLocalAuthorityHysteresis> _lotLocalAuthorityHysteresis = new();
     // motive/funds/skills probe cycle. Runs every Nth snapshot broadcast to
     // avoid flooding the bridge. Tracks last-known values to detect changes.
@@ -136,9 +139,6 @@ public sealed class AuthoritativeSession
 
     public void ConfigureClientNativeModes(bool enabled) => _clientNativeModes = enabled;
 
-    /// <summary>TS3 World Lot sentinel id for uncontained off-lot positions (roads/terrain).</summary>
-    private const ulong WorldLotId = ulong.MaxValue;
-
     /// <summary>
     /// Cleans WorldLotId out of Sim lot bindings so traveling Sims on roads/terrain never create a
     /// bogus WorldLot interest lot or trigger lot-local native authority while keeping claimed Sims tracked.
@@ -153,7 +153,7 @@ public sealed class AuthoritativeSession
         bool hasWorldLot = false;
         for (int i = 0; i < sims.Count; i++)
         {
-            if (sims[i].LotId == WorldLotId)
+            if (sims[i].LotId == MirroringInterestScope.WorldLotId)
             {
                 hasWorldLot = true;
                 break;
@@ -169,7 +169,7 @@ public sealed class AuthoritativeSession
         for (int i = 0; i < sims.Count; i++)
         {
             SimSnapshot sim = sims[i];
-            filtered.Add(sim.LotId == WorldLotId ? sim with { LotId = null } : sim);
+            filtered.Add(sim.LotId == MirroringInterestScope.WorldLotId ? sim with { LotId = null } : sim);
         }
 
         return filtered;
@@ -179,20 +179,20 @@ public sealed class AuthoritativeSession
     /// Overlays a sparse snapshot's Sims onto the session's running Sim index so interest-lot
     /// filtering keeps settled claimed Sims' lots when a delta omits unchanged claimed Sims.
     /// </summary>
-    private IReadOnlyList<SimSnapshot> MergeInterestSims(IReadOnlyList<SimSnapshot> snapshotSims)
+    private static IReadOnlyList<SimSnapshot> MergeInterestSims(SimulationSnapshot? previous, SimulationSnapshot snapshot)
     {
-        if (_interestLotIndexSnapshot == null || _interestLotIndexSnapshot.Sims.Count == 0)
+        if (previous == null || previous.Sims.Count == 0 || ChangedWorld(previous, snapshot))
         {
-            return snapshotSims;
+            return snapshot.Sims;
         }
 
-        Dictionary<ulong, SimSnapshot> merged = new(_interestLotIndexSnapshot.Sims.Count + snapshotSims.Count);
-        foreach (SimSnapshot sim in _interestLotIndexSnapshot.Sims)
+        Dictionary<ulong, SimSnapshot> merged = new(previous.Sims.Count + snapshot.Sims.Count);
+        foreach (SimSnapshot sim in previous.Sims)
         {
             merged[sim.ObjectId] = sim;
         }
 
-        foreach (SimSnapshot sim in snapshotSims)
+        foreach (SimSnapshot sim in snapshot.Sims)
         {
             merged[sim.ObjectId] = sim;
         }
@@ -200,21 +200,37 @@ public sealed class AuthoritativeSession
         return merged.Values.ToList();
     }
 
+    // A failed native filename lookup is empty, and an in-world checkpoint can rename the save.
+    private static bool ChangedWorld(SimulationSnapshot previous, SimulationSnapshot snapshot) =>
+        !string.IsNullOrWhiteSpace(previous.WorldName) && !string.IsNullOrWhiteSpace(snapshot.WorldName)
+        && !string.Equals(previous.WorldName, snapshot.WorldName, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>refresh sim->lot index used to gate InteractionQueued broadcasts.</summary>
     public void UpdateInterestLotIndex(SimulationSnapshot snapshot)
     {
-        if (_interestLotIndexSnapshot == null)
+        lock (_interestLotIndexGate)
         {
-            _interestLotIndexSnapshot = snapshot;
-            return;
-        }
+            InterestLotIndex? index = _interestLotIndex;
+            if (index == null)
+            {
+                _interestLotIndex = new(snapshot, 0);
+                return;
+            }
+            if (ChangedWorld(index.Snapshot, snapshot))
+            {
+                _interestLotIndex = new(snapshot, index.WorldGeneration + 1);
+                return;
+            }
 
-        // sparse deltas omit sims — merge so lot-local detection keeps claimed Sim LotId.
-        _interestLotIndexSnapshot = _interestLotIndexSnapshot with
-        {
-            Tick = Math.Max(_interestLotIndexSnapshot.Tick, snapshot.Tick),
-            Sims = MergeInterestSims(snapshot.Sims),
-        };
+            // Keep the sparse delta's settled Sims and the last known world identity.
+            var merged = snapshot with
+            {
+                WorldName = string.IsNullOrWhiteSpace(snapshot.WorldName) ? index.Snapshot.WorldName : snapshot.WorldName,
+                Tick = Math.Max(index.Snapshot.Tick, snapshot.Tick),
+                Sims = MergeInterestSims(index.Snapshot, snapshot)
+            };
+            _interestLotIndex = index with { Snapshot = merged };
+        }
     }
 
     // W1 (docs/server-authoritative-plan.md): last simulation scope the server TS3 accepted, and the
@@ -499,12 +515,16 @@ public sealed class AuthoritativeSession
                 }
             }
 
-            if (gone.Count > 0 && _interestLotIndexSnapshot != null)
+            if (gone.Count > 0)
             {
-                _interestLotIndexSnapshot = _interestLotIndexSnapshot with
+                lock (_interestLotIndexGate)
                 {
-                    Sims = _interestLotIndexSnapshot.Sims.Where(s => !gone.Contains(s.ObjectId)).ToList(),
-                };
+                    if (_interestLotIndex is { } index)
+                    {
+                        var retained = index.Snapshot.Sims.Where(s => !gone.Contains(s.ObjectId)).ToList();
+                        _interestLotIndex = index with { Snapshot = index.Snapshot with { Sims = retained } };
+                    }
+                }
             }
 
             bool resend = ++_presenceResendCounter >= SimPresencePolicy.ResendInterval;
@@ -689,13 +709,176 @@ public sealed class AuthoritativeSession
     // Server ring path: tell the mod the targets when they change (a fresh target is adopted at its next tick).
     private async Task SendPushTargetsAsync(string targetField, CancellationToken cancellationToken)
     {
-        if (_pushTargetsSent == targetField)
+        if (_pushTargetsSent == targetField && _pendingPostureEntries.Count == 0)
         {
             return;
         }
 
-        await _host.SacsRecorderAsync(new[] { "push-targets", targetField }, cancellationToken);
-        _pushTargetsSent = targetField;
+        var args = PostureEntryRequest.Encode(new[] { "push-targets", targetField }, _pendingPostureEntries, _compactPostureSupported);
+        string? reply = await _host.SacsRecorderAsync(args, cancellationToken);
+        if (PostureEntryRequest.ConfirmsPush(reply, targetField))
+        {
+            _pushTargetsSent = targetField;
+            _pendingPostureEntries.Clear();
+        }
+        else _pushTargetsSent = null;
+    }
+
+    // Server ring path, the target lane. The bridge is one serial lane (HostBridgeServer holds its write lock until the
+    // reply), and a target change costs the presentation loop a push-targets and a history snapshot on it, each queued
+    // behind whatever else is on the bridge (a sync tick's snapshot read, a command). Awaited inline, that held every
+    // pushed page for every client (shower, suite 5: 640 ms when two town Sims joined the targets). So with an
+    // audience established, the change runs here, off the loop, one at a time, in the inline order (targets, then the
+    // history snapshot); the loop keeps taking and sending pages. While it runs, lines of a driver the loop hasn't sent
+    // lately are held (they may be a fresh target's, which the history snapshot names) and go on when it finishes.
+    private sealed record TargetChange(string Field, bool Pushed, string? Reply, HashSet<ulong> Posture, FreshTargetGather? Gather);
+
+    private Task<TargetChange>? _targetChange;
+    private HashSet<ulong> _targetChangeFresh = new();
+    private readonly HashSet<ulong> _queuedFresh = new();
+    private readonly List<string> _targetChangeHeld = new();
+    // Drivers whose lines went out, with when (Environment.TickCount64); a driver quiet for LiveDriverWindowMs counts
+    // as new again (pruned when a change starts).
+    private readonly Dictionary<uint, long> _liveDrivers = new();
+    private const long LiveDriverWindowMs = 120_000;
+
+    /// <summary>Tests: whether a target change is running on the target lane.</summary>
+    internal bool TargetChangeInFlight => _targetChange is { IsCompleted: false };
+
+    // Applies a finished change and starts the next one when the targets moved on; returns the lines the finished
+    // change held, oldest first.
+    private List<string> AdvanceTargetChange(
+        HashSet<ulong> targets,
+        string targetField,
+        List<ulong> fresh,
+        CancellationToken cancellationToken)
+    {
+        _queuedFresh.UnionWith(fresh);
+        _queuedFresh.IntersectWith(targets);
+        List<string> released = _targetChange is { IsCompleted: true } ? ApplyTargetChange() : new();
+        if (_targetChange != null)
+        {
+            return released;
+        }
+
+        bool push = _serverPushOn && (_pushTargetsSent != targetField || _pendingPostureEntries.Count != 0);
+        if (!push && _queuedFresh.Count == 0)
+        {
+            return released;
+        }
+
+        List<ulong> changeFresh = _queuedFresh.OrderBy(t => t).ToList();
+        _queuedFresh.Clear();
+        HashSet<ulong> posture = new(_pendingPostureEntries);
+        long now = Environment.TickCount64;
+        foreach (uint quiet in _liveDrivers.Where(pair => now - pair.Value > LiveDriverWindowMs).Select(pair => pair.Key).ToList())
+        {
+            _liveDrivers.Remove(quiet);
+        }
+
+        _targetChangeFresh = changeFresh.ToHashSet();
+        _targetChange = Task.Run(() => RunTargetChangeAsync(targetField, push, posture, changeFresh, cancellationToken), CancellationToken.None);
+        return released;
+    }
+
+    // On the target lane: touches no loop state; ApplyTargetChange takes the result on the loop.
+    private async Task<TargetChange> RunTargetChangeAsync(
+        string targetField,
+        bool push,
+        HashSet<ulong> posture,
+        List<ulong> fresh,
+        CancellationToken cancellationToken)
+    {
+        string? reply = push
+            ? await _host.SacsRecorderAsync(
+                PostureEntryRequest.Encode(new[] { "push-targets", targetField }, posture, _compactPostureSupported),
+                cancellationToken)
+            : null;
+        FreshTargetGather? gather = fresh.Count == 0
+            ? null
+            : await StartFreshTargetGatherAsync(fresh, establishedAudience: true, cancellationToken);
+        return new TargetChange(targetField, push, reply, posture, gather);
+    }
+
+    private List<string> ApplyTargetChange()
+    {
+        Task<TargetChange> task = _targetChange!;
+        HashSet<ulong> fresh = _targetChangeFresh;
+        _targetChange = null;
+        _targetChangeFresh = new();
+        List<string> released = new(_targetChangeHeld);
+        _targetChangeHeld.Clear();
+        if (!task.IsCompletedSuccessfully)
+        {
+            // As a tick that threw: the targets are sent again and the fresh ones gathered again.
+            _pushTargetsSent = null;
+            _queuedFresh.UnionWith(fresh);
+            string failure = task.Exception?.GetBaseException().Message ?? "cancelled";
+            Console.WriteLine($"[presentation] target change failed: {failure}; {released.Count} held line(s) go on");
+            return released;
+        }
+
+        TargetChange change = task.Result;
+        if (change.Pushed)
+        {
+            if (_serverPushOn && PostureEntryRequest.ConfirmsPush(change.Reply, change.Field))
+            {
+                _pushTargetsSent = change.Field;
+                _pendingPostureEntries.ExceptWith(change.Posture);
+            }
+            else _pushTargetsSent = null;
+        }
+
+        if (change.Gather != null)
+        {
+            _freshTargetGathers.Add(change.Gather);
+        }
+
+        return released;
+    }
+
+    private async Task<List<string>> CompleteTargetChangeAsync()
+    {
+        try
+        {
+            await _targetChange!;
+        }
+        catch (Exception)
+        {
+            // ApplyTargetChange reports it.
+        }
+
+        return ApplyTargetChange();
+    }
+
+    // While a change with fresh targets runs: lines of a driver not sent lately, and not already held for a fresh
+    // target's history, wait for it. Every other line goes on, and its driver counts as live.
+    private List<string> HoldForTargetChange(List<string> lines)
+    {
+        long now = Environment.TickCount64;
+        bool holding = _targetChange != null && _targetChangeFresh.Count != 0;
+        List<string> ready = holding ? new() : lines;
+        foreach (string line in lines)
+        {
+            if (TryGetPresentationDriver(line, out uint driver))
+            {
+                if (holding && !_liveDrivers.ContainsKey(driver)
+                    && !_freshTargetGathers.Any(gather => gather.Drivers.Contains(driver)))
+                {
+                    _targetChangeHeld.Add(line);
+                    continue;
+                }
+
+                _liveDrivers[driver] = now;
+            }
+
+            if (holding)
+            {
+                ready.Add(line);
+            }
+        }
+
+        return ready;
     }
 
     // Server ring path: no page for ServerPushSilence (the mod sends at least one a second) means the push stopped (a
@@ -738,12 +921,13 @@ public sealed class AuthoritativeSession
     {
         SimsOnline.DedicatedServer.HostBridge.SimLinkShadowSession shadow = _simLinkShadow!;
         int stale = shadow.DiscardQueuedPages();
-        string? reply = await _host.SacsRecorderAsync(
-            new[] { "push-on", _presentationSeq.ToString(CultureInfo.InvariantCulture), targetField }, cancellationToken);
+        var args = new[] { "push-on", _presentationSeq.ToString(CultureInfo.InvariantCulture), targetField };
+        string? reply = await _host.SacsRecorderAsync(PostureEntryRequest.Encode(args, _pendingPostureEntries, _compactPostureSupported), cancellationToken);
         _serverPushOn = reply != null && reply.Contains("push=on", StringComparison.Ordinal);
         if (_serverPushOn)
         {
             _pushTargetsSent = targetField;
+            if (targetField != "-" && PostureEntryRequest.ConfirmsPush(reply, targetField)) _pendingPostureEntries.Clear();
             _pushOnSinceUtc = DateTime.UtcNow;
             _pushRearmAtUtc = DateTime.MaxValue;
             shadow.PushStarted();
@@ -784,6 +968,11 @@ public sealed class AuthoritativeSession
         await TryStartServerPushAsync(targetField, rearm: true, cancellationToken);
     }
     private HashSet<ulong> _presentationTargets = new();
+    private readonly HashSet<ulong> _pendingPostureEntries = new();
+    private bool _compactPostureSupported;
+    private bool _postureAudienceEnded;
+    private StreetPresentationInterest _streetPresentation = new();
+    private long _presentationWorldGeneration;
     // players that joined and still need every target's history. Sent to them alone: a broadcast
     // made every other client replay (and visibly restart) its Sims' animation on each join.
     private readonly HashSet<int> _presentationJoiners = new();
@@ -929,9 +1118,24 @@ public sealed class AuthoritativeSession
         await _commandGate.WaitAsync(cancellationToken);
         try
         {
-            targets = _claims.Count == 0
-                ? new HashSet<ulong>()
-                : PresentationStream.Targets(_claims, _interestLotIndexSnapshot?.Sims ?? (IReadOnlyList<SimSnapshot>)Array.Empty<SimSnapshot>());
+            InterestLotIndex? index = _interestLotIndex;
+            if (index != null && _presentationWorldGeneration != index.WorldGeneration)
+            {
+                _streetPresentation = new();
+                _presentationTargets = new();
+                _pendingPostureEntries.Clear();
+                _presentationWorldGeneration = index.WorldGeneration;
+            }
+            targets = _streetPresentation.SelectTargets(_claims, index?.Snapshot.Sims ?? Array.Empty<SimSnapshot>(),
+                _presentationTargets, Environment.TickCount64);
+            _pendingPostureEntries.IntersectWith(targets);
+            // The pump can sleep through a last leave and rejoin. The new audience then enters the current scope.
+            foreach (ulong id in targets)
+            {
+                if (id != 0 && (_postureAudienceEnded || !_presentationTargets.Contains(id)))
+                    _pendingPostureEntries.Add(id);
+            }
+            _postureAudienceEnded = false;
         }
         finally
         {
@@ -948,6 +1152,7 @@ public sealed class AuthoritativeSession
             {
                 return 0;
             }
+            _compactPostureSupported = start.Split(';').Contains("posture-entry=1", StringComparer.Ordinal);
 
             if (RouteStreamEnabled)
             {
@@ -984,6 +1189,14 @@ public sealed class AuthoritativeSession
             {
                 await TryStartServerPushAsync("-", rearm: false, cancellationToken);
             }
+        }
+
+        if (targets.Count == 0 && _targetChange != null)
+        {
+            // Nothing to stream: finish the target change in flight first, so its push-targets can't land after this
+            // tick's, and drop what it held (as DiscardPresentationPages does).
+            await CompleteTargetChangeAsync();
+            _targetChangeHeld.Clear();
         }
 
         if (_serverPushOn && targets.Count == 0)
@@ -1029,25 +1242,47 @@ public sealed class AuthoritativeSession
             Interlocked.Add(ref _joinHistoryWithheld, joiners.Count);
             Console.WriteLine($"[presentation] join history withheld for {joiners.Count} joiner(s): no per-player channel, {_players.Count - joiners.Count} player(s) established");
         }
-        if (_serverPushOn)
+        List<ulong> orderedTargets = targets.OrderBy(t => t).ToList();
+        string targetField = SimsOnlineServerHost.SimScopeWire.Format(orderedTargets);
+        bool hasEstablishedAudience = _presentationTargets.Count > 0;
+        List<ulong> fresh = orderedTargets.Where(t => !_presentationTargets.Contains(t)).ToList();
+        List<string> lines = new();
+        if (_targetChange != null && (broadcastAll || !_serverPushOn))
+        {
+            // Back to the inline order (a first audience, or dumps after a fallback): finish the change in flight first.
+            lines.AddRange(await CompleteTargetChangeAsync());
+        }
+
+        // Server ring path with an audience: a target change's bridge round trips (push-targets, the fresh targets'
+        // history snapshot) run on the target lane, off this loop, so the pages already pushed keep going out.
+        bool targetLane = _serverPushOn && !broadcastAll
+            && (hasEstablishedAudience || _targetChange != null || _queuedFresh.Count != 0);
+        if (!targetLane && _queuedFresh.Count != 0)
+        {
+            // Fresh targets the lane didn't get to (a change that failed before a fallback): gathered inline here.
+            fresh = fresh.Union(_queuedFresh.Where(targets.Contains)).OrderBy(t => t).ToList();
+            _queuedFresh.Clear();
+        }
+        if (targetLane)
+        {
+            lines.AddRange(AdvanceTargetChange(targets, targetField, fresh, cancellationToken));
+        }
+        else if (_serverPushOn)
         {
             // Targets first, then the history snapshot: a fresh target's lines between the two are duplicated (as with
             // dumps), never missing.
-            await SendPushTargetsAsync(SimsOnlineServerHost.SimScopeWire.Format(targets.OrderBy(t => t).ToList()), cancellationToken);
+            await SendPushTargetsAsync(targetField, cancellationToken);
         }
 
-        bool hasEstablishedAudience = _presentationTargets.Count > 0;
-        List<ulong> fresh = (broadcastAll ? targets : targets.Where(t => !_presentationTargets.Contains(t))).OrderBy(t => t).ToList();
-        List<string> lines = new();
         PresentationHistory? inlineHistory = null;
         if (broadcastAll)
         {
             // No established presentation audience can be stalled; keep the first audience's history inline.
-            inlineHistory = await PresentationHistoryAsync(fresh, cancellationToken);
+            inlineHistory = await PresentationHistoryAsync(orderedTargets, cancellationToken);
         }
-        else if (fresh.Count > 0)
+        else if (fresh.Count > 0 && !targetLane)
         {
-            await StartFreshTargetGatherAsync(fresh, hasEstablishedAudience, cancellationToken);
+            _freshTargetGathers.Add(await StartFreshTargetGatherAsync(fresh, hasEstablishedAudience, cancellationToken));
         }
 
         int sent = 0;
@@ -1055,7 +1290,7 @@ public sealed class AuthoritativeSession
         {
             // Everything a joiner has not seen except the fresh targets, whose history this tick's
             // broadcast carries to everyone.
-            List<ulong> known = targets.Where(t => !fresh.Contains(t)).OrderBy(t => t).ToList();
+            List<ulong> known = orderedTargets.Where(_presentationTargets.Contains).ToList();
             // Nothing known (the first join: every target is fresh) gathers nothing, so nobody is held.
             JoinGather gather = StartJoinGather(joiners, known, background: enqueueBatchExceptAsync != null && known.Count > 0, cancellationToken);
             if (!gather.Background)
@@ -1066,22 +1301,23 @@ public sealed class AuthoritativeSession
         }
 
         _presentationTargets = targets;
-        string targetField = SimsOnlineServerHost.SimScopeWire.Format(targets.OrderBy(t => t).ToList());
         if (_serverPushOn)
         {
             TakePushedPages(lines);
             await CheckServerPushAliveAsync(lines, cancellationToken);
         }
 
+        lines = HoldForTargetChange(lines);
+
         for (int page = 0; !_serverPushOn && page < PresentationStream.MaxDumpPages; page++)
         {
             long startSequence = _presentationSeq;
             long started = sTraceTransportLatency ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-            string? report = await _host.SacsRecorderAsync(
-                sTraceTransportLatency
-                    ? new[] { "dump", startSequence.ToString(CultureInfo.InvariantCulture), targetField, "trace" }
-                    : new[] { "dump", startSequence.ToString(CultureInfo.InvariantCulture), targetField },
-                cancellationToken);
+            List<string> args = new() { "dump", startSequence.ToString(CultureInfo.InvariantCulture), targetField };
+            if (sTraceTransportLatency) args.Add("trace");
+            bool samplePosture = page == 0 && _pendingPostureEntries.Count != 0;
+            var request = samplePosture ? PostureEntryRequest.Encode(args, _pendingPostureEntries, _compactPostureSupported) : args;
+            string? report = await _host.SacsRecorderAsync(request, cancellationToken);
             List<string> pageLines = PresentationStream.ParseDump(report, out long seq, out bool more);
             _simLinkShadow?.ObserveDump(pageLines, seq);
             if (sTraceTransportLatency &&
@@ -1124,6 +1360,7 @@ public sealed class AuthoritativeSession
             if (seq >= 0)
             {
                 _presentationSeq = seq;
+                if (samplePosture && PostureEntryRequest.ConfirmsDump(report, startSequence)) _pendingPostureEntries.Clear();
             }
 
             if (!more)
@@ -1383,9 +1620,8 @@ public sealed class AuthoritativeSession
                 releaseHistoryGate = false;
             }
 
-            FreshTargetGather gather = new(handles.ToHashSet(), JoinTrace.Now(), history);
-            _freshTargetGathers.Add(gather);
-            return gather;
+            // The caller adds it to _freshTargetGathers, on the presentation loop (this can run on the target lane).
+            return new FreshTargetGather(handles.ToHashSet(), JoinTrace.Now(), history);
 
             async Task<PresentationHistory> GatherAsync(List<uint> driverHandles, PresentationHistory historyLines)
             {
@@ -1428,8 +1664,35 @@ public sealed class AuthoritativeSession
             ? "fresh:" + SimsOnlineServerHost.SimScopeWire.Format(freshBoundaryTargets.ToList())
             : null;
         HashSet<ulong>? freshTargetSet = freshBoundaryTargets != null ? new HashSet<ulong>(freshBoundaryTargets) : null;
-        foreach (uint handle in handles)
+        string pageArg = "page:" + PresentationStream.HistoryBulkChars.ToString(CultureInfo.InvariantCulture);
+        List<uint> ordered = handles.ToList();
+        Dictionary<uint, DriverGather>? batch = null;
+        bool batchAsked = false;
+        for (int index = 0; index < ordered.Count; index++)
         {
+            uint handle = ordered[index];
+            if (handle != PresentationStream.BoundaryStateDriverHandle)
+            {
+                // The drivers come several to a reply (snapshot-drivers), asked once the boundary state before them
+                // is in, so the order of the captures is the order it always was.
+                if (!batchAsked)
+                {
+                    batchAsked = true;
+                    batch = await BatchDriverHistoryAsync(
+                        ordered.Skip(index).Where(h => h != PresentationStream.BoundaryStateDriverHandle).Distinct().ToList(),
+                        cancellationToken,
+                        counts);
+                }
+
+                if (batch != null)
+                {
+                    DriverGather gathered = batch[handle];
+                    lines.AddRange(gathered.Lines);
+                    lines.Cover(handle, gathered.Cursor, gathered.Lines);
+                    continue;
+                }
+            }
+
             int offset = 0;
             string snapshotId = Guid.NewGuid().ToString("N");
             long captured = -1;
@@ -1443,8 +1706,8 @@ public sealed class AuthoritativeSession
                 if (counts != null) counts.Pages++;
                 string[] args = handle == PresentationStream.BoundaryStateDriverHandle
                     ? (freshScopeArg != null
-                        ? new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), snapshotId, freshScopeArg }
-                        : new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture) })
+                        ? new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), snapshotId, freshScopeArg, pageArg }
+                        : new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), pageArg })
                     : new[] { "snapshot-driver", handle.ToString(CultureInfo.InvariantCulture), offset.ToString(CultureInfo.InvariantCulture), snapshotId };
                 string? report = await _host.SacsRecorderAsync(args, cancellationToken);
                 if (report == null || !report.StartsWith("lines=", StringComparison.Ordinal))
@@ -1466,6 +1729,73 @@ public sealed class AuthoritativeSession
                 lines.Cover(handle, captured, driverLines);
         }
         return lines;
+    }
+
+    private sealed class DriverGather
+    {
+        public int Offset;
+        public long Cursor = -1;
+        public readonly List<string> Lines = new();
+    }
+
+    // The frozen histories of these drivers, several to a bridge round trip (SACS_RECORDER snapshot-drivers). One
+    // round trip a page was the whole cost of a gather: 183 of them, 27.9 s, for the 20 Sims in sight of a rejoin,
+    // against one or two here. Null when the host does not know the verb: the caller reads one driver a call.
+    private async Task<Dictionary<uint, DriverGather>?> BatchDriverHistoryAsync(
+        List<uint> drivers,
+        CancellationToken cancellationToken,
+        HistoryCounts? counts)
+    {
+        if (drivers.Count == 0)
+        {
+            return null;
+        }
+
+        string token = Guid.NewGuid().ToString("N");
+        Dictionary<uint, DriverGather> gathered = drivers.ToDictionary(handle => handle, _ => new DriverGather());
+        List<uint> pending = new(drivers);
+        bool first = true;
+        while (pending.Count > 0)
+        {
+            List<uint> ask = pending.Take(SimsOnlineServerHost.DriverHistoryBatch.MaxDrivers).ToList();
+            string request = SimsOnlineServerHost.DriverHistoryBatch.FormatRequest(ask, ask.Select(handle => gathered[handle].Offset).ToList());
+            string? report = await _host.SacsRecorderAsync(
+                new[] { "snapshot-drivers", request, token, PresentationStream.HistoryBulkChars.ToString(CultureInfo.InvariantCulture) },
+                cancellationToken);
+            List<PresentationStream.DriverHistoryBlock>? blocks = PresentationStream.ParseDriverBlocks(report, token);
+            if (blocks == null)
+            {
+                if (first) return null;
+                throw new InvalidDataException("Driver history batch failed.");
+            }
+
+            first = false;
+            if (counts != null) counts.Pages++;
+            if (blocks.Count == 0 || blocks.Count > ask.Count)
+                throw new InvalidDataException("Driver history batch does not answer its request.");
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                PresentationStream.DriverHistoryBlock block = blocks[i];
+                if (block.Handle != ask[i] || (block.Next >= 0 && i < blocks.Count - 1))
+                    throw new InvalidDataException("Driver history batch does not answer its request.");
+                DriverGather driver = gathered[block.Handle];
+                if (driver.Cursor >= 0 && driver.Cursor != block.Cursor)
+                    throw new InvalidDataException("Driver history snapshot changed between pages.");
+                if (block.Next >= 0 && (block.Lines.Count == 0 || block.Next != driver.Offset + block.Lines.Count))
+                    throw new InvalidDataException("Driver history batch made no progress.");
+                driver.Cursor = block.Cursor;
+                driver.Lines.AddRange(block.Lines);
+                driver.Offset = block.Next;
+                if (PresentationStream.HistoryPages(driver.Lines) > PresentationStream.MaxDumpPages)
+                    throw new InvalidDataException("Driver history exceeded its page limit.");
+                if (block.Next < 0)
+                {
+                    pending.Remove(block.Handle);
+                }
+            }
+        }
+
+        return gathered;
     }
 
     private List<string> HoldFreshTargetLines(List<string> lines)
@@ -1581,7 +1911,7 @@ public sealed class AuthoritativeSession
             return snapshot;
         }
 
-        HashSet<ulong> lots = MirroringInterestScope.ComputeInterestLots(_claims, FilterOutWorldLot(MergeInterestSims(snapshot.Sims)));
+        HashSet<ulong> lots = MirroringInterestScope.ComputeInterestLots(_claims, FilterOutWorldLot(MergeInterestSims(_interestLotIndexSnapshot, snapshot)));
         HashSet<ulong> claimed = MirroringInterestScope.ClaimedSimIds(_claims);
         return MirroringInterestScope.FilterSnapshot(snapshot, lots, claimed);
     }
@@ -2676,7 +3006,7 @@ public sealed class AuthoritativeSession
                 _playerAckTicks.Remove(leave.PlayerId);
                 _lotLocalAuthorityHysteresis.Remove(leave.PlayerId);
                 _lotLocalAuthorityStable.Remove(leave.PlayerId);
-                _players.Remove(leave.PlayerId);
+                if (_players.Remove(leave.PlayerId) && _players.Count == 0) _postureAudienceEnded = true;
                 lock (_claimsLock)
                 {
                     _joinedPlayerIds.Remove(leave.PlayerId);

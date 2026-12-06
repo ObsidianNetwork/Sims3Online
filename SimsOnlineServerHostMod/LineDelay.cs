@@ -41,7 +41,7 @@ namespace SimsOnlineServerHost
         // the rebuild's baseline are made as transactions at all.
         internal static readonly WorkBudget Budget = new WorkBudget();
         private static readonly BaselineTxnStore sTxns = new BaselineTxnStore();
-        private static long sBatches, sLines, sOnArrival, sApplied, sErrors, sLateMaxMs, sStale;
+        private static long sBatches, sLines, sOnArrival, sApplied, sErrors, sLateMaxMs, sStale, sUpdatesFull;
         private static readonly SessionLineSink sStaleSink = new SessionLineSink(ServerHostMain.RecordStaleGenerationLine);
 
         // Both stores belong to the presentation session (PresentationSession.cs): a reset drops what they hold, each
@@ -124,8 +124,10 @@ namespace SimsOnlineServerHost
         internal static string[] Arrive(string[] lines, Converter<ulong, ObjectGuid> alias, Predicate<ulong> walking, List<string> taken)
         {
             double delay = DelayMs;
-            if (lines == null || lines.Length == 0 || (delay <= 0.0 && sQueue.Waiting == 0))
+            if (lines == null || lines.Length == 0) return lines;
+            if (delay <= 0.0 && sQueue.Waiting == 0)
             {
+                sQueue.ObserveDirect(lines);
                 return lines;
             }
 
@@ -173,9 +175,8 @@ namespace SimsOnlineServerHost
                             MotionWatch.NoteApplied(clean);
                         }
                     }
-                    else if (obj != null && ((kind == "Ob" && LineDelayQueue.Field(line, 3) == "SetTransform:m"
+                    else if (obj != null && kind == "Ob" && LineDelayQueue.Field(line, 3) == "SetTransform:m"
                         && !sQueue.WalkPending(obj) && !sWalkersInBatch.ContainsKey(obj))
-                        || (kind == "Vp" && obj != "rt")))
                     {
                         // A Sim whose walk line still waits is about to walk: its transform is left to the walk.
                         string clean = WireNumbers.Clean(line);
@@ -216,10 +217,17 @@ namespace SimsOnlineServerHost
             return null;
         }
 
+        internal static void ObserveBridgeFrame(string[] lines)
+        {
+            sQueue.ObserveDirect(lines);
+        }
+
         // Applies every batch whose time has come, oldest first. With budget.on (piece 7 part 1) the head batch is priced
         // (Peek) and taken whole only while the update's allowance lasts: the first always, one past budget.late-ms
         // forced; the tail waits, so batches keep their order. Then the announcements by predicted cost, then the
         // baseline transactions' next steps. With it off, every due batch and the count share as before piece 7.
+        // Either way one update applies due batches for LineDelayQueue.UpdateApplyMs at most (updates_full in the report
+        // counts the updates that left a tail): the ring is read and the bridge answered between two shares of a backlog.
         internal static void ApplyDue(Converter<string[], string> apply)
         {
             // Sim aliases a reset removed and the rest of the table did not bring back within the settle time
@@ -246,8 +254,16 @@ namespace SimsOnlineServerHost
             bool on = Budget.On;
             FrameLedger costs = ServerHostMain.Ledger;
             int budget = (int)Tunables.Get("playout.announce-budget", 0.0);
+            double spent = 0.0;
             for (int n = 0; n < 512; n++)
             {
+                // One update's share of a backlog (LineDelayQueue.UpdateFull): the rest waits, in order.
+                if (LineDelayQueue.UpdateFull(spent) && sQueue.Peek(now) != null)
+                {
+                    sUpdatesFull++;
+                    break;
+                }
+
                 double predicted = 0.0;
                 if (on)
                 {
@@ -286,52 +302,7 @@ namespace SimsOnlineServerHost
 
                 if (!on && (sQueue.Waiting >= 16 || now - batch.DueMs > 500L))
                 {
-                    LineDelayQueue.Batch nextDue = sQueue.Peek(now);
-                    if (nextDue != null && nextDue.Generation == batch.Generation)
-                    {
-                        List<string> merged = new List<string>(batch.Lines);
-                        long maxArrived = batch.ArrivedMs;
-                        long earliestDue = batch.DueMs;
-                        int mergedBatches = 1;
-                        while (mergedBatches < 32 && merged.Count < 256)
-                        {
-                            nextDue = sQueue.Peek(now);
-                            if (nextDue == null || nextDue.Generation != batch.Generation)
-                            {
-                                break;
-                            }
-
-                            LineDelayQueue.Batch extra = sQueue.Next(now);
-                            if (extra == null)
-                            {
-                                break;
-                            }
-
-                            if (extra.Lines != null && extra.Lines.Length > 0)
-                            {
-                                merged.AddRange(extra.Lines);
-                            }
-
-                            if (extra.ArrivedMs > maxArrived)
-                            {
-                                maxArrived = extra.ArrivedMs;
-                            }
-
-                            if (extra.DueMs < earliestDue)
-                            {
-                                earliestDue = extra.DueMs;
-                            }
-
-                            mergedBatches++;
-                        }
-
-                        if (mergedBatches > 1)
-                        {
-                            batch.Lines = LineDelayQueue.CoalesceBacklogLines(merged);
-                            batch.ArrivedMs = maxArrived;
-                            batch.DueMs = earliestDue;
-                        }
-                    }
+                    sQueue.CoalesceBacklogLines(batch, now);
                 }
 
                 // With the budget on the spread holds announcements even when announce-budget is 0 (time only).
@@ -374,6 +345,7 @@ namespace SimsOnlineServerHost
                     TransformPlayout.EndDelayed();
                 }
 
+                spent += ms;
                 if (on)
                 {
                     Budget.Spent(WorkBudget.Due, ms);
@@ -422,7 +394,7 @@ namespace SimsOnlineServerHost
             CultureInfo c = CultureInfo.InvariantCulture;
             return "line_delay_ms:" + DelayMs.ToString("F0", c) + "/waiting:" + sQueue.Waiting.ToString(c) + "/batches:" + sBatches.ToString(c)
                 + "/lines:" + sLines.ToString(c) + "/on_arrival:" + sOnArrival.ToString(c) + "/applied:" + sApplied.ToString(c)
-                + "/late_max_ms:" + sLateMaxMs.ToString(c) + "/errors:" + sErrors.ToString(c) + "/stale:" + sStale.ToString(c) + "/announce:" + sSpread.Report()
+                + "/late_max_ms:" + sLateMaxMs.ToString(c) + "/errors:" + sErrors.ToString(c) + "/stale:" + sStale.ToString(c) + "/updates_full:" + sUpdatesFull.ToString(c) + "/announce:" + sSpread.Report()
                 + "/" + LineClock.Report();
         }
     }

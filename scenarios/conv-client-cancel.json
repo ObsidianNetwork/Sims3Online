@@ -1,6 +1,6 @@
 {
   "name": "conv-client-cancel",
-  "summary": "round 3 (defect 2): Jennifer and Iliana talk on the server (the engine's own conversation); on client 1 the HUD's cancel of Jennifer's conversation item (InteractionQueue.CancelSocializing, as HudModel.CancelSocializing runs it) reaches the engine's leave path on the Cv replay's conversation: it must not throw (that conversation has no SocialGroupSituation) and the client must keep showing the server's conversation until the stream ends it",
+  "summary": "round 3 (defect 2): Jennifer and Iliana talk on the server (the engine's own conversation); on client 1 the HUD's cancel of Jennifer's conversation item (InteractionQueue.CancelSocializing, as HudModel.CancelSocializing runs it) reaches the engine's leave path on the Cv replay's conversation: it must not throw (that conversation has no SocialGroupSituation) and the client must keep showing the server's conversation until the stream ends it. Player 2 claims Iliana first: unclaimed, a Langerak is the server's own townie, and its game sends her home from the park when her visit ends (suite 11: GoHome 3.3 s after the pair formed)",
   "clients": [
     1
   ],
@@ -11,6 +11,7 @@
     "Gunther"
   ],
   "start": "park",
+  "player2": "Iliana",
   "steps": [
     "probe:server:scenarios/probes/ConvPairProbe.cs",
     "sleep:4",

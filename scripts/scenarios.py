@@ -39,8 +39,13 @@ snap turns, animation restarts, a walk off the server's pace or moving on too fe
 visible mismatch, capture: keeps server|client frames as evidence, assert:<server|client>:<bridge command>:<regex> (or assert:act:<sim_act arguments>:<regex>, its report: room=, at=)
 fails unless that command's reply matches (a counter: assert:client:SACS_REPLAY 00:standIns:0/), rose:<server|client>:<bridge command>:<counter>
 fails unless that counter (key=N or key:N in the reply) is higher than it was right after the reset (a cumulative
-counter, counted for this scenario only: rose:server:SACS_RECORDER status:reseeded). A scenario marked known-failing that passes is
-reported as FIXED?. A pick the game refuses (its own test, or it drops out when its turn comes) makes the scenario
+counter, counted for this scenario only: rose:server:SACS_RECORDER status:reseeded), agree:<bridge command>:<field> fails
+unless that field (field = value in the reply) reads the same on the server and every watched client within AGREE_S (a
+conversation a park bystander starts after the scenario's own ended: conv-group-leave, 20261206-011727). A scenario marked known-failing that passes is
+reported as FIXED?. idle:<Sim>[,<Sim>...][:<seconds>] is a step that waits until nothing runs or waits in those Sims'
+interaction queues on the server (60 s unless given), then 2 s for the clients to show it: put it before a compare that
+means "after the interaction" instead of a sleep (act:'s --wait only waits for the pick to start); still busy at the
+deadline is BLOCKED. A pick the game refuses (its own test, or it drops out when its turn comes) makes the scenario
 BLOCKED with the reason: a precondition, not a presentation result. "watch": {"after": true} watches once the steps are
 done instead of during them (for a scenario that restarts the client).
 
@@ -227,6 +232,7 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_client  # noqa: E402
+import reset_start  # noqa: E402
 from local_endpoints import SERVER_BRIDGECTL  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -310,8 +316,14 @@ def quick_run(*args: str, timeout: int = 900) -> tuple[int, str]:
     return python("scripts/quick_loop.py", "run", *args, *trace, timeout=timeout)
 
 
-def quick_step(step: str) -> tuple[int, str]:
-    return quick_run("--step", step)
+def quick_step(step: str, timeout: int = 900) -> tuple[int, str]:
+    """One quick_loop step as (exit code, output). A step that outlives its timeout is that scenario's failure (exit
+    124), not the run's end: run 20261205-170603 died at 14 of 51 when a late join's game never reached the mod and
+    the rejoin step's TimeoutExpired went up through run_suite."""
+    try:
+        return quick_run("--step", step, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"step {step} timed out after {timeout} s (stopped)"
 
 
 STEP_VAR = re.compile(r"\bvar (\w+)=(\S+)")
@@ -387,7 +399,7 @@ def rejoin_step(step: str) -> str:
 
 
 SETTLE_S = 20.0  # the longest the reset waits for a Sim it left leaving a bed, a seat or an interaction
-START_OFF_M = 0.3  # a Sim farther than this from its start after the reset is placed again once, and noted
+START_OFF_M = reset_start.START_OFF_M
 
 
 def act_fields(entry: str) -> dict[str, str]:
@@ -410,6 +422,42 @@ def settle(name: str, limit: float = SETTLE_S, moving: Callable[[dict[str, str]]
         if not moving(fields) or time.time() >= deadline:
             return fields
         time.sleep(1)
+
+
+IDLE_S = 60.0  # an idle: step's deadline when it names none
+IDLE_SHOWN_S = 2.0  # after the server's Sim is idle: the stream's last lines reach the clients and are shown
+
+
+def idle_step(rest: str, wait: Callable[[str, float], dict[str, str]] | None = None,
+              sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.time) -> tuple[str, str | None]:
+    """idle:<Sim>[,<Sim>...][:<seconds>]: wait until nothing runs or waits in those Sims' interaction queues on the
+    server (settle, a read a second), at most <seconds> in all (IDLE_S), then IDLE_SHOWN_S more for the clients to
+    show the end. Returns (log text, None), or (log text, why) when a Sim is still busy at the deadline.
+
+    For a compare that means "after the interaction": act:'s --wait only waits for the pick to start, and a sleep is
+    a guess at how long the rest takes. carry-paper compared Pablo mid-walk in 6 of 8 runs: the copy is about 0.3 m
+    behind a walking Sim (its lag times the walk speed), and the compare allows 0.25 m."""
+    names_text, _, seconds_text = rest.partition(":")
+    names = [name.strip() for name in names_text.split(",") if name.strip()]
+    try:
+        limit = float(seconds_text) if seconds_text.strip() else IDLE_S
+    except ValueError:
+        return f"idle: {seconds_text!r} is not a number of seconds", f"idle: {seconds_text!r} is not a number of seconds"
+    if not names:
+        return "idle: no Sim named", "idle: no Sim named"
+    wait = wait or (lambda name, left: settle(name, limit=left))
+    deadline = now() + limit
+    began = now()
+    lines = []
+    for name in names:
+        fields = wait(name, max(0.0, deadline - now()))
+        if busy(fields):
+            why = (f"{name} still busy after {limit:g} s (running {fields.get('was', '-')}, "
+                   f"queued {fields.get('queued', '0')}): the compare would be mid-interaction")
+            return "\n".join(lines + [why]), why
+        lines.append(f"{name} idle after {now() - began:.0f} s")
+    sleep(IDLE_SHOWN_S)
+    return "\n".join(lines), None
 
 
 def off_spot(fields: dict[str, str], spot: list[float]) -> float | None:
@@ -582,6 +630,16 @@ def ensure_player(player: str, sim: str) -> tuple[bool, str]:
         lines.append(f"player {player} now on {now or f'(no answer: {error[:80]})'}")
         if code != 0:
             return False, "\n".join(lines)  # the rejoin itself failed: its line says why, and a second try costs 95 s
+        if now.lower() != sim.lower():
+            # The controller claimed sim, but the game's selection is another Sim: run 20261205-143508 claimed Pablo
+            # (sim_claimed) and read Jennifer seconds later, twice, while the controller re-asserts its claimed Sim
+            # only every 30 s. Select it through the same boundary the controller uses, and say so: the lag itself
+            # is a finding for the run's record, not hidden.
+            claimed_now, _ = ensure_player_claim(player, sim)
+            if claimed_now and reselect_player(player, sim):
+                now, error = active_sim(endpoint)
+                lines.append(f"player {player} selection lagged its claim of {sim}: selected again, now on "
+                             f"{now or f'(no answer: {error[:80]})'}")
         if now.lower() == sim.lower():
             reclaimed, reclaim_report = ensure_player_claim(player, sim)
             if reclaimed:
@@ -635,25 +693,37 @@ STAND_TRIES = 2  # times the gate asks a Sim off its seat, bed or car, waiting f
 TRIP = re.compile(r"(?:vehicle|carnpc|\bcar\b|driv|taxi)", re.IGNORECASE)
 
 
-def probe_reply(endpoint: str, path: str, timeout: int = 90, *, process_limit: float | None = None) -> dict[str, str]:
-    """Return the accepted probe's header fields, or {} if the command or native probe failed."""
+def checked_probe_reply(endpoint: str, path: str, timeout: int = 90, *, process_limit: float | None = None) -> dict[str, str]:
+    """Read an accepted native header or explain which observation failed."""
     code, text = python("scripts/bridgectl.py", "--json", "--timeout", str(timeout), "--endpoint", endpoint,
                         "probe", path, timeout=timeout + 30 if process_limit is None else process_limit)
-    if code:
-        return {}
     # Compilation and blob upload print diagnostics before the single-line JSON reply.
     line = next((line for line in reversed(text.splitlines()) if line.lstrip().startswith("{")), "")
     try:
         reply = json.loads(line)
-    except ValueError:
-        return {}
-    if reply.get("accepted") is not True:
-        return {}
+    except ValueError as exc:
+        tail = text.strip().splitlines()[-1:] or ["no output"]
+        raise ValueError(f"probe command exited {code} without a JSON reply ({tail[0][:200]})") from exc
+    if not isinstance(reply, dict):
+        raise ValueError("invalid probe reply")
+    if code or reply.get("accepted") is not True:
+        detail = reply.get("reason") or reply.get("error") or "command not accepted"
+        raise ValueError(f"probe command exited {code}: {str(detail)[:200]}")
     probe = reply.get("probe")
     if not isinstance(probe, dict) or probe.get("error") is not False:
-        return {}
+        cause = probe.get("run") if isinstance(probe, dict) else None
+        raise ValueError("missing or failed native probe report" + (f": {str(cause)[:200]}" if cause else ""))
     fields = probe.get("fields")
-    return fields if isinstance(fields, dict) and all(isinstance(v, str) for v in fields.values()) else {}
+    if not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values()):
+        raise ValueError("invalid native probe fields")
+    return fields
+
+
+def probe_reply(endpoint: str, path: str, timeout: int = 90, *, process_limit: float | None = None) -> dict[str, str]:
+    try:
+        return checked_probe_reply(endpoint, path, timeout, process_limit=process_limit)
+    except ValueError:
+        return {}
 
 
 def active_sim(endpoint: str) -> tuple[str, str]:
@@ -664,10 +734,11 @@ def active_sim(endpoint: str) -> tuple[str, str]:
     return (reading["active"]["name"] if reading["active"] else ""), str(reading["error"] or "")
 
 
-def sim_state(name: str) -> dict[str, str]:
+def sim_state(name: str, clear: bool = False) -> dict[str, str]:
     """The server's read of one Sim, its stand-up asked for on the way (sim_act NAME --stand). The stand field is the
-    try and the check in one call: sim_act prints it only when the Sim is not standing."""
-    return act_fields(python("scripts/sim_act.py", name, "--stand")[1])
+    try and the check in one call: sim_act prints it only when the Sim is not standing. clear also cancels its queue
+    (--clear) first."""
+    return act_fields(python("scripts/sim_act.py", name, *(["--clear"] if clear else []), "--stand")[1])
 
 
 def idle_and_standing(fields: dict[str, str]) -> bool:
@@ -692,8 +763,9 @@ def reset_state(name: str, tries: int = STAND_TRIES) -> dict[str, str]:
     for _ in range(tries - 1):
         if idle_and_standing(fields):
             break
-        settle(name)
-        fields = sim_state(name)
+        # Still running when the settle gives up: an interaction the cancelled one pushed on its way out (Eat's exit
+        # queues Sink+WashDishes: burnt-floor RESET-FAILED on Jennifer in 20261205-074503). Cancel the queue again.
+        fields = sim_state(name, clear=True) if busy(settle(name) or {}) else sim_state(name)
     if fields.get("stand", "").startswith("queued"):
         settle(name, moving=standing_up)
         fields = act_fields(python("scripts/sim_act.py", name)[1])
@@ -809,7 +881,7 @@ def reset_check(sims: list[str], players: dict[str, str], clients: list[str]) ->
 
 def reset(start: dict | str | None = None, clients: list[str] | None = None, note: dict | None = None,
           household: list[str] | None = None, player2: str | dict[str, str] = "",
-          players: dict[str, str] | None = None) -> str:
+          players: dict[str, str] | None = None, start_proof: dict | None = None) -> str:
     # household: the scenario's Sims (its "household"; Jennifer and Pablo by default), the ones held, fed and placed;
     # player2: the Sims later players' games are on when the scenario names them ({"2": ..., "3": ...}, or player 2's
     # Sim alone): each client's camera on its own player's Sim.
@@ -867,8 +939,14 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
 
         def place() -> None:
             # every game: each client's copy starts where the server's Sim does (clients: the endpoints a scenario watches)
+            proof_args = ["--place-proof", ",".join(start_proof["targets"])] if start_proof else []
             for endpoint in [SERVER, *(clients or [CLIENT])]:
-                log.append(python("scripts/sim_act.py", "--place-all", place_all, "--endpoint", endpoint)[1].strip())
+                reply = python("scripts/sim_act.py", "--place-all", place_all, "--endpoint", endpoint, *proof_args)[1].strip()
+                log.append(reply)
+                if start_proof is not None:
+                    rows = reset_start.placement_rows(act_fields(reply).get("placeProof", ""))
+                    placements = start_proof.setdefault("placements", {})
+                    placements[endpoint] = rows
             time.sleep(1)
 
         place()
@@ -890,17 +968,27 @@ def reset(start: dict | str | None = None, clients: list[str] | None = None, not
             if note is not None:
                 note["start"] = texts
         def clear_placed(names: list[str] | dict[str, list[float]]) -> list[str]:
+            # Busy, or idle already off its spot: a RouteAway that ran and ended inside the place's second left the
+            # server's Gunther idle 1.19 m off at the park (suite 7 conv-save-stale RESET-FAILED, 2026-12-06), and only
+            # a busy Sim was placed again. The read is the same call's, so this costs no extra call.
             found = []
             for sim_name in names:
                 entry = python("scripts/sim_act.py", sim_name, "--clear", "--stand")[1].strip()
-                if busy(act_fields(entry)) or "cleared=1" in entry:
+                fields = act_fields(entry)
+                drifted = sim_name in spots and (off_spot(fields, spots[sim_name]) or 0.0) > START_OFF_M
+                if busy(fields) or "cleared=1" in entry or drifted:
                     log.append("post-place: " + entry)
                     found.append(sim_name)
             return found
 
-        if start:
-            # Teleporting a non-active-household Sim onto another lot (e.g. Iliana to start: park) can trigger native
-            # Terrain+RouteAway; cancel and settle it before selection/camera and reset_check run.
+        # Every start, the home one included: teleporting a non-active-household Sim onto another lot (e.g. Iliana to
+        # start: park) can trigger native Terrain+RouteAway, and at home an idle Sim the first calls did not find busy
+        # is never placed again above. Suite 20261206-123506 two-hud-server-away and two-lots-apart: the server's
+        # Jennifer ended idle 1.188 m off her home spot (idle check Ok, every client agreeing), the same 1.19 m as
+        # Gunther at the park in suite 7, and the reset failed; where the reset placed her again (two-late-join, 1.23 m
+        # off) she held the spot at 0.00 m, so nothing occupies it. Cancel and settle before selection/camera and
+        # reset_check run.
+        if spots:
             post_busy = clear_placed(spots)
             if post_busy:
                 for name in post_busy:
@@ -1038,6 +1126,27 @@ def retune_restarted(restarted: list[str]) -> list[str]:
             if f"{name}=" not in reply or "error" in reply.lower():
                 problems.append(f"retune {item} after the restart: {reply.splitlines()[-1] if reply else 'no reply'}")
     return problems
+
+
+def retune_lost() -> list[str]:
+    """Set the run's --tune items again on every game that no longer has them after a scenario's reset: a player move
+    (ensure_player's rejoin) or a start file restarts a client, which comes back on the code's defaults, and the
+    scenario would then run without the tunables the run is labelled with (park-menu-parity, three-park-meet and
+    two-families-buy in 20261205-063145). One list read per tuned game. Returns a note per tunable set again."""
+    notes = []
+    values: dict[str, dict[str, str]] = {}
+    for item in RUN_TUNES:
+        side, _, pair = item.partition(":") if ":" in item.split("=", 1)[0] else ("client", "", item)
+        name, _, value = pair.partition("=")
+        for endpoint in tune_endpoints(side) or []:
+            if endpoint not in values:
+                values[endpoint] = tunable_values(endpoint)
+            if not values[endpoint] or same_value(values[endpoint].get(name), value):
+                continue
+            reply = tune(endpoint, name, value)
+            notes.append(f"{side_of(endpoint)}: {name} was {values[endpoint].get(name) or 'gone'}, set to {value}: "
+                         f"{reply.splitlines()[-1] if reply else 'no reply'}")
+    return notes
 
 
 def lost_tunes(restore: list[tuple[str, str, str, str]]) -> list[str]:
@@ -1465,7 +1574,8 @@ def note_replay(record: dict, before: dict | None) -> None:
     import replay_check
     after = replay_snapshot(True) or {}
     record["replay"] = {"before": before.get("counters"), "after": after.get("counters"),
-                        "change": replay_check.boundary_changes(before, after)}
+                        "change": replay_check.boundary_changes(before, after),
+                        "frames": replay_check.frame_changes(before, after)}
     if before.get("error") or after.get("error"):
         record["replay"]["error"] = before.get("error") or after.get("error")
     if after.get("doubles"):
@@ -1528,14 +1638,51 @@ def rose_failure(key: str, before: int | None, after: int | None) -> str | None:
     return None if after > before else f"{key} did not rise ({before} -> {after})"
 
 
+def held_failure(key: str, before: int | None, after: int | None) -> str | None:
+    """Why a held: check fails (the counter moved during the scenario), or None when it stayed. A cumulative counter
+    read as a from-boot total fails a suite whenever an earlier scenario legitimately moved it (sting-owner, suite 12:
+    client 2 read stingsPlayed:1 from Pablo's own sting_attraction in sleep-bed); held: reads the scenario's change."""
+    if before is None or after is None:
+        return f"no {key} counter {'before the steps' if before is None else 'after them'}"
+    return None if after == before else f"{key} moved ({before} -> {after})"
+
+
 def check_endpoint(side: str, endpoints: dict[str, str], watched: list[str]) -> str:
     """The bridge an assert: or rose: check reads: the server, the scenario's first watched client, or client1/client2."""
     return (SERVER if side == "server" else endpoints[watched[0]] if side == "client"
             else compare_client.resolve(side[len("client"):]))
 
 
+AGREE_S = 10.0  # agree:'s wait for the clients to show what the server has (the stream's lag)
+
+
+def reply_field(text: str, key: str) -> str | None:
+    """A probe reply's "key = value" (or key=value) field, None when the reply has none."""
+    found = re.search(rf"^\s*{re.escape(key)}\s*=\s*(.*?)\s*$", text, re.MULTILINE)
+    return found.group(1) if found else None
+
+
+def agree_check(command: str, key: str, games: dict[str, str], read: Callable[[str, str], str] | None = None,
+                limit: float = AGREE_S, pause: float = 1.0) -> tuple[str | None, dict[str, str | None]]:
+    """agree:<bridge command>:<field>: that field on every game (server first), read again each second until all agree
+    or limit runs out. Returns the failure (None when they agree) and the last values. The server is the truth: a
+    bystander the scenario never named may start a conversation with one of its Sims (conv-group-leave, run
+    20261206-011727: a park Sim chatted with Iliana 1 s after the scenario's own conversations ended, and a literal
+    'Iliana:none' failed a client that was right)."""
+    read = read or (lambda endpoint, cmd: python("scripts/bridgectl.py", "--endpoint", endpoint, *cmd.split())[1])
+    deadline = time.time() + limit
+    while True:
+        values = {game: reply_field(read(endpoint, command), key) for game, endpoint in games.items()}
+        server = next(iter(values.values()))
+        if server is not None and all(v == server for v in values.values()):
+            return None, values
+        if time.time() >= deadline:
+            return ("; ".join(f"{game} {key}={value}" for game, value in values.items()), values)
+        time.sleep(pause)
+
+
 def read_counter(check: str, endpoints: dict[str, str], watched: list[str]) -> tuple[int | None, str]:
-    """rose:<side>:<bridge command>:<counter>: the counter's value now and the reply it came from."""
+    """rose: or held:<side>:<bridge command>:<counter>: the counter's value now and the reply it came from."""
     side, _, rest = check.partition(":")[2].partition(":")
     command, _, key = rest.partition(":")
     _, text = python("scripts/bridgectl.py", "--endpoint", check_endpoint(side, endpoints, watched), *command.split())
@@ -1565,18 +1712,34 @@ def household_diffs(readings: dict[str, dict], names: list[str], pairs: list[str
     return diffs
 
 
-def households_check(rest: str, endpoints: dict[str, str], watched: list[str]) -> tuple[list[str], str]:
+HOUSEHOLDS_SETTLE_S = 15.0  # households:'s wait for a value the server just changed: one details publish and its apply
+
+
+def households_check(rest: str, endpoints: dict[str, str], watched: list[str],
+                     limit: float = HOUSEHOLDS_SETTLE_S, pause: float = 1.0) -> tuple[list[str], str]:
     """households:<household ...> [--pair A+B ...]: the named households (funds, members) and pairs (relationship) read
     on the server and each watched client (scripts/household_read.py); the differences from the server, and the
-    readings as text."""
+    readings as text.
+
+    Read again each second until they agree or limit runs out, as agree: does. Funds reach a client in the claimed
+    Sims' details, which the server probes every few seconds (AuthoritativeSession.SimDetailsProbeInterval): a check
+    that reads once right after the server's funds changed fails clients that are a publish behind
+    (two-families-late-join, run 20261206-021809: the server's Langerak 5083 -> 5209 at about 16:07:15Z, the check
+    then, the publish at 16:07:21 and client 1's apply at 16:07:24). A client that stays different fails as before."""
     import household_read
     args = _split(rest)
     pairs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--pair"]
     names = [a for i, a in enumerate(args) if a != "--pair" and (i == 0 or args[i - 1] != "--pair")]
     games = {"server": SERVER} | {f"client {c}": endpoints[c] for c in watched}
-    readings = {game: household_read.read(endpoint, names, None, pairs) for game, endpoint in games.items()}
+    deadline = time.time() + limit
+    while True:
+        readings = {game: household_read.read(endpoint, names, None, pairs) for game, endpoint in games.items()}
+        diffs = household_diffs(readings, names, pairs)
+        if not diffs or time.time() >= deadline:
+            break
+        time.sleep(pause)
     text = "\n".join(line for game, reading in readings.items() for line in household_read.summary(game, reading))
-    return household_diffs(readings, names, pairs), text
+    return diffs, text
 
 
 def sampled(run: Callable[..., dict], *args) -> dict:
@@ -1753,6 +1916,7 @@ _SIM_ACT_OPTION_ARITY: dict[str, str] = {
     "--booths": "1",
     "--repair": "1",
     "--place-all": "1",
+    "--place-proof": "1",
     "--place": "1",
     "--own-machines": "0",
     "--stand": "0",
@@ -2705,6 +2869,31 @@ def late_blocked(record: dict, blocked_late: bool) -> bool:
                                for f in record["failures"])
 
 
+def capture_reset_route_tasks(stalls: dict, folder: Path, out: Path) -> list[dict]:
+    """Read each affected native scheduler once, before the next scenario can restart the client."""
+    import presentation_status
+
+    captures = []
+    for index, (endpoint, actors) in enumerate(stalls.items(), 1):
+        capture = {"client": client_key(endpoint), "endpoint": endpoint, "actors": actors}
+        captures.append(capture)
+        path = folder / f"reset-route-tasks-{index}.json"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                raise FileExistsError(f"receipt already exists: {path.name}")
+            probe = presentation_status.prepare(route_task_portals=True)
+            native = presentation_status.capture(endpoint, probe, timeout=20, route_task_portals=True)
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(native, stream, indent=2)
+            capture["receipt"] = path.relative_to(out).as_posix()
+            if native["verdict"] != "COMPLETE":
+                capture["error"] = (native.get("error") or native["verdict"])[:400]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            capture["error"] = str(exc)
+    return captures
+
+
 def run_scenario(spec: dict, out: Path) -> dict:
     if spec.get("soak"):
         return soak_scenario(spec)
@@ -2730,6 +2919,7 @@ def run_scenario(spec: dict, out: Path) -> dict:
         clock[0] = now
 
     card55_mode = is_card55_scenario(spec)
+    folder = out / (f"{name}-sample{spec['sample']}" if spec.get("sample", 1) > 1 else name)
 
     def scrub(text: str) -> str:
         return sanitize_card55_text(text) if card55_mode else text
@@ -2750,8 +2940,12 @@ def run_scenario(spec: dict, out: Path) -> dict:
             record.update(verdict="RESET-FAILED", met=False,
                           failures=[f"reset: player {player} not on {sim}: {scrub(reason)[:160]}"])
             return record
+    watch = None if card55_mode else spec.get("watch")
+    targets = ({n: s for n, s in start_spots(spec.get("start"), household).items()
+                if n in watch.get("sims", household)} if watch else {})
+    start_proof = {"targets": targets}
     reset_log = reset(spec.get("start"), list(endpoints.values()), note=record, household=household,
-                      player2=spec_players(spec), players=players)
+                      player2=spec_players(spec), players=players, start_proof=start_proof if targets else None)
     if card55_mode and record.get("start"):
         record["start"] = [scrub(s) for s in record["start"]]
     record["log"].append("## reset\n" + scrub(reset_log))
@@ -2761,7 +2955,17 @@ def run_scenario(spec: dict, out: Path) -> dict:
             note = scrub(post_paused)
             record["paused"] = f"{record['paused']}; {note}" if record.get("paused") else note
             record["log"].append("## speed (post-reset)\n" + note)
+    retuned = retune_lost()
+    if retuned:
+        record["log"].append("## retune after the reset\n" + scrub("\n".join(retuned)))
     problems, gate = reset_check(household, players, list(endpoints.values()))
+    attachment_stalls = {}
+    if targets and not problems:
+        start_problems, observations = reset_start.wait_for_start(
+            targets, start_proof.get("placements", {}), [SERVER, *endpoints.values()],
+            probe_reply=checked_probe_reply, limit=SETTLE_S, attachment_stalls=attachment_stalls)
+        problems.extend(start_problems)
+        gate.extend(observations)
     record["log"].append("## reset check\n" + scrub("\n".join(gate)))
     if uses_notices(spec):
         _, text = quick_step("notices:mark")  # notice:/nonotice: read only what this scenario showed
@@ -2770,6 +2974,8 @@ def run_scenario(spec: dict, out: Path) -> dict:
     if problems:
         # the reset's own failure, and nothing about the code under test: the scenario never started
         record.update(verdict="RESET-FAILED", met=False, failures=[scrub(p) for p in problems])
+        if attachment_stalls:
+            record["resetRouteTasks"] = capture_reset_route_tasks(attachment_stalls, folder, out)
         return record
     replay_before = replay_snapshot(False)  # after the reset: its repairs are not the scenario's
     if replay_before and ("error" in replay_before or any(
@@ -2783,7 +2989,8 @@ def run_scenario(spec: dict, out: Path) -> dict:
             mark_crashed(record, problem, over="cut short")
             return record
     # rose: captures pre-premise baseline before steps run; invalidate-only premise keeps it, while probe-internal repair refreshes it.
-    rose_before = {c: read_counter(c, endpoints, watched)[0] for c in spec.get("after", []) if c.startswith("rose:")}
+    rose_before = {c: read_counter(c, endpoints, watched)[0] for c in spec.get("after", [])
+                   if c.startswith("rose:") or c.startswith("held:")}
 
     def watch_args(client: str, during: bool) -> list[str]:
         args = ["scripts/motion_watch.py", *watch.get("sims", household), "--seconds", str(watch.get("seconds", 20))]
@@ -2802,7 +3009,6 @@ def run_scenario(spec: dict, out: Path) -> dict:
         if stop_file.exists():
             stop_file.unlink()
 
-    watch = None if card55_mode else spec.get("watch")
     card55_scope = spec.get("_card55_scope")
     offline_state = spec.get("_offline_state")
     watch_results: dict[str, dict] = {c: {} for c in watched}
@@ -2869,6 +3075,14 @@ def run_scenario(spec: dict, out: Path) -> dict:
                 why = next((ln.strip() for ln in text.splitlines() if "candidates:" in ln or "NOT running" in ln or "err" in ln), f"exit {code}")
                 blocked = f"step {step_label}: {scrub(why)[:160]}"
                 break
+        elif kind == "idle":
+            # idle:<Sim>[,<Sim>...][:<seconds>]: the Sims' interactions are over before what follows (the compare).
+            # Still busy at the deadline: BLOCKED, since the checks after it would read a Sim mid-interaction.
+            text, late = idle_step(rest)
+            record["log"].append(f"## step {step_label}\n{scrub(text)}")
+            if late:
+                blocked = f"step {step_label}: {scrub(late)[:200]}"
+                break
         elif kind == "camera":
             # camera:<games>:<Sim or x,z>[:<distance>]: point those games' cameras (server, 1, 2, or all) there. A Sim
             # out of a game's view walks differently there, so this sets the view a scenario tests; the reset puts
@@ -2880,6 +3094,14 @@ def run_scenario(spec: dict, out: Path) -> dict:
             failed = [line for line in lines if "focused" not in line]
             if failed:
                 blocked = f"step {step_label}: {scrub(failed[0])[:160]}"
+                break
+        elif kind == "paired-pick":
+            import client_pick
+            target_type, interaction, near = rest.split(":")
+            code, text = client_pick.pick_pair(list(endpoints.values()), target_type, interaction, near, probe_reply)
+            record["log"].append(f"## step {step_label}\n{scrub(text)}")
+            if code:
+                blocked = f"step {step_label}: {scrub(text.splitlines()[-1])}"
                 break
         elif kind == "cpick":
             # A player's pick, made the way a click makes it. A probe that finds no target or no matching interaction
@@ -3060,6 +3282,24 @@ def run_scenario(spec: dict, out: Path) -> dict:
                                  + (f"\n{scrub(_tail(text))}" if after is None else ""))
             if why:
                 record["failures"].append(f"rose {scrub(rest.split(':', 1)[0])}: {scrub(why)}")
+        elif kind == "held":
+            # held:<server|client|clientN>:<bridge command>:<counter>: the counter reads the same as after the reset or
+            # last successful premise (the baseline rose: uses): nothing this scenario did moved it.
+            key = check.rsplit(":", 1)[1]
+            after, text = read_counter(check, endpoints, watched)
+            why = held_failure(key, rose_before.get(check), after)
+            record["log"].append(f"## after {check_label}\n{scrub(key)}: {rose_before.get(check)} -> {after}"
+                                 + (f"\n{scrub(_tail(text))}" if after is None else ""))
+            if why:
+                record["failures"].append(f"held {scrub(rest.split(':', 1)[0])}: {scrub(why)}")
+        elif kind == "agree":
+            # agree:<bridge command>:<field>: the field reads the same on the server and every watched client
+            command, _, key = rest.rpartition(":")
+            games = {"server": SERVER} | {compare_client.name(endpoints[c]): endpoints[c] for c in watched}
+            why, values = agree_check(command, key, games)
+            record["log"].append(f"## after {check_label}\n" + scrub("\n".join(f"{g}: {v}" for g, v in values.items())))
+            if why:
+                record["failures"].append(scrub(f"agree {command}: {why}")[:300])
         elif kind == "households":
             # households:<household ...> [--pair A+B]: fails where a watched client's funds or relationship differ from
             # the server's (scripts/household_read.py)
@@ -3108,7 +3348,6 @@ def run_scenario(spec: dict, out: Path) -> dict:
     if multi:
         record["clients"] = client_verdicts(record, watched)
     # evidence next to the report
-    folder = out / (f"{name}-sample{spec['sample']}" if spec.get("sample", 1) > 1 else name)  # a --repeat sample's own
     folder.mkdir(parents=True, exist_ok=True)
     kept = []
     for image in record["images"]:
@@ -3224,6 +3463,8 @@ def report(out: Path, records: list[dict]) -> str:
         if r.get("replay"):
             body += ["Replay counters over the scenario: " + ("; ".join(f"{label} {text}" for label, text in r["replay"]["change"].items())
                                                              or "not read: " + str(r["replay"].get("error"))), ""]
+            if r["replay"].get("frames"):
+                body += ["Frame time over the scenario: " + "; ".join(f"{label} {text}" for label, text in r["replay"]["frames"].items()), ""]
         if r.get("doubles"):
             body += ["Two live drivers of one machine after it (report only; an after entry `drivers` fails on it): "
                      + "; ".join(r["doubles"]), ""]
@@ -3233,6 +3474,12 @@ def report(out: Path, records: list[dict]) -> str:
             body += ["Before the reset (report only): " + r["paused"], ""]
         if r.get("start"):
             body += ["Off its start after the reset (report only): " + "; ".join(r["start"]), ""]
+        for capture in r.get("resetRouteTasks", []):
+            sims = ", ".join(actor["name"] for actor in capture["actors"])
+            label = f"Client {capture['client']} route tasks for {sims}"
+            if "receipt" in capture:
+                label = f"[{label}]({capture['receipt']})"
+            body += [label + (f" — {capture['error']}" if "error" in capture else ""), ""]
         if r.get("load"):
             import machine_load
             body += ["Machine load over it (report only, scripts/machine_load.py): " + machine_load.text(r["load"]), ""]
@@ -4768,8 +5015,7 @@ def arms_table(names: list[str], fields: list[str], as_json: bool = False) -> in
     outside the run (boot, setup, after hook, gap), the verdict tally, where it died; with --field (exact names or
     fnmatch patterns), each field's change from the arm's start status reading to its last, per game (S server, C
     client; a value that is not a number shows as is). --json prints the same rows as JSON lines, with the --after
-    hook's NAME=N values (hook), for a script to read instead of parsing the text or arms.jsonl itself
-    (arms_values.py does, to compare two arms on any of them)."""
+    hook's NAME=N values (hook), for a script to read instead of parsing the text or arms.jsonl itself."""
     import arms_lib
     import fnmatch
 
@@ -6688,7 +6934,9 @@ def main(argv: list[str] | None = None) -> int:
                         "history and explain) with its own evidence folder (NAME-samplek); a name given twice is refused")
     r.add_argument("--boot", action="store_true", help="boot the stack first (quick_loop run --boot)")
     r.add_argument("--mod", action="store_true", help="with --boot: build and install the mod first")
-    r.add_argument("--no-fork-ok", action="store_true", help="with --boot: boot although no gameplay fork is installed (quick_loop refuses otherwise)")
+    r.add_argument("--no-fork-ok", action="store_true",
+                   help="boot and relaunch although no gameplay fork is installed (quick_loop and stackctl refuse otherwise): "
+                        "every child of the run, the rejoins and recovery boots too")
     r.add_argument("--bridge-trace", action="store_true", help="record bridge frames on this suite's boots and client rejoins")
     r.add_argument("--clients", type=int, choices=(1, 2, 3), default=None,
                    help="with --boot: 2 boots player 2's game too, 3 player 3's as well (quick_loop run --clients); "
@@ -7043,6 +7291,11 @@ def run_suite(a: argparse.Namespace) -> int:
         raise SystemExit("--server-env needs --boot (it is the server controller's environment at launch)")
     if a.clients and not a.boot:
         raise SystemExit("--clients needs --boot (it is how many client games the boot starts)")
+    if a.no_fork_ok:
+        # The choice is the run's, not only its first boot's: the census guard (fork_census.guard) runs in every
+        # stackctl launch, and suite 9 (20261206-054136, no fork) lost client 1 at copy-flip-resend's warm rejoin
+        # when its relaunch was refused there; 46 scenarios BLOCKED. Every child inherits this.
+        os.environ["SIMSONLINE_NO_FORK_OK"] = "1"
     specs = repeat_specs([soak_spec(a.soak, a.speed, a.soak_sims)] if a.soak else load(a.names), a.repeat)
     global RUN_CLIENTS
     RUN_CLIENTS = [c.strip() for c in a.watch_clients.split(",") if c.strip()] or None

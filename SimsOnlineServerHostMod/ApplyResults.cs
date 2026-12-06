@@ -99,9 +99,7 @@ namespace SimsOnlineServerHost
         public const string Posture = "posture";           // the copy's posture owns its place for now
         public const string MirrorSettle = "mirror-settle"; // the position mirror applies it once both are at rest
         public const string Playout = "playout";           // the playout buffer releases it with its carrier
-        // Lane C (the walk kinds and Rn).
-        public const string Turn = "turn";                 // the copy's own turn to the server's facing is under way
-        public const string StopSnap = "stop-snap";        // a stopped walk's end snap waits (walk.stop-snap-defer)
+        // Lane C (the walk kinds).
         public const string NoWalk = "no-walk";            // an end line for a copy that has no walk of its own to end
         public const string Receipt = "receipt";           // a boundary route receipt the receipt store refused
         public const string RouteTask = "route-task";      // the copy's walk task could not be registered
@@ -116,7 +114,7 @@ namespace SimsOnlineServerHost
         public const string Pending = "pending";           // received, not answered yet (a newer line after a retired one)
     }
 
-    // One entity's watermarks on one channel (a channel is one latest-wins stream kind: Pz, Rn).
+    // One entity's watermarks on one channel (a channel is one latest-wins stream kind: Pz).
     internal struct ApplyWatermark
     {
         public bool Known;
@@ -144,7 +142,7 @@ namespace SimsOnlineServerHost
     //     superseded, so Applied = max. A channel whose lines are obligations (attachments) does not fit this rule and
     //     is not tracked here.
     //   - A stamp of 0 or less (the late-join history, seq 0) is counted but moves no watermark.
-    //   - Only latest-wins channels have watermarks (Tracks: Pz, Rn). The walk kinds (Rt, Rs, Rte, Rx) are obligations,
+    //   - Only latest-wins channels have watermarks (Tracks: Pz). The walk kinds (Rt, Rs, Rte, Rx) are obligations,
     //     one start and one end per walk, so a later line does not supersede an earlier one: they are counted by outcome
     //     and why, and move no watermark, until a later piece gives them their own rule.
     //   - Piece 5: a Rejected line can never apply, so it moves a Retired watermark (the max of the stamps it saw) and
@@ -228,7 +226,7 @@ namespace SimsOnlineServerHost
         // The latest-wins channels: a newer line of the same entity supersedes every older one.
         internal static bool Tracks(string channel)
         {
-            return channel == "Pz" || channel == "Rn";
+            return channel == "Pz";
         }
 
         // A line reached the drain: the received watermark only.
@@ -625,8 +623,7 @@ namespace SimsOnlineServerHost
                 || (object)why == (object)ApplyWhy.Attachment || (object)why == (object)ApplyWhy.Posture
                 || (object)why == (object)ApplyWhy.Playout || (object)why == (object)ApplyWhy.Unbound
                 || (object)why == (object)ApplyWhy.NotASim || (object)why == (object)ApplyWhy.Malformed
-                || (object)why == (object)ApplyWhy.NoResult || (object)why == (object)ApplyWhy.Turn
-                || (object)why == (object)ApplyWhy.StopSnap || (object)why == (object)ApplyWhy.NoWalk
+                || (object)why == (object)ApplyWhy.NoResult || (object)why == (object)ApplyWhy.NoWalk
                 || (object)why == (object)ApplyWhy.Receipt || (object)why == (object)ApplyWhy.RouteTask
                 || (object)why == (object)ApplyWhy.Absent || (object)why == (object)ApplyWhy.Lost
                 || (object)why == (object)ApplyWhy.Parented || (object)why == (object)ApplyWhy.AttachmentRun

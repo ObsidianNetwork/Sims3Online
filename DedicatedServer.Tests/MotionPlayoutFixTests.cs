@@ -6,28 +6,82 @@ namespace SimsOnline.DedicatedServer.Tests;
 
 internal static partial class Program
 {
-    [Test("MotionPlayoutFix.WalkEndSnapSkipsSmallSlotAndPostureTransitions")]
-    private static void MotionPlayoutFixWalkEndSnapSkipsSmallSlotAndPostureTransitions()
+    [Test("MotionPlayoutFix.DoorLegVerdictNamesTheCandidate")]
+    private static void MotionPlayoutFixDoorLegVerdictNamesTheCandidate()
     {
-        // Exact two-chairs smoke jump signature: 0.20 m walk-end snap into a chair routing slot.
-        Assert(WalkTrack.ShouldSkipWalkEndSnap(0.20f, 0.10f, 0.25f, 1.0f, true, false, false, false, true, true),
-            "Sub-deadband (0.20 m <= 0.25 m) slot walk-end snap must be skipped.");
-        Assert(!WalkTrack.ShouldSkipWalkEndSnap(0.20f, 0.10f, 0.25f, 1.0f, false, false, false, false, true, true),
-            "Standing non-slot walk outside snap distance (0.10 m) still snaps.");
-        Assert(!WalkTrack.ShouldSkipWalkEndSnap(0.30f, 0.10f, 0.25f, 1.0f, true, false, false, false, true, true),
-            "Large drift (> 0.25 m deadband) on a standing slot walk still snaps.");
+        // The door lane 1133.61,988.66 -> 1134.79,987.83 (suite 10 carry-paper's door, roughly).
+        float len = WalkTrack.Distance(1133.61f, 988.66f, 1134.79f, 987.83f);
+        Assert(Math.Abs(WalkTrack.SegmentProgress(1134.79f, 987.83f, 1133.61f, 988.66f, 1134.79f, 987.83f) - len) < 0.001f,
+            "the lane's end is the whole lane along");
+        Assert(WalkTrack.SegmentProgress(1132.0f, 990.0f, 1133.61f, 988.66f, 1134.79f, 987.83f) == 0f, "before the lane clamps to 0");
+        Assert(WalkTrack.SegmentOffset(1133.61f, 988.66f, 1133.61f, 988.66f, 1134.79f, 987.83f) < 0.001f, "on the lane is 0 off");
+        Assert(Math.Abs(WalkTrack.SegmentOffset(0f, 1f, 0f, 0f, 2f, 0f) - 1f) < 0.001f, "1 m beside the lane is 1 m off");
+        Assert(WalkTrack.DoorLegVerdict(1.2f, false, 0.1f).StartsWith("follower walked"), "a follower that moved rules out 1 and 2");
+        Assert(WalkTrack.DoorLegVerdict(0.0f, true, 0.1f).StartsWith("candidate 2"), "a still follower that waited is 2");
+        Assert(WalkTrack.DoorLegVerdict(0.0f, false, 0.6f).StartsWith("candidate 3"), "a still follower, the copy off the lane, is 3");
+        Assert(WalkTrack.DoorLegVerdict(0.0f, false, 0.1f).StartsWith("candidate 1"), "a still follower, no wait, on the lane, is 1");
+        Assert(WalkTrack.IsDoorWaitEvent(13) && WalkTrack.IsDoorWaitEvent(18) && !WalkTrack.IsDoorWaitEvent(4) && !WalkTrack.IsDoorWaitEvent(14),
+            "approach and obstruction are waits; travelling and completing are not");
+    }
 
-        // Chair/posture transition guards must suppress walk-end snaps even beyond 0.25 m.
-        Assert(WalkTrack.ShouldSkipWalkEndSnap(0.50f, 0.10f, 0.25f, 1.0f, false, true, false, false, true, true),
-            "On-object offset within postureSnapDistance skips walk-end snap.");
-        Assert(WalkTrack.ShouldSkipWalkEndSnap(0.50f, 0.10f, 0.25f, 1.0f, false, false, true, false, true, true),
-            "Active postureClip skips walk-end snap.");
-        Assert(WalkTrack.ShouldSkipWalkEndSnap(0.50f, 0.10f, 0.25f, 1.0f, false, false, false, true, false, true),
-            "Non-standing server recently postured skips walk-end snap.");
-        Assert(WalkTrack.ShouldSkipWalkEndSnap(0.50f, 0.10f, 0.25f, 1.0f, false, false, false, false, true, false),
-            "Non-standing copy within postureSnapDistance skips walk-end snap.");
-        Assert(WalkTrack.ShouldSkipWalkEndSnap(float.NaN, 0.10f, 0.25f, 1.0f, false, false, false, false, true, true),
-            "Non-finite distance skips walk-end snap.");
+    [Test("MotionPlayoutFix.WalkWindowYieldsToTheStreamClip")]
+    private static void MotionPlayoutFixWalkWindowYieldsToTheStreamClip()
+    {
+        // Suite 10 two-families-home: the sit clip turned Jennifer 155-158 deg 0.1 s after it started while the window
+        // held the record's 155.0 deg, reversing the turn 4 times in 1 s.
+        Assert(WalkTrack.RecordYieldsToClip(100.0, 3000.0), "a clip 0.1 s ago owns the copy");
+        Assert(!WalkTrack.RecordYieldsToClip(3000.0, 3000.0), "past the anim hold the window plays out");
+        Assert(!WalkTrack.RecordYieldsToClip((DateTime.UtcNow - DateTime.MinValue).TotalMilliseconds, 3000.0),
+            "a copy the stream never animated keeps its window");
+    }
+
+    [Test("MotionPlayoutFix.StandingFacingYieldsToTheStreamClip")]
+    private static void MotionPlayoutFixStandingFacingYieldsToTheStreamClip()
+    {
+        // Suite 12 phone-seated: the standing facing held the walk's end facing over the replayed sit for 1 s. Both of the
+        // record's writers on a copy that is not walking go through the one rule.
+        string walks = System.IO.File.ReadAllText(System.IO.Path.Combine(SolutionRoot(), "SimsOnlineServerHostMod", "Presentation", "Walks.cs"));
+        int stand = walks.IndexOf("private static void StandStep(", StringComparison.Ordinal);
+        int window = walks.IndexOf("CloseWindow(id, entry, \"stream animating\")", StringComparison.Ordinal);
+        Assert(stand > 0 && window > 0, "StandStep and the window's yield are where they were");
+        int setForward = walks.IndexOf("sim.SetForward(", stand, StringComparison.Ordinal);
+        int yields = walks.IndexOf("WalkTrack.RecordYieldsToClip(", stand, StringComparison.Ordinal);
+        Assert(yields > stand && yields < setForward, "StandStep asks RecordYieldsToClip before it sets a facing");
+        Assert(walks.LastIndexOf("WalkTrack.RecordYieldsToClip(", window, StringComparison.Ordinal) > 0, "the window asks the same rule");
+    }
+
+    [Test("MotionPlayoutFix.ADoorLegClosesTheWindow")]
+    private static void MotionPlayoutFixADoorLegClosesTheWindow()
+    {
+        // Option 1 of docs/design/copy-walk-door-handoff.md: a door leg is a portal leg like a stair leg.
+        Assert(WalkTrack.NativePortalLeg(false, false, false, true), "a leg starting with a portal path is a portal leg");
+        Assert(WalkTrack.NativePortalLeg(false, false, true, false), "a stair leg still is");
+        Assert(!WalkTrack.NativePortalLeg(false, false, false, false), "a walking leg is not");
+        WalkTrackBuffer buffer = new WalkTrackBuffer();
+        WalkTrackStep step = WalkTrack.Decide(true, false, WalkTrack.NativePortalLeg(false, false, false, true), buffer, 1000L,
+            0f, 1f, 1f, false, 0f, 0f, WalkTrack.DefaultMaxStep, WalkTrack.DefaultMaxGap);
+        Assert(step.Action == WalkTrackAction.Skip, "the tracker leaves a door leg to the copy's own traversal");
+    }
+
+    [Test("MotionPlayoutFix.ServerCutEndsTheCopyWalk")]
+    private static void MotionPlayoutFixServerCutEndsTheCopyWalk()
+    {
+        // Suite 10 two-park-meet: Rx ... inactive at 20:13:43.220 (a stairs walk cut at the top) left the copy walking.
+        Assert(WalkTrack.ServerCutEndsCopyWalk("inactive", true, false), "a cut walk's end stops the copy's walk");
+        Assert(!WalkTrack.ServerCutEndsCopyWalk("arrived", true, false), "an arrived walk is finished by the walk track");
+        Assert(!WalkTrack.ServerCutEndsCopyWalk("stop", true, false), "a server Stop is replayed at the same point (Rh)");
+        Assert(!WalkTrack.ServerCutEndsCopyWalk("inactive", false, false), "a copy that is not walking has nothing to stop");
+        Assert(!WalkTrack.ServerCutEndsCopyWalk("inactive", true, true), "a stop already asked for is not asked again");
+    }
+
+    [Test("MotionPlayoutFix.OtherPlacementIsAJumpPastTheStepCeiling")]
+    private static void MotionPlayoutFixOtherPlacementIsAJumpPastTheStepCeiling()
+    {
+        // Suite 10 carry-paper: 1.40 m back to the door's entry between two tracker updates.
+        Assert(WalkTrack.IsOtherPlacement(true, 1.40f), "a 1.4 m move between updates is another writer's");
+        Assert(!WalkTrack.IsOtherPlacement(true, WalkTrack.StepCeiling), "a step at the ceiling is the tracker's own reach");
+        Assert(!WalkTrack.IsOtherPlacement(true, 0.05f), "a route's ordinary step is drift, not a placement");
+        Assert(!WalkTrack.IsOtherPlacement(false, 1.40f), "a copy that is not routing is placed by others by design");
     }
 
     [Test("MotionPlayoutFix.ReconcileAndSettleSkipPostureAndDeadbandMoves")]

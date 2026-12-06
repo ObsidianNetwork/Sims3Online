@@ -34,20 +34,19 @@ namespace SimsOnline.Presentation
             PresentationModules.Register("Vh", new PresentationLineHandler(Vehicles.Replay));
             PresentationModules.Register("Vs", new PresentationLineHandler(Vehicles.Replay));
             PresentationModules.Register("Ve", new PresentationLineHandler(Vehicles.Replay));
-            // Pz, Rn and the walk kinds Rt, Rs, Rte and Rx answer with a truthful result (sync-rework piece 3) through the
+            // Pz and the walk kinds Rt, Rs, Rte and Rx answer with a truthful result (sync-rework piece 3) through the
             // shell's RegisterResult; a shell from before piece 3 has neither it nor ApplyResult, so it gets the bool path
             // (true only when the line applied).
             if (!RegisterResultHandlers())
             {
                 PresentationModules.Register("Pz", new PresentationLineHandler(ClaimStreamPosition));
-                PresentationModules.Register("Rn", new PresentationLineHandler(ClaimRouteTurn));
                 PresentationModules.Register("Rt", new PresentationLineHandler(ClaimRoute));
                 PresentationModules.Register("Rs", new PresentationLineHandler(ClaimRoute));
                 PresentationModules.Register("Rte", new PresentationLineHandler(ClaimRouteEnd));
                 PresentationModules.Register("Rx", new PresentationLineHandler(ClaimRouteEnd));
             }
 
-            // Lane B: the position mirror reports a deferred Pz or Rn line that has landed. A shell without AppliedLater
+            // Lane B: the position mirror reports a deferred Pz line that has landed. A shell without AppliedLater
             // (before lane B, or before piece 3) leaves the sink unbound, and the mirror's reports are no-ops.
             BindAppliedLater();
 
@@ -86,12 +85,9 @@ namespace SimsOnline.Presentation
 
         private static bool ReplayVp(string[] f)
         {
-            if (f != null && f.Length > 2 && f[2] == "rt")
-            {
-                return Walks.ReplayRoutePoint(f);
-            }
-
-            return Vehicles.Replay(f);
+            // Vp|rt is a route point of a planned walk. A vehicle's polled pose (Vp|<vehicle>) is no longer sent: its
+            // transform comes as Ob SetTransform:m, which the shell's object playout plays.
+            return f != null && f.Length > 2 && f[2] == "rt" && Walks.ReplayRoutePoint(f);
         }
 
         private static void Tick()
@@ -153,11 +149,6 @@ namespace SimsOnline.Presentation
             return LegacyApply.Claim(Walks.ApplyStreamPosition(f));
         }
 
-        private static bool ClaimRouteTurn(string[] f)
-        {
-            return LegacyApply.Claim(Walks.ApplyRouteTurn(f));
-        }
-
         private static bool ClaimRoute(string[] f)
         {
             return LegacyApply.Claim(Walks.ApplyRoute(f));
@@ -211,7 +202,6 @@ namespace SimsOnline.Presentation
             internal static void Register()
             {
                 PresentationModules.RegisterResult("Pz", new PresentationApplyHandler(StreamPosition));
-                PresentationModules.RegisterResult("Rn", new PresentationApplyHandler(RouteTurn));
                 PresentationModules.RegisterResult("Rt", new PresentationApplyHandler(Route));
                 PresentationModules.RegisterResult("Rs", new PresentationApplyHandler(Route));
                 PresentationModules.RegisterResult("Rte", new PresentationApplyHandler(RouteEnd));
@@ -221,11 +211,6 @@ namespace SimsOnline.Presentation
             private static ApplyResult StreamPosition(string[] f)
             {
                 return ShellApply.ToResult(Walks.ApplyStreamPosition(f));
-            }
-
-            private static ApplyResult RouteTurn(string[] f)
-            {
-                return ShellApply.ToResult(Walks.ApplyRouteTurn(f));
             }
 
             private static ApplyResult Route(string[] f)

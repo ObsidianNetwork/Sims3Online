@@ -1,3 +1,4 @@
+using SimsOnlineServerHost;
 using SimsOnline.DedicatedServer.Mirroring;
 
 namespace SimsOnline.DedicatedServer.Tests;
@@ -49,8 +50,9 @@ internal static partial class Program
             "Carrying, standing idle, and posture/social layers are recognized as ownedLayer.");
 
         string finishedBody = sacs.Substring(fnStart, Math.Min(1800, sacs.Length - fnStart));
-        Assert(finishedBody.Contains("if (ownedLayer)", StringComparison.Ordinal)
-            && finishedBody.Contains("return false;", StringComparison.Ordinal),
+        Assert(finishedBody.Contains("DriverLiveness.Finished(", StringComparison.Ordinal),
+            "FinishedForHistory asks the one liveness rule.");
+        Assert(!DriverLiveness.Finished(true, 1, false, true) && !DriverLiveness.Finished(true, 1, true, true),
             "Active carrying, idle, and social layers survive even when HasNoPendingWork == 1.");
         Assert(!finishedBody.Contains("DateTime", StringComparison.Ordinal)
             && !finishedBody.Contains("Stopwatch", StringComparison.Ordinal)
@@ -63,22 +65,16 @@ internal static partial class Program
     {
         string sacs = File.ReadAllText(Path.Combine(SolutionRoot(), "SimsOnlineServerHostMod", "SacsRecorder.cs"));
         Assert(sacs.Contains("public bool Exited;", StringComparison.Ordinal)
-            && sacs.Contains("public bool PendingExit;", StringComparison.Ordinal)
             && sacs.Contains("public bool HasActiveState;", StringComparison.Ordinal),
             "Driver tracks completed machine state separately from sDrivers lifetime.");
-        Assert(sacs.Contains("AddExitState(map, \"exit\");", StringComparison.Ordinal)
-            && sacs.Contains("AddExitState(map, \"exit_shower\");", StringComparison.Ordinal)
-            && sacs.Contains("AddExitState(map, \"exit_phone\");", StringComparison.Ordinal)
-            && sacs.Contains("AddExitState(map, \"exit_sitting\");", StringComparison.Ordinal),
-            "Exit states cover generic exit plus phone/shower/sitting exit states.");
 
-        int fnStart = sacs.IndexOf("private static bool FinishedForHistory(uint handle)", StringComparison.Ordinal);
-        int fnEnd = sacs.IndexOf("internal static List<string> ActorMachines", fnStart, StringComparison.Ordinal);
-        string finishedBody = sacs.Substring(fnStart, fnEnd - fnStart);
-        Assert(finishedBody.Contains("!inner.IsEventQueueValid(handle)", StringComparison.Ordinal)
-            && finishedBody.Contains("if (driver.Exited && !ownedLayer)", StringComparison.Ordinal)
-            && finishedBody.Contains("if (driver.PendingExit && !owned)", StringComparison.Ordinal),
-            "Delayed-release machines with invalid queues, completed exits, or unowned pending exits are excluded immediately before ReleaseDriver.");
+        // Leak C: completion is the engine's (an invalid queue, or nothing pending and not owned), whatever the state's
+        // name; a delayed-release shower or phone machine is excluded before ReleaseDriver.
+        Assert(DriverLiveness.Finished(false, -1, true, true), "an invalid queue is finished");
+        Assert(DriverLiveness.Finished(true, 1, false, false), "nothing pending, not owned, no layer: finished");
+        Assert(!DriverLiveness.Finished(true, 0, false, false), "work pending: not finished");
+        Assert(!DriverLiveness.Finished(true, -1, false, false), "no native answer: only the queue decides");
+        Assert(!DriverLiveness.Finished(true, 1, true, false), "still in a posture chain: not finished");
 
         // Continue / non-exit transitions reactivate pooled drivers cleanly.
         int contStart = sacs.IndexOf("public void Continue(uint driverHandle, uint actorHash)", StringComparison.Ordinal);

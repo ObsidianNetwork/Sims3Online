@@ -73,26 +73,6 @@ namespace SimsOnlineServerHost
                 || x <= OutOfWorldCoordFloor || y <= OutOfWorldCoordFloor || z <= OutOfWorldCoordFloor;
         }
 
-        public static bool TryParseVehiclePose(string[] f, out ulong vehicleId, out long tick,
-            out float x, out float y, out float z, out float fx, out float fz)
-        {
-            vehicleId = 0uL;
-            tick = 0L;
-            x = 0f;
-            y = 0f;
-            z = 0f;
-            fx = 0f;
-            fz = 0f;
-            if (f == null || f.Length != 9 || f[1] != "Vp" || f[2] == "rt")
-            {
-                return false;
-            }
-
-            return U(f[2], out vehicleId) && vehicleId != 0uL && L(f[3], out tick)
-                && F(f[4], out x) && F(f[5], out y) && F(f[6], out z)
-                && F(f[7], out fx) && F(f[8], out fz);
-        }
-
         public static bool NormalizeHeading(float fx, float fz, out float nfx, out float nfz)
         {
             nfx = 0f;
@@ -239,18 +219,6 @@ namespace SimsOnlineServerHost
             return cos < (double)minCos;
         }
 
-        public static bool ShouldApplyTurnOnlyFallback(
-            bool turnOnly,
-            bool holdsVehicle,
-            bool serverOnObject,
-            float curFx, float curFz,
-            float targetFx, float targetFz,
-            float minCos)
-        {
-            return turnOnly && !holdsVehicle && !serverOnObject
-                && NeedsFacingCorrection(curFx, curFz, targetFx, targetFz, minCos);
-        }
-
         public IEnumerable<Rider> Riders { get { return mRiders.Values; } }
         public IEnumerable<KeyValuePair<ulong, Pose>> Poses { get { return mPoses; } }
 
@@ -337,7 +305,6 @@ namespace SimsOnlineServerHost
         }
 
         // seq|Vh|sim|vehicle|seat|enter/ride/release|tick
-        // seq|Vp|vehicle|tick|x|y|z|fx|fz
         // seq|Vs|vehicle|startMs|goalX|goalY|goalZ|waypoints|route
         // seq|Ve|vehicle|tick|x|y|z|route
         public bool Apply(string[] f)
@@ -382,22 +349,6 @@ namespace SimsOnlineServerHost
                 return true;
             }
 
-            if (f[1] == "Vp")
-            {
-                Pose pose = new Pose();
-                Pose old;
-                if (f.Length != 9 || !L(f[3], out pose.Tick)
-                    || !F(f[4], out pose.X) || !F(f[5], out pose.Y) || !F(f[6], out pose.Z)
-                    || !F(f[7], out pose.ForwardX) || !F(f[8], out pose.ForwardZ)
-                    || (mPoses.TryGetValue(id, out old) && pose.Tick <= old.Tick))
-                {
-                    return false;
-                }
-
-                mPoses[id] = pose;
-                return true;
-            }
-
             if (f[1] == "Vs" || f[1] == "Ve")
             {
                 ulong route;
@@ -429,12 +380,8 @@ namespace SimsOnlineServerHost
                 bool hasPrevious = mPoses.TryGetValue(id, out previous);
                 if (!hasPrevious || end.Tick >= previous.Tick)
                 {
-                    if (hasPrevious)
-                    {
-                        end.ForwardX = previous.ForwardX;
-                        end.ForwardZ = previous.ForwardZ;
-                    }
-
+                    // Ve carries a position only. The end pose takes no heading from an earlier pose: the playout
+                    // has already shown the vehicle's own last transform, and an older heading would turn it back.
                     mPoses[id] = end;
                 }
 

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -31,9 +32,8 @@ public static class LastGoodSave
 
     /// <summary>
     /// Why these files are not a whole TS3 save, or null when they are: an .nhd is present, and every DBPF file is
-    /// complete. A DBPF 2.0 file ends with its index (save-load-pipeline.md, "Package record layout"): index start
-    /// (u32 @0x40) plus index size (u32 @0x2C) is the file's length, and the size is 4 + 32 × the record count (u32
-    /// @0x24). A copy cut short fails that; a file not yet copied is missing from the set.
+    /// complete (<see cref="DbpfProblem"/>). A copy cut short fails that; a file not yet copied is missing from the
+    /// set.
     /// </summary>
     public static string? Problem(IReadOnlyList<WorldSaveFile> files)
     {
@@ -64,7 +64,14 @@ public static class LastGoodSave
         return null;
     }
 
-    /// <summary>Null when <paramref name="data"/> is not a DBPF file or is a complete one; otherwise what is wrong.</summary>
+    /// <summary>
+    /// Null when <paramref name="data"/> is not a DBPF file or is a complete one; otherwise what is wrong. A DBPF 2.0
+    /// file is complete when its index (start u32 @0x40, size u32 @0x2C, record count u32 @0x24) and every record the
+    /// index names lie inside the file (save-load-pipeline.md, "Package record layout"). A file the game wrote new
+    /// ends with its index. A file the game wrote over an earlier one does not have to: TravelDB.package after a few
+    /// checkpoints had its index at 445,595 and 36 of its 53 records after it, the last one ending on the file's last
+    /// byte (run 20261205-074503). The old rule, "the index ends the file", called that save not whole.
+    /// </summary>
     public static string? DbpfProblem(ReadOnlySpan<byte> data)
     {
         if (data.Length < 4 || !data[..4].SequenceEqual("DBPF"u8))
@@ -80,14 +87,36 @@ public static class LastGoodSave
         uint count = BinaryPrimitives.ReadUInt32LittleEndian(data[0x24..]);
         uint indexSize = BinaryPrimitives.ReadUInt32LittleEndian(data[0x2C..]);
         uint indexStart = BinaryPrimitives.ReadUInt32LittleEndian(data[0x40..]);
-        if ((long)indexStart + indexSize != data.Length)
+        long indexEnd = (long)indexStart + indexSize;
+        if (indexEnd > data.Length || indexSize < 4)
         {
-            return $"DBPF index ends at {(long)indexStart + indexSize}, the file at {data.Length}";
+            return $"DBPF index ends at {indexEnd}, the file at {data.Length}";
         }
 
-        if (indexSize != 4 + 32L * count)
+        // The index's first word says which of type, group and instance-high are written once for all records.
+        ReadOnlySpan<byte> index = data.Slice((int)indexStart, (int)indexSize);
+        int shared = BitOperations.PopCount(BinaryPrimitives.ReadUInt32LittleEndian(index) & 7);
+        int entrySize = 32 - 4 * shared;
+        if (indexSize != 4 + 4L * shared + (long)entrySize * count)
         {
             return $"DBPF index size {indexSize} does not fit {count} records";
+        }
+
+        if (indexEnd == data.Length)
+        {
+            return null; // the index ends the file: every record lies before it
+        }
+
+        // offset and size on disk are the fifth- and fourth-last words before the entry's last two (memory size, flags)
+        int at = 4 + 4 * shared;
+        for (uint i = 0; i < count; i++, at += entrySize)
+        {
+            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(index[(at + entrySize - 16)..]);
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(index[(at + entrySize - 12)..]) & 0x7FFFFFFF;
+            if ((long)offset + size > data.Length)
+            {
+                return $"DBPF record {i} ends at {(long)offset + size}, the file at {data.Length}";
+            }
         }
 
         return null;

@@ -25,7 +25,6 @@ namespace SimsOnlineServerHost
         {
             internal WeakReference Route;
             internal uint Handle;
-            internal long LastTick = -1L;
             internal Vector3 LastPosition;
         }
 
@@ -157,6 +156,7 @@ namespace SimsOnlineServerHost
                 }
 
                 ulong id = vehicle.ObjectId.Value;
+                RouteMotionRecorder.ArmFollower(id); // the drive is recorded where the native follower reports it (Rm, Re)
                 Moving moving;
                 if (!sVehicles.TryGetValue(id, out moving))
                 {
@@ -185,8 +185,9 @@ namespace SimsOnlineServerHost
             }
         }
 
-        // Call from the server's simulator-update pump, after Observe for that update. One Vp per
-        // vehicle per simulation tick, independent of how many passengers it has.
+        // Call from the server's simulator-update pump, after Observe for that update: a drive's end (Ve) and the
+        // vehicles to forget. No pose is polled here: a routed vehicle's transform is recorded at the IObjects seam
+        // (RoutedObjectPoseCapture, Ob SetTransform:m), and the client's object playout plays that record.
         internal static void Publish()
         {
             if (!SacsRecorder.RingEnabled || !ServerHostMain.RouteStreamOn)
@@ -232,22 +233,7 @@ namespace SimsOnlineServerHost
                     if (vehicle == null || (moving.Route == null && !occupied))
                     {
                         gone.Add(pair.Key);
-                        BoundaryState.ForgetKey("Vp|" + pair.Key.ToString(C));
-                        continue;
                     }
-
-                    if (!inWorld || moving.LastTick == tick)
-                    {
-                        continue;
-                    }
-
-                    moving.LastTick = tick;
-                    Vector3 f = vehicle.ForwardVector;
-                    string line = "Vp|" + pair.Key.ToString(C) + "|" + tick.ToString(C)
-                        + "|" + p.x.ToString("R", C) + "|" + p.y.ToString("R", C) + "|" + p.z.ToString("R", C)
-                        + "|" + f.x.ToString("R", C) + "|" + f.z.ToString("R", C);
-                    SacsRecorder.RingLine(line);
-                    BoundaryState.Remember(line, 2);
                 }
 
                 for (int i = 0; i < gone.Count; i++)
@@ -270,7 +256,6 @@ namespace SimsOnlineServerHost
             foreach (ulong vehicle in sVehicles.Keys)
             {
                 BoundaryState.ForgetKey("Vs|" + vehicle.ToString(C));
-                BoundaryState.ForgetKey("Vp|" + vehicle.ToString(C));
             }
             sRides.Clear();
             sVehicles.Clear();

@@ -8,7 +8,7 @@
     "capture:Jennifer:1"
   ],
   "after": [
-    "assert:client:SACS_REPLAY 00:world=[^;]*lastLot:LotSnowUpdate",
+    "assert:client:SACS_REPLAY 00:world=[^;]*lotCalls:[^/;]*LotSnowUpdate:[1-9]",
     "probe:server:scenarios/probes/HolidayLightsOffProbe.cs"
   ],
   "expect": "pass"

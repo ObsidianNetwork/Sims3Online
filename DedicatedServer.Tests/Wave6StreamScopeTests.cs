@@ -219,6 +219,8 @@ public sealed class Wave6StreamScopeTests
     {
         StubPresentationHost host = new();
         AuthoritativeSession session = new(host);
+        // The snapshots below name the stub host's world: a join reads the host's snapshot, and another world name
+        // there is a world change, which resets the presentation targets (144b8c19).
         string fromNow = PresentationStream.FromNowCursor.ToString(CultureInfo.InvariantCulture);
 
         host.SacsHandler = args =>
@@ -275,7 +277,7 @@ public sealed class Wave6StreamScopeTests
         // 1. Initial player joins: _presentationTargets is empty so initial boundary (0|Z|1, En, Wl, Iv) is delivered.
         session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 1, "alice"), CancellationToken.None).GetAwaiter().GetResult();
         session.HandleCommandAsync(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1uL), CancellationToken.None).GetAwaiter().GetResult();
-        session.UpdateInterestLotIndex(new SimulationSnapshot(1L, "W", "S", GameSpeed.Normal,
+        session.UpdateInterestLotIndex(new SimulationSnapshot(1L, "SunsetValley", "Test", GameSpeed.Normal,
             new List<SimSnapshot> { new(1uL, "Jennifer", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL) },
             Array.Empty<ObjectSnapshot>()));
         for (int attempt = 0; attempt < 50 && broadcasts.Count == 0; attempt++)
@@ -290,7 +292,7 @@ public sealed class Wave6StreamScopeTests
         // 2. Established session gains a fresh park NPC (Sim 2): boundary uses fresh:2 and omits 0|Z| / En / Wl / Iv.
         broadcasts.Clear();
         host.SacsCalls.Clear();
-        session.UpdateInterestLotIndex(new SimulationSnapshot(2L, "W", "S", GameSpeed.Normal,
+        session.UpdateInterestLotIndex(new SimulationSnapshot(2L, "SunsetValley", "Test", GameSpeed.Normal,
             new List<SimSnapshot>
             {
                 new(1uL, "Jennifer", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
@@ -303,7 +305,7 @@ public sealed class Wave6StreamScopeTests
             if (broadcasts.Count == 0) Thread.Sleep(10);
         }
 
-        Assert.That(host.SacsCalls.Any(c => c.StartsWith("snapshot-driver 4294967280 0 ", StringComparison.Ordinal) && c.EndsWith(" fresh:2", StringComparison.Ordinal)), Is.True);
+        Assert.That(host.SacsCalls.Any(c => c.StartsWith("snapshot-driver 4294967280 0 ", StringComparison.Ordinal) && c.Contains(" fresh:2 page:", StringComparison.Ordinal)), Is.True); // the boundary page asks for a bulk page (PR 318)
         List<string> freshDelivered = broadcasts.SelectMany(b => b).ToList();
         Assert.That(freshDelivered, Does.Contain("0|Ob|2|SetTransform:m|1~0~0~0"));
         Assert.That(freshDelivered, Does.Contain("0|Cv|2|-"));
@@ -317,7 +319,7 @@ public sealed class Wave6StreamScopeTests
         broadcasts.Clear();
         host.SacsCalls.Clear();
         session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-        session.UpdateInterestLotIndex(new SimulationSnapshot(3L, "W", "S", GameSpeed.Normal,
+        session.UpdateInterestLotIndex(new SimulationSnapshot(3L, "SunsetValley", "Test", GameSpeed.Normal,
             new List<SimSnapshot>
             {
                 new(1uL, "Jennifer", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),

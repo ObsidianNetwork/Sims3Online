@@ -156,15 +156,15 @@ internal static partial class Program
         Assert(buffer.Add(1000L, 0f, 0f) == WalkTrackAdd.Added, "Seed valid point.");
         Assert(buffer.Add(1250L, 0.45f, 0f) == WalkTrackAdd.Added, "Second valid point.");
 
-        WalkTrackStep climbSkip = WalkTrack.Decide(1.0, true, false, true, buffer, 1500L, 350f, 0.1f, 0f, true, 0.1f, 0f, 0.18f, 3f);
+        WalkTrackStep climbSkip = WalkTrack.Decide(true, false, true, buffer, 1500L, 350f, 0.1f, 0f, true, 0.1f, 0f, 0.18f, 3f);
         Assert(climbSkip.Action == WalkTrackAction.Skip,
             "Stair/portal climbing skips tracker moves so native stair clips stay untouched.");
 
-        WalkTrackStep infCopy = WalkTrack.Decide(1.0, true, false, false, buffer, 1500L, 350f, float.NegativeInfinity, 0f, false, 0f, 0f, 0.18f, 3f);
+        WalkTrackStep infCopy = WalkTrack.Decide(true, false, false, buffer, 1500L, 350f, float.NegativeInfinity, 0f, false, 0f, 0f, 0.18f, 3f);
         Assert(infCopy.Action == WalkTrackAction.NoData,
             "Non-finite copy coordinates return NoData cleanly.");
 
-        WalkTrackStep infPrev = WalkTrack.Decide(1.0, true, false, false, buffer, 1500L, 350f, 0.0f, 0f, true, float.PositiveInfinity, 0f, 0.18f, 3f);
+        WalkTrackStep infPrev = WalkTrack.Decide(true, false, false, buffer, 1500L, 350f, 0.0f, 0f, true, float.PositiveInfinity, 0f, 0.18f, 3f);
         Assert(infPrev.Action == WalkTrackAction.Move && infPrev.Step <= 0.18f + 1e-5f,
             "Non-finite previous coordinates fall back to current copy position.");
     }

@@ -84,16 +84,6 @@ namespace SimsOnlineServerHost
             }
         }
 
-        // The current walk's fallback, set when the walk falls back after it began.
-        public void Fallback(ulong sim, string fallback)
-        {
-            Walk walk = Current(sim);
-            if (walk != null)
-            {
-                walk.Fallback = fallback;
-            }
-        }
-
         // One step of the copy's current walk: the game tick, the copy's position, the leg it is on, and the server's
         // position at T. The ring keeps the newest StepsPerWalk; a copy with no walk begun is not noted.
         public void Note(ulong sim, long tick, double x, double z, int leg, double serverX, double serverZ)

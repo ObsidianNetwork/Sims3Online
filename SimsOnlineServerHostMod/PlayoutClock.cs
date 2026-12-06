@@ -6,6 +6,25 @@ using System;
 
 namespace SimsOnlineServerHost
 {
+    // Where a track interpolates from. After an explicit placement (the queue played out, or the object placed
+    // directly by another Ob record) the origin is what the object shows now, so the next pose starts from there
+    // and not from the pose the track last passed. The queue and its timestamps belong to the track.
+    internal class PlayoutOrigin<T> where T : struct
+    {
+        public T From;          // the pose the copy last passed (what it shows when Progress is 0)
+        public long FromMs;     // when From counts as having arrived (the stamps' playout, LineClock)
+        public long ShownMs;    // the stamps' playout: the time on the server's timeline shown now; 0 = not yet
+        public double Progress; // 0..1 from From to the next queued pose
+
+        public void PlaceAt(T displayed, long at)
+        {
+            From = displayed;
+            FromMs = at;
+            if (ShownMs != 0L && ShownMs < at) ShownMs = at;
+            Progress = 0.0;
+        }
+    }
+
     // Piece 7, part 2 (internal documentation): the transform playout's decisions, out of TransformPlayout.cs so
     // they have unit tests. TransformPlayout calls them (lane C).
     //
@@ -137,13 +156,39 @@ namespace SimsOnlineServerHost
             return shown;
         }
 
-        internal const double VehicleCatchUpRate = 1.5;
-        internal const double VehicleCatchUpBufferExtraMs = 100.0;
-        internal const double VehicleMaxYawDegPer33Ms = 28.0;
-        internal const double VehicleYawTickMs = 33.0;
-        internal const double VehicleMaxYawStepCapDeg = 42.0;
-        internal const double VehicleDryCoastMaxMs = 120.0;
-        internal const double VehicleMaxSpeedMps = 60.0;
+        // The shown time when the record's own pace decides (docs/design/playout-stall-own-pace.md). While the object
+        // moves the shown time runs at real time (rate 1): after a client frame stall, which Dt clamps to 100 ms, the
+        // copy stays behind by the rest of the stall instead of rushing back. Before, Shown at playout.catchup-rate (2)
+        // ran a 33 m/s car at 60-100 m/s for a few frames after a 253 ms frame: park-walk suite 15 (20261206-141458),
+        // Iliana's ride on client 1, 2.10 m and 1.82 m in about 20 ms each while the server's poses came every 33 ms.
+        // The lag is made up only where the record stands still: stillUntilMs is the stamp of the next pose when it is
+        // the pose the copy shows now (the same position), and there the shown time may run at rate up to that stamp,
+        // where nothing it skips can show. 0 when the object moves. rate under 1: Shown as before (the jump).
+        internal static long ShownAtOwnPace(long shownMs, long fromMs, long nowMs, double holdMs, double dtMs, double rate,
+            long stillUntilMs, out int how)
+        {
+            if (rate < 1.0)
+            {
+                return Shown(shownMs, fromMs, nowMs, holdMs, dtMs, rate, out how);
+            }
+
+            long shown = Shown(shownMs, fromMs, nowMs, holdMs, dtMs, 1.0, out how);
+            if (how != Limited || stillUntilMs == 0L || rate <= 1.0)
+            {
+                return shown;
+            }
+
+            int fastHow;
+            long fast = Shown(shownMs, fromMs, nowMs, holdMs, dtMs, rate, out fastHow);
+            long still = fast < stillUntilMs ? fast : stillUntilMs;
+            if (still > shown)
+            {
+                shown = still;
+                how = fastHow;
+            }
+
+            return shown;
+        }
 
         internal const float OutOfWorldCoordFloor = -10000f;
 
@@ -154,167 +199,6 @@ namespace SimsOnlineServerHost
                 && !float.IsNaN(y) && !float.IsInfinity(y)
                 && !float.IsNaN(z) && !float.IsInfinity(z)
                 && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
-        }
-
-        // Only engage vehicle catch-up when queued buffer depth exceeds holdMs + 100 ms so vehicle tracks never drain to dry mid-route.
-        internal static double VehicleShownRate(double bufferDepthMs, double holdMs, double catchUpRate)
-        {
-            if (catchUpRate < 1.0)
-            {
-                return catchUpRate;
-            }
-
-            return bufferDepthMs > holdMs + VehicleCatchUpBufferExtraMs
-                ? (catchUpRate < VehicleCatchUpRate ? catchUpRate : VehicleCatchUpRate)
-                : 1.0;
-        }
-
-        internal static long VehicleShown(
-            long shownMs,
-            long fromMs,
-            long nowMs,
-            double holdMs,
-            double dtMs,
-            double catchUpRate,
-            double bufferDepthMs,
-            int queueCount,
-            out int how)
-        {
-            double effectiveRate = VehicleShownRate(bufferDepthMs, holdMs, catchUpRate);
-            long shown = Shown(shownMs, fromMs, nowMs, holdMs, dtMs, effectiveRate, out how);
-            if (how == LimitJump && queueCount > 0 && shownMs != 0L)
-            {
-                long target = nowMs - (long)holdMs;
-                long from = shownMs < fromMs ? fromMs : shownMs;
-                long stepped = from + (long)(dtMs * effectiveRate) + 1L;
-                if (stepped < target)
-                {
-                    shown = stepped;
-                    how = Limited;
-                }
-            }
-
-            return shown;
-        }
-
-        internal static double VehicleYawMaxStepDegrees(double dtMs)
-        {
-            if (dtMs <= 0.0 || double.IsNaN(dtMs) || double.IsInfinity(dtMs))
-            {
-                return 0.0;
-            }
-
-            double scaled = VehicleMaxYawDegPer33Ms * (dtMs / VehicleYawTickMs);
-            return scaled > VehicleMaxYawStepCapDeg ? VehicleMaxYawStepCapDeg : scaled;
-        }
-
-        // Clamps vehicle planar (XZ) yaw step to <= 28 deg per 33 ms tick (scaled with dtMs, capped < 45 deg per step).
-        internal static bool StepVehiclePlanarYaw(
-            float curFx, float curFz,
-            float targetFx, float targetFz,
-            double dtMs,
-            out float outFx, out float outFz)
-        {
-            double maxStepDeg = VehicleYawMaxStepDegrees(dtMs);
-            if (maxStepDeg <= 0.0)
-            {
-                if (VehicleTravel.NormalizeHeading(curFx, curFz, out outFx, out outFz))
-                {
-                    return false;
-                }
-
-                outFx = targetFx;
-                outFz = targetFz;
-                return true;
-            }
-
-            return SettlePolicy.StepPlanarFacing(curFx, curFz, targetFx, targetFz, maxStepDeg, out outFx, out outFz);
-        }
-
-        internal static bool ComputeVehicleVelocity(
-            float prevX, float prevZ, long prevMs,
-            float nextX, float nextZ, long nextMs,
-            out float velX, out float velZ)
-        {
-            velX = 0f;
-            velZ = 0f;
-            if (!IsValidTransformPos(prevX, 0f, prevZ) || !IsValidTransformPos(nextX, 0f, nextZ))
-            {
-                return false;
-            }
-
-            long spanMs = nextMs - prevMs;
-            if (spanMs < 5L || spanMs > 500L)
-            {
-                return false;
-            }
-
-            double dtSec = spanMs / 1000.0;
-            double vx = (nextX - prevX) / dtSec;
-            double vz = (nextZ - prevZ) / dtSec;
-            double speed = Math.Sqrt(vx * vx + vz * vz);
-            if (double.IsNaN(speed) || double.IsInfinity(speed) || speed < 0.1 || speed > VehicleMaxSpeedMps)
-            {
-                return false;
-            }
-
-            velX = (float)vx;
-            velZ = (float)vz;
-            return true;
-        }
-
-        // Advances planar position during a brief dry tick (<= 120 ms) along a linearly decaying velocity vector.
-        internal static bool StepVehicleDryCoast(
-            float curX, float curZ,
-            float velX, float velZ,
-            double elapsedDryMs,
-            double dtMs,
-            out float nextX, out float nextZ)
-        {
-            nextX = curX;
-            nextZ = curZ;
-            if (dtMs <= 0.0 || double.IsNaN(dtMs) || double.IsInfinity(dtMs)
-                || elapsedDryMs < 0.0 || elapsedDryMs >= VehicleDryCoastMaxMs)
-            {
-                return false;
-            }
-
-            double speedSq = (double)velX * velX + (double)velZ * velZ;
-            if (double.IsNaN(speedSq) || double.IsInfinity(speedSq) || speedSq < 0.01)
-            {
-                return false;
-            }
-
-            double endMs = elapsedDryMs + dtMs;
-            if (endMs > VehicleDryCoastMaxMs)
-            {
-                endMs = VehicleDryCoastMaxMs;
-            }
-
-            double stepMs = endMs - elapsedDryMs;
-            if (stepMs <= 0.0)
-            {
-                return false;
-            }
-
-            double midMs = 0.5 * (elapsedDryMs + endMs);
-            double damp = 1.0 - midMs / VehicleDryCoastMaxMs;
-            if (damp <= 0.0)
-            {
-                return false;
-            }
-
-            double stepSec = (stepMs / 1000.0) * damp;
-            double nx = curX + velX * stepSec;
-            double nz = curZ + velZ * stepSec;
-            if (!IsValidTransformPos((float)nx, 0f, (float)nz))
-            {
-                return false;
-            }
-
-            nextX = (float)nx;
-            nextZ = (float)nz;
-            return true;
         }
     }
 }

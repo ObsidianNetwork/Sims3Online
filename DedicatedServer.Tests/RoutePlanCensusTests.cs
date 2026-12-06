@@ -129,4 +129,38 @@ internal static partial class Program
         Assert(!ObstacleReplan.FrontDoorTunable("sacs.keyed-picks") && !ObstacleReplan.FrontDoorTunable("") && !ObstacleReplan.FrontDoorTunable("route"),
             "Nothing else.");
     }
+
+    // Suite 6 (20261206-011727), client 2 STUCK 14:44:13-14:44:32: the hang dump had the simulation thread inside the
+    // native planner, and the re-arm's stall words, read after it, named nothing. They now carry the slowest search
+    // since the ring was last armed.
+    [Test("RoutePlanCensus.TheReArmNamesTheSlowestSearchSinceItWasArmed")]
+    private static void RoutePlanCensusTheReArmNamesTheSlowestSearchSinceItWasArmed()
+    {
+        var census = new RoutePlanCensus();
+        Assert(census.SlowestSince(0L) == "-", "no slow search: -");
+        RoutePlanRow before = CensusRow(30000, 7uL, "Old Search", "Failed");
+        census.Slow(before);
+        long armed = before.AtTicks + 1L;
+        Assert(census.SlowestSince(armed) == "-", "one from before the ring was armed does not count");
+
+        RoutePlanRow small = CensusRow(400, 8uL, "Sam", "Succeeded");
+        small.AtTicks = armed + 10L;
+        census.Slow(small);
+        RoutePlanRow big = CensusRow(19120, 9uL, "Jennifer Martinez~RouteAway", "FailedBecauseNoPathToDestination");
+        big.AtTicks = armed + 20L;
+        big.CopyWalk = true;
+        big.Entry = 1;
+        big.To = "968.0/42.9/1076.0@18031287978496800000.0.0";
+        census.Slow(big);
+        string word = census.SlowestSince(armed);
+        Assert(word.StartsWith("19120.copy.PlanFromPoint.FailedBecauseNoPathToDestination.Jennifer_Martinez~RouteAway.", StringComparison.Ordinal),
+            "the slowest since: ms, copy or game, entry, result, who asked: " + word);
+        Assert(word.IndexOfAny(new[] { '/', ':', '=', ';', ',', ' ' }) < 0, "one stall word: " + word);
+
+        string main = File.ReadAllText(Path.Combine(SolutionRoot(), "SimsOnlineServerHostMod", "ServerHostMain.cs"));
+        Assert(main.Contains("+ \"/slowPlan:\" + PlanCensus.Census.SlowestSince(sRingArmedTicks)"), "RingStallWords carries it");
+        int handler = main.IndexOf("string stall = RingStallWords(); // before the new ring task", StringComparison.Ordinal);
+        Assert(handler > 0 && main.IndexOf("sRingArmedTicks = DateTime.UtcNow.Ticks;", handler, StringComparison.Ordinal) - handler < 200,
+            "and the re-arm restarts its window after reading it");
+    }
 }

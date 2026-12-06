@@ -32,12 +32,10 @@ internal static partial class Program
         Assert(VehicleLine(travel, "Vh|10|100|5|ride|2"), "The actual posture binds the driver seat.");
         Assert(VehicleLine(travel, "Vh|11|100|6|ride|2"), "Passengers share the same vehicle pose.");
         Assert(VehicleLine(travel, "Vs|100|1000|5|0|8|-|22"), "The vehicle's own route opens.");
-        Assert(VehicleLine(travel, "Vp|100|3|4|0|7|0|1"), "The last moving frame is captured.");
         Assert(VehicleLine(travel, "Ve|100|3|5|0|8|22") && !travel.HasRoute(100),
             "The matching route ends.");
         var end = travel.Poses.Single().Value;
-        Assert(end.X == 5 && end.Z == 8 && end.ForwardZ == 1,
-            "Arrival supplies the final vehicle position even in the last moving frame's tick.");
+        Assert(end.X == 5 && end.Z == 8, "Arrival supplies the final vehicle position.");
         Assert(travel.Holds(10) && travel.Holds(11), "A route end never releases an occupied vehicle.");
         Assert(VehicleLine(travel, "Vh|10|100|5|release|4") && !travel.Holds(10) && travel.Holds(11),
             "Only the server's dismount releases that passenger.");
@@ -58,31 +56,14 @@ internal static partial class Program
             "The previous leg's end cannot end the current one.");
     }
 
-    [Test("VehicleTravel.JoinPoseAndOutOfOrderFrames")]
-    private static void VehicleTravelJoinPoseAndOutOfOrderFrames()
-    {
-        var travel = new VehicleTravel();
-        Assert(VehicleLine(travel, "Vp|100|20|40|1|80|0|1"), "A late-join pose needs no prior route start.");
-        Assert(VehicleLine(travel, "Vh|10|100|5|ride|20") && travel.Holds(10),
-            "A late join needs no synthetic get-in interaction.");
-        Assert(!VehicleLine(travel, "Vp|100|19|0|0|0|1|0"), "Old poses cannot rewind the ride.");
-        Assert(!VehicleLine(travel, "Vp|100|20|0|0|0|1|0"), "A duplicate tick is not applied twice.");
-        Assert(VehicleLine(travel, "Vp|100|21|41|1|81|0|1"), "The next authoritative frame advances.");
-        var pose = travel.Poses.Single().Value;
-        Assert(pose.Tick == 21 && pose.X == 41 && pose.Z == 81, "The exact accepted transform survives.");
-        travel.Clear();
-        Assert(!travel.Holds(10) && !travel.Poses.Any() && !travel.HasRoute(100), "A reset clears all trip state.");
-    }
-
     [Test("VehicleTravel.RejectsMalformedBoundaryData")]
     private static void VehicleTravelRejectsMalformedBoundaryData()
     {
         var travel = new VehicleTravel();
         Assert(!VehicleLine(travel, "Vh|10|0|5|ride|1"), "A seated rider must name a vehicle.");
         Assert(!VehicleLine(travel, "Vh|10|100|4294967296|ride|1"), "A slot must fit its native uint.");
-        Assert(!VehicleLine(travel, "Vp|100|1|NaN|0|0|0|1"), "A nonfinite transform is not applied.");
-        Assert(!VehicleLine(travel, "Vp|100|1|0|0|0|0|Infinity"), "A nonfinite facing is not applied.");
-        Assert(!VehicleLine(travel, "Vp|0|1|0|0|0|0|1"), "The invalid object cannot receive a transform.");
+        Assert(!VehicleLine(travel, "Vp|100|1|4|0|7|0|1") && !travel.Poses.Any(),
+            "A polled pose line is no longer a vehicle record: the transform comes as Ob SetTransform:m.");
         Assert(!VehicleLine(travel, "Vh|10|100|5|drive|1") && !travel.Holds(10), "Unknown phases acquire no hold.");
     }
 
@@ -256,21 +237,5 @@ internal static partial class Program
         Assert(travel.ObserveRideState(12uL, true, true, 3000L + VehicleTravel.StaleRideStandingReleaseMs)
             && !travel.Holds(12uL),
             "Persisting StandingPosture >= StaleRideStandingReleaseMs releases stale ride.");
-    }
-
-    [Test("VehicleTravel.TurnOnlyFallbackAppliesOnlyWhenFacingStillOff")]
-    private static void VehicleTravelTurnOnlyFallbackAppliesOnlyWhenFacingStillOff()
-    {
-        const float minCos = 0.985f;
-        Assert(VehicleTravel.ShouldApplyTurnOnlyFallback(true, false, false, 1f, 0f, -1f, 0f, minCos),
-            "TurnOnly fallback applies when facing remains opposite target and no vehicle/object hold is active.");
-        Assert(!VehicleTravel.ShouldApplyTurnOnlyFallback(true, false, false, 1f, 0f, 1f, 0f, minCos),
-            "TurnOnly fallback skips when facing is already aligned.");
-        Assert(!VehicleTravel.ShouldApplyTurnOnlyFallback(false, false, false, 1f, 0f, -1f, 0f, minCos),
-            "Non-TurnOnly walk completion does not invoke the TurnOnly facing fallback.");
-        Assert(!VehicleTravel.ShouldApplyTurnOnlyFallback(true, true, false, 1f, 0f, -1f, 0f, minCos),
-            "Vehicle hold suppresses TurnOnly facing fallback.");
-        Assert(!VehicleTravel.ShouldApplyTurnOnlyFallback(true, false, true, 1f, 0f, -1f, 0f, minCos),
-            "Object posture suppresses TurnOnly facing fallback.");
     }
 }

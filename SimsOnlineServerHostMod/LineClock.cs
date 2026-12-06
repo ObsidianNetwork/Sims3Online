@@ -208,6 +208,23 @@ namespace SimsOnlineServerHost
             get { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; }
         }
 
+        // Server: a clock line by itself when none was rung for HeartbeatMs, so the stream's time moves on while
+        // nothing else is recorded. A client can then tell "nothing happened on the server" (stamps keep coming) from
+        // "the stream is late or stalled" (they do not), which a gap in arrivals alone cannot say.
+        internal const long HeartbeatMs = 250;
+
+        internal static string ServerHeartbeat()
+        {
+            long since = NowMs - sServerLastMs;
+            return since >= 0 && since < HeartbeatMs ? null : ServerStamp();
+        }
+
+        // Client: the newest clock line read, in the server's milliseconds (0: none yet). The stream's own time.
+        internal static long StreamMs
+        {
+            get { return sCurrentStampMs; }
+        }
+
         // Server: the clock line to ring before the next line, or null when the last one is recent enough.
         internal static string ServerStamp()
         {

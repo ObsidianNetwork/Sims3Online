@@ -5,7 +5,7 @@ using SimsOnlineServerHost;
 namespace SimsOnline.DedicatedServer.Tests;
 
 /// <summary>
-/// ApplyResults lanes B and C (internal documentation, piece 3): the results of Rn and the walk kinds (Rt, Rs, Rte,
+/// ApplyResults lanes B and C (internal documentation, piece 3): the results of the walk kinds (Rt, Rs, Rte,
 /// Rx) by path, the position mirror's later report closing a deferred gap, and a shell without AppliedLater.
 /// </summary>
 internal static partial class Program
@@ -15,25 +15,11 @@ internal static partial class Program
         Assert(answer.Outcome == outcome && answer.Why == why, what + ": " + answer.Outcome + ":" + answer.Why);
     }
 
-    [Test("ApplyResults.TurnPathsAnswer")]
-    private static void ApplyResultsTurnPathsAnswer()
-    {
-        AssertAnswer(WalkAnswers.Turn(TurnPath.Aligned), AnswerOutcome.Applied, "-", "Aligned is Applied");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.Held), AnswerOutcome.Deferred, ApplyWhy.MirrorSettle, "Held waits for the mirror");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.Started), AnswerOutcome.Deferred, ApplyWhy.Turn, "A started turn");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.Fenced), AnswerOutcome.Deferred, ApplyWhy.Attachment, "A fenced line");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.FenceRefused), AnswerOutcome.Rejected, ApplyWhy.Attachment, "A fenced line the hold refused");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.Malformed), AnswerOutcome.Rejected, ApplyWhy.Malformed, "Malformed");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.Unbound), AnswerOutcome.Rejected, ApplyWhy.Unbound, "Unbound");
-        AssertAnswer(WalkAnswers.Turn(TurnPath.NotASim), AnswerOutcome.Rejected, ApplyWhy.NotASim, "Not a Sim");
-    }
-
     [Test("ApplyResults.RouteStartPathsAnswer")]
     private static void ApplyResultsRouteStartPathsAnswer()
     {
         AssertAnswer(WalkAnswers.RouteStart(RouteStartPath.Started), AnswerOutcome.Applied, "-", "A registered walk task");
         AssertAnswer(WalkAnswers.RouteStart(RouteStartPath.NextLeg), AnswerOutcome.Applied, "-", "The next leg of the running walk");
-        AssertAnswer(WalkAnswers.RouteStart(RouteStartPath.Rails), AnswerOutcome.Applied, "-", "On rails");
         AssertAnswer(WalkAnswers.RouteStart(RouteStartPath.Receipt), AnswerOutcome.Applied, "-", "A stored boundary receipt");
         AssertAnswer(WalkAnswers.RouteStart(RouteStartPath.AfterCurrent), AnswerOutcome.Deferred, ApplyWhy.ClientWalk, "After the current walk");
         AssertAnswer(WalkAnswers.RouteStart(RouteStartPath.Fenced), AnswerOutcome.Deferred, ApplyWhy.Attachment, "Fenced");
@@ -50,9 +36,7 @@ internal static partial class Program
     private static void ApplyResultsRouteEndPathsAnswer()
     {
         AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.Placed), AnswerOutcome.Applied, "-", "Placed at the server's end");
-        AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.RailsEnded), AnswerOutcome.Applied, "-", "A walk on rails ended");
         AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.StillWalking), AnswerOutcome.Deferred, ApplyWhy.ClientWalk, "The copy still walks");
-        AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.SnapWaits), AnswerOutcome.Deferred, ApplyWhy.StopSnap, "A stopped walk's snap waits");
         AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.Fenced), AnswerOutcome.Deferred, ApplyWhy.Attachment, "Fenced");
         AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.AttachmentOwnsRoot), AnswerOutcome.Deferred, ApplyWhy.Attachment, "An attachment owns the root");
         AssertAnswer(WalkAnswers.RouteEnd(RouteEndPath.FenceRefused), AnswerOutcome.Rejected, ApplyWhy.Attachment, "The hold refused");
@@ -65,11 +49,6 @@ internal static partial class Program
     [Test("ApplyResults.EveryWalkPathAnswersAndCleansToItself")]
     private static void ApplyResultsEveryWalkPathAnswersAndCleansToItself()
     {
-        foreach (TurnPath path in Enum.GetValues(typeof(TurnPath)))
-        {
-            CheckPathAnswer(WalkAnswers.Turn(path), "Rn " + path);
-        }
-
         foreach (RouteStartPath path in Enum.GetValues(typeof(RouteStartPath)))
         {
             CheckPathAnswer(WalkAnswers.RouteStart(path), "Rt " + path);
@@ -94,17 +73,17 @@ internal static partial class Program
         ApplyLedger ledger = new ApplyLedger();
         ledger.Settle("Rt", ApplySim, 10, ApplyResult.Deferred(ApplyWhy.ClientWalk), 0);
         ledger.Settle("Rs", ApplySim, 11, ApplyResult.Applied(), 0);
-        ledger.Settle("Rte", ApplySim, 12, ApplyResult.Deferred(ApplyWhy.StopSnap), 0);
+        ledger.Settle("Rte", ApplySim, 12, ApplyResult.Deferred(ApplyWhy.Attachment), 0);
         ledger.Settle("Rx", ApplySim, 13, ApplyResult.Rejected(ApplyWhy.NoWalk), 0);
         Assert(ledger.Count(ApplyOutcome.Deferred) == 2 && ledger.Count(ApplyOutcome.Applied) == 1 && ledger.Count(ApplyOutcome.Rejected) == 1, "Counted by outcome.");
-        Assert(ledger.CountBy(ApplyOutcome.Deferred, ApplyWhy.StopSnap) == 1 && ledger.CountBy(ApplyOutcome.Rejected, ApplyWhy.NoWalk) == 1, "And by why.");
+        Assert(ledger.CountBy(ApplyOutcome.Deferred, ApplyWhy.Attachment) == 1 && ledger.CountBy(ApplyOutcome.Rejected, ApplyWhy.NoWalk) == 1, "And by why.");
         Assert(!ledger.Watermark("Rt", ApplySim).Known && !ledger.Watermark("Rte", ApplySim).Known, "Walk lines are obligations: no watermark.");
         long maxAge;
         string worst;
         Assert(ledger.OpenGaps(1000, 0, out maxAge, out worst) == 0, "So no gap.");
         ledger.AppliedLater("Rt", ApplySim, 10);
         Assert(ledger.Clamped == 0, "A later report on an untracked channel is ignored, not clamped.");
-        Assert(ApplyLedger.Tracks("Pz") && ApplyLedger.Tracks("Rn") && !ApplyLedger.Tracks("Rx"), "Pz and Rn are the latest-wins channels.");
+        Assert(ApplyLedger.Tracks("Pz") && !ApplyLedger.Tracks("Rn") && !ApplyLedger.Tracks("Rx"), "Pz is the latest-wins channel (Rn is gone: a turn in place is Rm).");
     }
 
     [Test("ApplyResults.OwedStampKeepsTheNewestTargetOnce")]
@@ -130,19 +109,14 @@ internal static partial class Program
             ApplyLedger ledger = new ApplyLedger();
             LaterApplied.Bind(new AppliedLaterSink(ledger.AppliedLater));
             ledger.Settle("Pz", ApplySim, 60, ApplyResult.Deferred(ApplyWhy.MirrorSettle), 1000);
-            ledger.Settle("Rn", ApplySim, 61, ApplyResult.Deferred(ApplyWhy.Turn), 1000);
             OwedStamp position = new OwedStamp();
-            OwedStamp turn = new OwedStamp();
             position.Note(60);
-            turn.Note(61);
-            Assert(ledger.Watermark("Pz", ApplySim).HasGap && ledger.Watermark("Rn", ApplySim).HasGap, "Both lines deferred: two gaps.");
+            Assert(ledger.Watermark("Pz", ApplySim).HasGap, "The line deferred: a gap.");
             Assert(LaterApplied.Report("Pz", ApplySim, ref position), "The mirror placed the copy at rest.");
-            Assert(LaterApplied.Report("Rn", ApplySim, ref turn), "And it faces the server's way.");
             ApplyWatermark w = ledger.Watermark("Pz", ApplySim);
             Assert(!w.HasGap && w.Applied == 60 && w.LastOutcome == ApplyOutcome.Applied, "The Pz gap closes without a next Pz.");
-            Assert(!ledger.Watermark("Rn", ApplySim).HasGap, "The Rn gap closes.");
             Assert(!LaterApplied.Report("Pz", ApplySim, ref position), "Reported once.");
-            Assert(LaterApplied.Sent == 2 && ledger.Clamped == 0, "Two reports, no clamp.");
+            Assert(LaterApplied.Sent == 1 && ledger.Clamped == 0, "One report, no clamp.");
         }
         finally
         {
@@ -202,7 +176,6 @@ internal static partial class Program
             Assert(report == "off/sent:0/dropped:2/unavailable:1", report);
 
             // The handlers' answers still reach an old shell's bool path: Applied is true, the rest false.
-            Assert(LegacyApply.Claim(WalkAnswers.Turn(TurnPath.Aligned)) && !LegacyApply.Claim(WalkAnswers.Turn(TurnPath.Started)), "Rn on the bool path.");
             Assert(LegacyApply.Claim(WalkAnswers.RouteStart(RouteStartPath.Started)) && !LegacyApply.Claim(WalkAnswers.RouteStart(RouteStartPath.AfterCurrent)), "Rt on the bool path.");
             Assert(LegacyApply.Claim(WalkAnswers.RouteEnd(RouteEndPath.Placed)) && !LegacyApply.Claim(WalkAnswers.RouteEnd(RouteEndPath.StillWalking)), "Rte on the bool path.");
         }

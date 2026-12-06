@@ -386,6 +386,37 @@ internal static partial class Program
             "The latest of each setting and the latest state: " + string.Join(" ; ", kept));
     }
 
+    // Run 20261205-141505 (stairs-sit): the copy walked on while its Sim sat down, the sit machine's enter and its
+    // sit-down request were collapsed away, and the request for the seated idle that was left failed: the actor was
+    // in no state, and the copy stood beside the chair.
+    [Test("CopyRecovery.AnActorsEntryIsKeptBeforeItsLatestRequest")]
+    private static void CopyRecoveryAnActorsEntryIsKeptBeforeItsLatestRequest()
+    {
+        List<string> backlog = new List<string>();
+        backlog.Add(CopyLine(70, "A", "403|sit|0|0"));
+        backlog.Add(CopyLine(71, "E", "403|0|1"));                      // the actor enters the machine
+        backlog.Add(CopyLine(72, "R", "403|0|2|0|5001"));              // sits down: superseded
+        backlog.Add(CopyLine(73, "R", "403|0|3|0|5001"));              // the seated idle: the latest
+        backlog.Add(CopyLine(74, "E", "403|1|1"));                      // another actor's entry is its latest: kept once
+
+        int dropped;
+        List<string> kept = CopyRecovery.Collapse(backlog, out dropped);
+        List<string> want = new List<string>(backlog);
+        want.RemoveAt(2);
+        Assert(string.Join(" ; ", kept) == string.Join(" ; ", want), "The entry and the latest request stay: " + string.Join(" ; ", kept));
+        Assert(dropped == 1, "Only the superseded request goes, got " + dropped + ".");
+
+        // An earlier entry of the same actor is superseded by a later one.
+        List<string> twice = new List<string>();
+        twice.Add(CopyLine(80, "E", "404|0|1"));
+        twice.Add(CopyLine(81, "R", "404|0|2|0|5001"));
+        twice.Add(CopyLine(82, "E", "404|0|5"));
+        twice.Add(CopyLine(83, "R", "404|0|6|0|5001"));
+        kept = CopyRecovery.Collapse(twice, out dropped);
+        Assert(dropped == 2 && kept.Count == 2 && kept[0] == twice[2] && kept[1] == twice[3],
+            "The latest entry and the latest request: " + string.Join(" ; ", kept));
+    }
+
     // ---- 5. The collapsed backlog gives the same final driver states ----------------------------------------------
 
     // The replay's driver bookkeeping (ServerHostMain's driver switch): A maps (a known driver is released first), X

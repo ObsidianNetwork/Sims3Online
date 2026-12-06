@@ -11,6 +11,7 @@ using SimsOnline.DedicatedServer.Authority;
 using SimsOnline.DedicatedServer.HostBridge;
 using SimsOnline.DedicatedServer.Network;
 using SimsOnline.DedicatedServer.Observability;
+using SimsOnlineServerHost;
 
 namespace SimsOnline.Client;
 
@@ -109,11 +110,17 @@ internal static class Program
     // bridge-before-ring). Bridge-routed raw lines are tracked by reference until AfterLineAsync sees them.
     private static long s_bridgeAnimationsInFlight;
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, object> s_bridgeAnimationLines = new();
-    // Lines that arrived while bridge-routed animations were still in flight: held here (not sent over the bridge) until
-    // none is, then put into the ring (FlushRingHold). The bridge's backlog only shrinks, so a steady stream cannot keep
+    // Lines that arrived while bridge-routed animations were still in flight or a lifecycle control was still queued:
+    // held here (not sent over the bridge) until neither is, then put into the ring (FlushRingHold). The bridge's backlog only shrinks, so a steady stream cannot keep
     // the ring out for good.
     private static readonly object s_ringHoldGate = new();
     private static readonly List<string> s_ringHold = new();
+    private static VehicleReplayOccupancy? s_ringHoldStart;
+    private static bool s_ringHoldHasReclaimed;
+    // Which lines wait there: those of a waiting control's object and what must follow them, not every Sim's stream.
+    private static readonly RingHoldScope s_ringHoldScope = new();
+    // Where in the dispatch order the front of the hold is due: ahead of each control that must follow it.
+    private static readonly RingHoldMarks s_ringHoldMarks = new();
     private static readonly string s_emptySimAnimation =
         PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(Array.Empty<string>()));
     private static HeadlessSims3Host? s_ownedClientHost;
@@ -192,6 +199,19 @@ internal static class Program
         Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true });
         Console.SetError(new StreamWriter(Console.OpenStandardError()) { AutoFlush = true });
 
+        if (KitJoinGuard.IsHelp(args))
+        {
+            Console.WriteLine(KitJoinGuard.Usage);
+            return 0;
+        }
+
+        string? joinRefusal = KitJoinGuard.Refusal(args, AppContext.BaseDirectory, KitJoinGuard.DefaultClaimCopy());
+        if (joinRefusal != null)
+        {
+            Console.Error.WriteLine(joinRefusal);
+            return 2;
+        }
+
         string endpoint = "127.0.0.1:34019";
         string wire = "json";
         int playerId = 1;
@@ -251,6 +271,7 @@ internal static class Program
             else if (arg == "--wire" && i + 1 < args.Length) wire = PublicWireConnection.ValidateMode(args[++i]);
             else if (arg == "--player" && i + 1 < args.Length) playerId = int.Parse(args[++i], CultureInfo.InvariantCulture);
             else if (arg == "--display" && i + 1 < args.Length) displayName = args[++i];
+            else if (arg == "--stack-claim" && i + 1 < args.Length) i++; // read by KitJoinGuard.Refusal
             else if (arg == "--role" && i + 1 < args.Length) roleName = args[++i];
             else if (arg == "--authority-gate" && i + 1 < args.Length)
             {
@@ -733,14 +754,22 @@ internal static class Program
         Guid joinId = Guid.NewGuid();
         ReceiveQueue dispatchQueue = new();
         using ClientLifecycleDispatch lifecycleDispatch = new(s_ringHoldGate, TrackBridgeAnimation);
+        VehicleReplayOrigins vehicleOrigins = new();
 
         bool EnqueueReceived(string received, bool observeShadow)
         {
+            var start = vehicleOrigins.Observe(received, remember: !sSimLinkClientRing);
             string Observe(string line, bool lifecyclePending) =>
                 observeShadow && sSimLinkShadowRequested && line.Contains("\"sim_animation\"", StringComparison.Ordinal)
-                    ? SimLinkClientShadowObserve(line, lifecyclePending) : line;
+                    ? SimLinkClientShadowObserve(line, lifecyclePending, start, vehicleOrigins) : line;
             if (!sSimLinkClientRing) return dispatchQueue.TryWrite(Observe(received, false));
-            return lifecycleDispatch.Enqueue(received, TakeRingHoldForBridge, Observe, dispatchQueue.TryWrite,
+            bool Write(string line)
+            {
+                if (ReferenceEquals(received, line) && line.Contains("\"sim_animation\"", StringComparison.Ordinal))
+                    vehicleOrigins.Remember(line, start);
+                return dispatchQueue.TryWrite(line);
+            }
+            return lifecycleDispatch.Enqueue(received, ids => TakeRingHoldForBridge(ids, vehicleOrigins), Observe, Write,
                 line => { CompleteBridgeAnimation(line); }, routeAtReceipt: observeShadow);
         }
 
@@ -750,10 +779,35 @@ internal static class Program
 
         void FinishBridgeLine(string line)
         {
-            if (CompleteBridgeAnimation(line)
-                && FlushRingHold(lifecycleDispatch.Pending > 0 || lifecycleDispatch.Stopping) is string flushed)
+            // After every dispatched line, not only the last bridge animation: lines held behind a lifecycle control
+            // go to the ring once that control has been dispatched (FlushRingHold checks nothing else is in flight).
+            CompleteBridgeAnimation(line);
+            string? flushed;
+            lock (s_ringHoldGate)
+            {
+                // A mark: everything queued before it has been applied and the control it precedes is next, so the
+                // lines held before that control go into the ring now (RingHoldMarks).
+                int due = s_ringHoldMarks.Reached(line, s_ringHold.Count);
+                // Under the gate a control takes when it arrives: the flush forgets which objects wait, and must not
+                // forget one whose control came in between.
+                flushed = due >= 0
+                    ? (lifecycleDispatch.Stopping ? null : RouteHeldFront(due, vehicleOrigins))
+                    : FlushRingHold(lifecycleDispatch.Pending > 0 || lifecycleDispatch.Stopping, vehicleOrigins);
+            }
+
+            if (flushed != null)
             {
                 if (!dispatchQueue.TryWrite(flushed)) CompleteBridgeAnimation(flushed);
+            }
+
+            if (s_clientShadow is { } shadowNow)
+            {
+                int pendingNow = lifecycleDispatch.Pending;
+                lock (s_ringHoldGate)
+                {
+                    Interlocked.Exchange(ref shadowNow.RingHeld, s_ringHold.Count);
+                    Interlocked.Exchange(ref shadowNow.LifecyclePending, pendingNow);
+                }
             }
         }
 
@@ -764,7 +818,7 @@ internal static class Program
             MaxFoldPerCycle: maxFoldPerCycle,
             ResyncCooldown: TimeSpan.FromSeconds(resyncCooldownSeconds),
             InteractionBatchReadAhead: InteractionBatchReadAhead,
-            BacklogMaxFoldPerCycle: Math.Max(maxFoldPerCycle, 512)));
+            BacklogMaxFoldPerCycle: Math.Max(maxFoldPerCycle, 512)), vehicleOrigins);
         s_readBookFlushTimers = new CoordinatorTimers<ulong>(work => coordinator.Post(dispatchQueue.TryWrite, work));
         using CancellationTokenSource receiveCts = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token);
         Task receiveTask = Task.Run(async () =>
@@ -839,6 +893,10 @@ internal static class Program
             {
                 lifecycleDispatch.Dispose();
                 s_ringHold.Clear();
+                s_ringHoldStart = null;
+                s_ringHoldHasReclaimed = false;
+                s_ringHoldScope.Forget();
+                s_ringHoldMarks.Reset();
             }
             receiveCts.Cancel();
             try { await receiveTask; } catch { }
@@ -931,7 +989,7 @@ internal static class Program
             // A socket/bridge resume alone never runs this reset.
             if (ownedClientHost != null)
             {
-                await ownedClientHost.SacsRecorderAsync(new[] { "presentation-reset" }, shutdown.Token);
+                await ownedClientHost.SacsRecorderAsync(new[] { "presentation-reset", SimsOnline.Handlers.SnapshotAutonomyBatch.JoinReset }, shutdown.Token);
             }
             await WriteCommandAsync(new ClientCommand.JoinSession(joinId, playerId, displayName, onScreen));
             Log(jsonStdout, "sent", new { command = "join_session", commandId = joinId, playerId, displayName, onScreen });
@@ -944,8 +1002,9 @@ internal static class Program
             while (!joinReplies.Complete)
             {
                 string line = await ReadLineOrEofAsync();
-                try { _ = await DispatchOrderedAsync(mirrorEngine, line, jsonStdout, shutdown.Token, SendCommandAsync); }
-                finally { FinishBridgeLine(line); }
+                _ = await lifecycleDispatch.DispatchAsync(line,
+                    () => TryMirrorDispatchAsync(mirrorEngine, line, jsonStdout, shutdown.Token, SendCommandAsync),
+                    FinishBridgeLine);
                 joinReplies.Observe(line);
             }
             telemetry.AddBreadcrumb("client.session_joined");
@@ -1794,7 +1853,7 @@ internal static class Program
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not ReplayAcknowledgementException)
         {
             Log(jsonStdout, "mirror_dispatch_failed", new { error = ex.Message, command_type = commandType });
             ReportMirrorFailureOnce(
@@ -3263,7 +3322,8 @@ internal static class Program
         }
     }
 
-    private static string SimLinkClientShadowObserve(string received, bool lifecyclePending)
+    private static string SimLinkClientShadowObserve(string received, bool lifecyclePending, VehicleReplayOccupancy start,
+        VehicleReplayOrigins vehicleOrigins)
     {
         try
         {
@@ -3281,6 +3341,7 @@ internal static class Program
 
             if (shadow.Mode == SimsOnline.DedicatedServer.HostBridge.SimLinkClientMode.Ring)
             {
+                bool hasReclaimed = false;
                 // Stuck: the lines the game never read from the ring go first, in front of this event (which takes the
                 // bridge, as every later one does).
                 if (shadow.Stuck && PublicProtocolCodec.DecodeEvent(received) is ServerEvent.SimAnimation late)
@@ -3288,37 +3349,115 @@ internal static class Program
                     List<string>? reclaimed = shadow.TakeReclaimedLines();
                     if (reclaimed != null)
                     {
-                        reclaimed.AddRange(late.Lines);
-                        received = PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(reclaimed));
-                        Console.WriteLine($"[simlink-client-shadow] sent {reclaimed.Count - late.Lines.Count} reclaimed line(s) over the bridge ahead of an animation event");
+                        int reclaimedCount = reclaimed.Count;
+                        // Ring rows preceded the blocked bridge. The outstanding hold came
+                        // after those rows but before this newly received animation.
+                        lock (s_ringHoldGate)
+                        {
+                            s_ringHoldMarks.Released(s_ringHold.Count); // the envelope takes the whole hold
+                            received = vehicleOrigins.ReclaimedEnvelope(reclaimed, s_ringHold, late.Lines);
+                            s_ringHoldStart = null;
+                            s_ringHoldHasReclaimed = false;
+                        }
+                        // The prefix predates this envelope's ride context.
+                        hasReclaimed = true;
+                        Console.WriteLine($"[simlink-client-shadow] sent {reclaimedCount} reclaimed line(s) over the bridge ahead of an animation event");
                     }
                 }
 
                 lock (s_ringHoldGate)
                 {
-                    // Lifecycle controls are queued ahead of this event. Keep it in that same queue;
-                    // holding until all controls finish could let a later despawn overtake it.
-                    if (lifecyclePending) return TrackBridgeAnimation(received);
-                    // Bridge-routed animations still being dispatched go first. A newer event waits in the hold rather
-                    // than joining them on the bridge (which kept a busy stream on the bridge for good, minutes behind).
-                    if (s_ringHold.Count > 0 || Interlocked.Read(ref s_bridgeAnimationsInFlight) > 0)
+                    if (PublicProtocolCodec.DecodeEvent(received) is not ServerEvent.SimAnimation arrived)
                     {
-                        if (PublicProtocolCodec.DecodeEvent(received) is ServerEvent.SimAnimation held)
-                        {
-                            Interlocked.Increment(ref shadow.OrderingWaits);
-                            s_ringHold.AddRange(held.Lines);
-                            return s_emptySimAnimation;
-                        }
-
                         return TrackBridgeAnimation(received);
                     }
 
-                    if (PublicProtocolCodec.DecodeEvent(received) is ServerEvent.SimAnimation routed && shadow.TryRoute(routed.Lines))
+                    // Bridge-routed animations still being dispatched go first, and the whole stream waits for them.
+                    // A lifecycle control queued ahead of this event goes first too, but only its own object's lines
+                    // wait for it (RingHoldScope): one Sim's spawn held every Sim's stream for a second (run
+                    // 20261205-122043, dj-booth). A line that waits goes into the hold rather than onto the bridge:
+                    // on the bridge it lengthens the queue the next control waits in, so with controls arriving every
+                    // few seconds one was always pending and the ring never resumed (run 20261205-043911: two clients
+                    // 126 s behind). A later control of the same object still follows it: Enqueue queues a mark
+                    // ahead of that control, and the hold goes into the ring when the mark is reached.
+                    long bridgeInFlight = Interlocked.Read(ref s_bridgeAnimationsInFlight);
+                    if (ClientLifecycleDispatch.HoldsForOrder(false, 0, bridgeInFlight))
+                    {
+                        s_ringHoldScope.HoldAll();
+                    }
+                    else if (!lifecyclePending && s_ringHold.Count == 0)
+                    {
+                        s_ringHoldScope.Clear(); // nothing waits and nothing is held: no line has anything to follow
+                    }
+
+                    IReadOnlyList<string> pass = arrived.Lines;
+                    if (!s_ringHoldScope.Empty)
+                    {
+                        // The hold's vehicle occupancy start (what its backlog is coalesced against) is the occupancy
+                        // before its first line, plus every ride change that passes it by afterwards. A line that
+                        // passes names no held object, so its ride change is not out of order for any held line; and
+                        // when its vehicle is held later, the hold must already know who rides it.
+                        bool rides = hasReclaimed ? false
+                            : start.MayChange(received) || (s_ringHoldStart?.MayChange(received) ?? false);
+                        VehicleReplayOccupancy at = start; // the occupancy before the line in hand
+                        List<string> passing = new(arrived.Lines.Count);
+                        int held = 0;
+                        foreach (string line in arrived.Lines)
+                        {
+                            if (s_ringHoldScope.Holds(line))
+                            {
+                                if (s_ringHold.Count == 0) s_ringHoldStart = at;
+                                s_ringHold.Add(line);
+                                held++;
+                            }
+                            else
+                            {
+                                passing.Add(line);
+                                if (rides && s_ringHold.Count > 0)
+                                {
+                                    s_ringHoldStart = VehicleReplayOrigins.Advance(
+                                        s_ringHoldStart ?? new VehicleReplayOccupancy(), new[] { line });
+                                }
+                            }
+
+                            if (rides) at = VehicleReplayOrigins.Advance(at, new[] { line });
+                        }
+
+                        if (held > 0)
+                        {
+                            Interlocked.Increment(ref shadow.OrderingWaits);
+                            // Lines out of a reclaimed envelope are replayed exactly, never coalesced.
+                            s_ringHoldHasReclaimed |= hasReclaimed;
+                            Interlocked.Exchange(ref shadow.RingHeld, s_ringHold.Count);
+                            pass = passing;
+                        }
+                    }
+                    else
+                    {
+                        foreach (string line in arrived.Lines)
+                        {
+                            s_ringHoldScope.Holds(line); // nothing is held: this only notes which handle goes with which object
+                        }
+                    }
+
+                    if (pass.Count == 0 || shadow.TryRoute(pass))
                     {
                         return s_emptySimAnimation;
                     }
 
-                    return TrackBridgeAnimation(received);
+                    // The ring did not take them: over the bridge, and the whole stream waits behind them.
+                    s_ringHoldScope.HoldAll();
+                    if (ReferenceEquals(pass, arrived.Lines))
+                    {
+                        return TrackBridgeAnimation(received); // the caller remembers its occupancy start
+                    }
+
+                    // The lines that passed, as their own envelope: it needs the occupancy start (or the exact mark of a
+                    // reclaimed envelope) the whole event had. The held lines before them name other objects.
+                    string passed = TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(pass)));
+                    if (hasReclaimed) vehicleOrigins.PreserveReclaimed(passed);
+                    else vehicleOrigins.Remember(passed, start);
+                    return passed;
                 }
             }
 
@@ -3340,19 +3479,55 @@ internal static class Program
     // was held or the ring took it.
     private const int RingHoldChunkSize = 64;
 
-    private static string? FlushRingHold(bool lifecycleBlocked)
+    private static string? FlushRingHold(bool lifecycleBlocked, VehicleReplayOrigins vehicleOrigins)
     {
         lock (s_ringHoldGate)
         {
-            if (lifecycleBlocked || s_ringHold.Count == 0 || Interlocked.Read(ref s_bridgeAnimationsInFlight) > 0)
+            if (lifecycleBlocked || Interlocked.Read(ref s_bridgeAnimationsInFlight) > 0)
             {
                 return null;
             }
 
-            List<string> raw = new(s_ringHold);
-            s_ringHold.Clear();
-            IReadOnlyList<string> lines = raw.Count > RingHoldChunkSize
-                ? StreamLineCoalescer.CoalesceBacklog(raw)
+            // No control waits and no bridge event is in flight: the hold goes into the ring and nothing waits on it.
+            s_ringHoldScope.Clear();
+            if (s_ringHold.Count == 0)
+            {
+                return null;
+            }
+
+            return RouteHeldFront(s_ringHold.Count, vehicleOrigins);
+        }
+    }
+
+    // The first count held lines go into the ring, in order. When the ring cannot take them (stuck, or no room) what
+    // it did not take comes back as one bridge event for the dispatch queue. The caller holds the ring hold's gate.
+    private static string? RouteHeldFront(int front, VehicleReplayOrigins vehicleOrigins)
+    {
+        {
+            if (front <= 0)
+            {
+                return null;
+            }
+
+            front = Math.Min(front, s_ringHold.Count);
+            List<string> raw = s_ringHold.GetRange(0, front);
+            s_ringHold.RemoveRange(0, front);
+            s_ringHoldMarks.Released(front);
+            var start = s_ringHoldStart ?? new VehicleReplayOccupancy();
+            bool exact = s_ringHoldHasReclaimed;
+            if (s_ringHold.Count == 0)
+            {
+                s_ringHoldStart = null;
+                s_ringHoldHasReclaimed = false;
+            }
+            else
+            {
+                // What stays held starts from the occupancy after the lines that leave.
+                s_ringHoldStart = VehicleReplayOrigins.Advance(start, raw);
+            }
+
+            IReadOnlyList<string> lines = raw.Count > RingHoldChunkSize && !exact
+                ? StreamLineCoalescer.CoalesceBacklog(raw, start)
                 : raw;
             if (s_clientShadow is { } shadow)
             {
@@ -3388,6 +3563,7 @@ internal static class Program
 
                     if (routed > 0)
                     {
+                        start = VehicleReplayOrigins.Advance(start, lines.Take(routed).ToArray());
                         List<string> remaining = new(lines.Count - routed);
                         for (int i = routed; i < lines.Count; i++)
                         {
@@ -3399,22 +3575,27 @@ internal static class Program
                 }
             }
 
-            return TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(lines)));
+            string encoded = TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(lines)));
+            if (exact) vehicleOrigins.PreserveReclaimed(encoded);
+            else vehicleOrigins.Remember(encoded, start);
+            return encoded;
         }
     }
 
-    // A control is about to join the dispatch queue: its earlier held prefix must join first.
-    private static string? TakeRingHoldForBridge()
+    // A control is about to join the dispatch queue: the held lines are due ahead of it when any of them may concern
+    // its object. Otherwise they stay held (they wait for another control) and only this control's object joins the
+    // wait. Returns the mark to queue ahead of the control, or null.
+    private static string? TakeRingHoldForBridge(IReadOnlyList<ulong> controlIds, VehicleReplayOrigins vehicleOrigins)
     {
         lock (s_ringHoldGate)
         {
-            if (s_ringHold.Count == 0) return null;
-            IReadOnlyList<string> lines = s_ringHold.Count > RingHoldChunkSize
-                ? StreamLineCoalescer.CoalesceBacklog(s_ringHold)
-                : s_ringHold.ToArray();
-            string line = TrackBridgeAnimation(PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(lines)));
-            s_ringHold.Clear();
-            return line;
+            bool concerned = s_ringHoldScope.Concerns(controlIds);
+            s_ringHoldScope.Control(controlIds);
+            if (s_ringHold.Count == 0 || !concerned) return null;
+            // Not over the bridge: a mark in the dispatch queue, and the lines held so far go into the ring when the
+            // dispatch loop reaches it (FinishBridgeLine). Over the bridge the hold kept the bridge busy, the busy
+            // bridge kept every line held, and the next control sent that hold over the bridge too (RingHoldMarks).
+            return s_ringHoldMarks.Mark(new string(s_emptySimAnimation.AsSpan()), s_ringHold.Count);
         }
     }
 

@@ -13,7 +13,6 @@ internal static partial class Program
         Assert(travel.Apply("1|Vs|700|1000|100|45|200|0|99".Split('|')), "Route start Vs should register route.");
         Assert(travel.HasRoute(700uL), "Vehicle route should be active after Vs.");
         Assert(travel.Apply("2|Vh|50|700|0|ride|200".Split('|')), "Ride attach should succeed.");
-        Assert(travel.Apply("3|Vp|700|201|100|45|200|0|1".Split('|')), "Vp pose should apply to active vehicle.");
         Assert(travel.Holds(50uL), "Sim hold should be active.");
         Assert(travel.Apply("4|Ve|700|205|150|45|250|99".Split('|')), "Matching Ve endpoint pose should apply.");
 
@@ -52,8 +51,6 @@ internal static partial class Program
             "MotionWatch reports walking=1 when riding in a streamed vehicle just like server IsRouting.");
 
         Assert(transformPlayout.Contains("track.Queue.Count > 0", StringComparison.Ordinal)
-            && transformPlayout.Contains("MaxVehicleQueue", StringComparison.Ordinal)
-            && transformPlayout.Contains("VehicleCatchUpRate", StringComparison.Ordinal)
             && transformPlayout.Contains("sRiderVehicle", StringComparison.Ordinal)
             && transformPlayout.Contains("sActiveRiders", StringComparison.Ordinal)
             && transformPlayout.Contains("EndVehicleRoute", StringComparison.Ordinal)
@@ -77,10 +74,9 @@ internal static partial class Program
         int dismountIdx = walks.IndexOf("private static bool TryApplyVehicleDismount(", StringComparison.Ordinal);
         Assert(dismountIdx >= 0, "TryApplyVehicleDismount must exist in Walks.cs.");
         string dismountBody = walks.Substring(dismountIdx, Math.Min(3000, walks.Length - dismountIdx));
-        Assert(dismountBody.Contains("StartMirrorWalk", StringComparison.Ordinal)
-            && dismountBody.Contains("ApplyPlacementAndFacing", StringComparison.Ordinal)
+        Assert(dismountBody.Contains("ApplyPlacementAndFacing", StringComparison.Ordinal)
             && dismountBody.Contains("sVehicleDismounts.MarkApplied", StringComparison.Ordinal),
-            "TryApplyVehicleDismount walks smooth in-range kerb offsets via StartMirrorWalk instead of snapping unconditionally.");
+            "TryApplyVehicleDismount places the copy at the kerb and marks the dismount applied.");
 
         int awaitIdx = clientProgram.IndexOf("await EnsureClientShadowStartedAsync(", StringComparison.Ordinal);
         int setRoleIdx = clientProgram.IndexOf("new ClientCommand.SetClientRole(", StringComparison.Ordinal);

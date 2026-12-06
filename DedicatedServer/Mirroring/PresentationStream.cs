@@ -51,23 +51,81 @@ public static class PresentationStream
     public const long FromNowCursor = long.MaxValue / 2;
 
     /// <summary>
-    /// The Sims the stream animates: every Sim standing on a lot a player occupies, plus the claimed
-    /// Sims themselves (with one simulator they are puppets on their owners' clients too).
+    /// Metres around a claimed Sim, or a Sim on an interest lot, within which any other Sim is streamed too. The same
+    /// distance as the mod's <c>stream.world-radius</c> default, which scopes the objects near the targets.
     /// </summary>
-    public static HashSet<ulong> Targets(IReadOnlyDictionary<ulong, int> claims, IReadOnlyList<SimSnapshot> sims)
+    public const float SightRadius = 25f;
+
+    /// <summary>
+    /// A Sim that is already streamed stays streamed out to this distance (the mod's near-object rule:
+    /// <c>max(radius * 1.5, radius + 15)</c>), so one standing at the edge does not join and leave every poll.
+    /// </summary>
+    public static float SightExitRadius => Math.Max(SightRadius * 1.5f, SightRadius + 15f);
+
+    /// <summary>
+    /// The Sims the stream animates: the claimed Sims themselves (with one simulator they are puppets on their
+    /// owners' clients too), every Sim standing on a lot a player occupies, and every Sim a player can see from
+    /// there: one within <see cref="SightRadius"/> of any of those, or within <see cref="SightExitRadius"/> when
+    /// <paramref name="previous"/> already held it. A Sim that steps off the lot to the kerb, or rides away in a
+    /// car, is therefore streamed whole until it is out of sight, not cut at the lot line.
+    /// </summary>
+    public static HashSet<ulong> Targets(
+        IReadOnlyDictionary<ulong, int> claims,
+        IReadOnlyList<SimSnapshot> sims,
+        IReadOnlyCollection<ulong>? previous = null)
     {
         ArgumentNullException.ThrowIfNull(claims);
         ArgumentNullException.ThrowIfNull(sims);
         HashSet<ulong> targets = new(claims.Keys);
         HashSet<ulong> lots = MirroringInterestScope.ComputeInterestLots(claims, sims);
+        lots.Remove(MirroringInterestScope.WorldLotId);
+        List<Vector3Dto> anchors = new();
         foreach (SimSnapshot sim in sims)
         {
             if (sim.LotId is ulong lotId && lots.Contains(lotId))
             {
                 targets.Add(sim.ObjectId);
             }
+
+            if (targets.Contains(sim.ObjectId))
+            {
+                anchors.Add(sim.Position);
+            }
         }
 
+        if (anchors.Count == 0)
+        {
+            return targets;
+        }
+
+        // Distances are measured to the anchors only, never to a Sim that is itself in by sight: the scope does not
+        // chain outward from Sim to Sim.
+        float enter = SightRadius * SightRadius;
+        float exit = SightExitRadius * SightExitRadius;
+        HashSet<ulong> inSight = new();
+        foreach (SimSnapshot sim in sims)
+        {
+            if (targets.Contains(sim.ObjectId))
+            {
+                continue;
+            }
+
+            float nearest = float.PositiveInfinity;
+            foreach (Vector3Dto anchor in anchors)
+            {
+                float dx = sim.Position.X - anchor.X;
+                float dy = sim.Position.Y - anchor.Y;
+                float dz = sim.Position.Z - anchor.Z;
+                nearest = Math.Min(nearest, dx * dx + dy * dy + dz * dz);
+            }
+
+            if (nearest <= enter || (nearest <= exit && previous != null && previous.Contains(sim.ObjectId)))
+            {
+                inSight.Add(sim.ObjectId);
+            }
+        }
+
+        targets.UnionWith(inSight);
         return targets;
     }
 
@@ -178,6 +236,97 @@ public static class PresentationStream
         }
 
         return handles;
+    }
+
+    /// <summary>
+    /// The history chars asked for in one bulk reply (snapshot-drivers, and snapshot-driver "page:" for the boundary
+    /// state). The mod bounds it to what a bulk slot holds and answers control-slot pages when no slot is free.
+    /// </summary>
+    public const int HistoryBulkChars = 200_000;
+
+    /// <summary>The control-slot page a driver's history was always read in; MaxDumpPages counts these.</summary>
+    public const int HistoryPageChars = 1500;
+
+    /// <summary>One driver's part of a snapshot-drivers reply.</summary>
+    internal sealed record DriverHistoryBlock(uint Handle, List<string> Lines, int Next, long Cursor);
+
+    /// <summary>
+    /// "blocks=B" then, per driver, "driver=H;lines=N;next=K;dropped=D;snapshot=T;cursor=C" and its N lines
+    /// (SACS_RECORDER snapshot-drivers; SimsOnlineServerHost.DriverHistoryBatch builds it). Null when the reply is not
+    /// one (a host without the verb); a malformed one throws.
+    /// </summary>
+    internal static List<DriverHistoryBlock>? ParseDriverBlocks(string? report, string token)
+    {
+        if (report == null || !report.StartsWith(SimsOnlineServerHost.DriverHistoryBatch.ReplyHead, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        string[] rows = report.Split('\n');
+        if (!int.TryParse(rows[0].AsSpan(SimsOnlineServerHost.DriverHistoryBatch.ReplyHead.Length), NumberStyles.None,
+                CultureInfo.InvariantCulture, out int count))
+        {
+            throw new InvalidDataException("Invalid driver history batch head.");
+        }
+
+        List<DriverHistoryBlock> blocks = new();
+        int row = 1;
+        for (int i = 0; i < count; i++)
+        {
+            if (row >= rows.Length) throw new InvalidDataException("Driver history batch is short of blocks.");
+            Dictionary<string, string> fields = rows[row].Split(';').Select(part => part.Split('=', 2))
+                .Where(pair => pair.Length == 2).ToDictionary(pair => pair[0], pair => pair[1]);
+            if (!fields.TryGetValue("driver", out string? driverText)
+                || !uint.TryParse(driverText, NumberStyles.None, CultureInfo.InvariantCulture, out uint handle)
+                || !fields.TryGetValue("lines", out string? linesText)
+                || !int.TryParse(linesText, NumberStyles.None, CultureInfo.InvariantCulture, out int lineCount)
+                || !fields.TryGetValue("next", out string? nextText)
+                || !int.TryParse(nextText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int next))
+            {
+                throw new InvalidDataException("Invalid driver history block head.");
+            }
+
+            if (!TrySnapshotCursor(rows[row], token, out long cursor))
+            {
+                throw new InvalidDataException("Driver history block has no frozen cursor.");
+            }
+
+            row++;
+            if (row + lineCount > rows.Length) throw new InvalidDataException("Driver history block is short of lines.");
+            List<string> lines = new(lineCount);
+            for (int k = 0; k < lineCount; k++)
+            {
+                lines.Add(rows[row + k]);
+            }
+
+            row += lineCount;
+            blocks.Add(new DriverHistoryBlock(handle, lines, next, cursor));
+        }
+
+        if (row != rows.Length) throw new InvalidDataException("Driver history batch has rows after its blocks.");
+        return blocks;
+    }
+
+    /// <summary>
+    /// The control-slot pages these lines take, as the mod pages them (a page ends once it holds pageChars); an empty
+    /// history is one page. Keeps the per-driver bound of MaxDumpPages the same whatever size the reply came in.
+    /// </summary>
+    internal static int HistoryPages(IReadOnlyList<string> lines, int pageChars = HistoryPageChars)
+    {
+        int pages = 1;
+        int chars = 0;
+        foreach (string line in lines)
+        {
+            if (chars >= pageChars)
+            {
+                pages++;
+                chars = 0;
+            }
+
+            chars += line.Length + 1;
+        }
+
+        return pages;
     }
 
     /// <summary>"lines=N;next=K" then rows (SACS_RECORDER snapshot-driver); next is -1 at the end.</summary>

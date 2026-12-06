@@ -14,27 +14,11 @@ namespace SimsOnline.Presentation
     // methods fail. The first MissingMethodException (or TypeLoadException) turns the probe off for this module
     // (Available false); other failures are counted and the walk stage goes on.
     //
-    // Two module-side records live here:
-    //   - placements: the module's own placement sites (mirror Pz, walk end snap, posture snap, the reconciler's own)
-    //     note how far they moved a copy and in what context, and the next probe read of that copy takes it (the
-    //     comparator's snap flag);
-    //   - reconcile walks: a rung 1 mirror walk started for a "server walks, copy stands" or position mismatch. When it
-    //     fails, the shell hears of it once and gives a placement next (CopyReconcile.Repaired with done false). A walk
-    //     that dies in its first route action (client 2's car-exit walks, 2026-11-18: every walk ended 1 to 2 ms after
-    //     its start) is walked once more if that is within RetryWithinMs of the first try, then given up the same way;
-    //     the ladder's own budget bounds everything after that.
+    // One module-side record lives here: placements. The module's own placement sites (mirror Pz, posture snap, the
+    // reconciler's own) note how far they moved a copy and in what context, and the next probe read of that copy takes
+    // it (the comparator's snap flag).
     internal static class Reconcile
     {
-        // A fast failure this soon after the first try is walked once more before the placement.
-        internal const long RetryWithinMs = 1000;
-
-        private sealed class Walk
-        {
-            internal ulong ServerId;
-            internal long FirstMs;
-            internal int Retries;
-        }
-
         private sealed class Placed
         {
             internal float Meters;
@@ -44,12 +28,7 @@ namespace SimsOnline.Presentation
         private static bool sMissing;
         private static long sErrors;
         private static string sLastError = "-";
-        private static long sWalks;
-        private static long sRetries;
-        private static long sWalkFailures;
         private static long sPlacements;
-        private static readonly Dictionary<ulong, Walk> sWalksByCopy = new Dictionary<ulong, Walk>();
-        private static readonly Dictionary<ulong, ulong> sRetryDue = new Dictionary<ulong, ulong>();
         private static readonly Dictionary<ulong, Placed> sPlaced = new Dictionary<ulong, Placed>();
 
         internal static bool Available
@@ -68,11 +47,9 @@ namespace SimsOnline.Presentation
             sLastError = what + ":" + ex.GetType().Name;
         }
 
-        // A reset (Walks.Reset): walks and placements in flight are forgotten.
+        // A reset (Walks.Reset): placements in flight are forgotten.
         internal static void Reset()
         {
-            sWalksByCopy.Clear();
-            sRetryDue.Clear();
             sPlaced.Clear();
         }
 
@@ -241,8 +218,7 @@ namespace SimsOnline.Presentation
             }
 
             CultureInfo c = CultureInfo.InvariantCulture;
-            return ";" + report + ";reconcileProbe=walks:" + sWalks.ToString(c) + "/retries:" + sRetries.ToString(c)
-                + "/walkFailures:" + sWalkFailures.ToString(c) + "/placements:" + sPlacements.ToString(c)
+            return ";" + report + ";reconcileProbe=placements:" + sPlacements.ToString(c)
                 + "/errors:" + sErrors.ToString(c) + "/lastError:" + sLastError.Replace(';', ',').Replace('|', '/').Replace('=', '-');
         }
 
@@ -286,92 +262,6 @@ namespace SimsOnline.Presentation
             sPlaced.Remove(localSim);
             context = placed.Context;
             return placed.Meters;
-        }
-
-        // ---- Reconcile walks -------------------------------------------------------------------------------------------
-
-        // A rung 1 mirror walk started on this copy for serverId (a retry keeps the first try's clock).
-        internal static void WalkStarted(ulong localSim, ulong serverId, long nowMs)
-        {
-            Walk walk;
-            if (sWalksByCopy.TryGetValue(localSim, out walk) && walk.ServerId == serverId)
-            {
-                return;
-            }
-
-            walk = new Walk();
-            walk.ServerId = serverId;
-            walk.FirstMs = nowMs;
-            sWalksByCopy[localSim] = walk;
-            sWalks++;
-        }
-
-        internal static bool Walking(ulong localSim)
-        {
-            return sWalksByCopy.ContainsKey(localSim);
-        }
-
-        // The copy's walk runner ended a walk (arrived, or failed after elapsedMs; a plan that failed never started,
-        // elapsedMs 0). Only a reconcile walk is answered: arrived, it is forgotten (the comparator reads the result);
-        // failed fast and within RetryWithinMs of the first try, it is walked once more (RetryDue); else the shell is
-        // told the walk did not run, and the next step is a placement.
-        internal static void WalkEnded(ulong localSim, bool arrived, long elapsedMs, long nowMs)
-        {
-            Walk walk;
-            if (!sWalksByCopy.TryGetValue(localSim, out walk))
-            {
-                return;
-            }
-
-            if (arrived)
-            {
-                sWalksByCopy.Remove(localSim);
-                return;
-            }
-
-            sWalkFailures++;
-            if (walk.Retries == 0 && elapsedMs <= 100 && nowMs - walk.FirstMs <= RetryWithinMs)
-            {
-                walk.Retries++;
-                sRetries++;
-                sRetryDue[localSim] = walk.ServerId;
-                return;
-            }
-
-            sWalksByCopy.Remove(localSim);
-            sRetryDue.Remove(localSim);
-            Repaired(walk.ServerId, false);
-        }
-
-        // Copies whose reconcile walk is due to be walked once more (the caller takes each: TakeRetry).
-        internal static ulong[] RetriesDue()
-        {
-            ulong[] copies = new ulong[sRetryDue.Count];
-            sRetryDue.Keys.CopyTo(copies, 0);
-            return copies;
-        }
-
-        internal static ulong TakeRetry(ulong localSim)
-        {
-            ulong serverId;
-            if (!sRetryDue.TryGetValue(localSim, out serverId))
-            {
-                return 0uL;
-            }
-
-            sRetryDue.Remove(localSim);
-            return serverId;
-        }
-
-        // The retry could not start: the shell hears the walk did not run (a placement next).
-        internal static void RetryFailed(ulong localSim)
-        {
-            Walk walk;
-            if (sWalksByCopy.TryGetValue(localSim, out walk))
-            {
-                sWalksByCopy.Remove(localSim);
-                Repaired(walk.ServerId, false);
-            }
         }
 
         private static class Shell

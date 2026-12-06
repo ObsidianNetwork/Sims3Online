@@ -42,17 +42,16 @@ internal static partial class Program
         Assert(FollowTrace.Hash(field) == FollowTrace.Hash(new string(field.ToCharArray())) && FollowTrace.Hash(field) != FollowTrace.Hash(field + "0"),
             "stable for the same field text");
 
-        // Eight walks per copy, newest first; a fallback set after the walk began.
+        // Eight walks per copy, newest first.
         for (ulong h = 78uL; h < 88uL; h++)
         {
-            trace.Begin(sim, h, "-", null, h == 87uL ? null : "lay-refused");
+            trace.Begin(sim, h, "-", null, h == 87uL ? "own-plan-failed:UserCanceled" : "lay-refused");
         }
 
-        trace.Fallback(sim, "fast-fail:UserCanceled");
         Assert(trace.WalkCount(sim) == FollowTrace.WalksPerCopy, "8 walks per copy");
         string walks = trace.Read(sim, false);
         string[] each = walks.Split(',');
-        Assert(each.Length == 8 && each[0] == "h:87/hash:-/legs:-/fb:fast-fail:UserCanceled/steps:0" && each[7].StartsWith("h:80/", StringComparison.Ordinal),
+        Assert(each.Length == 8 && each[0] == "h:87/hash:-/legs:-/fb:own-plan-failed:UserCanceled/steps:0" && each[7].StartsWith("h:80/", StringComparison.Ordinal),
             "newest first, the oldest two dropped: " + walks);
         Assert(trace.Read(sim, true).Contains("/at:-", StringComparison.Ordinal), "an empty ring reads '-'");
 

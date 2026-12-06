@@ -397,7 +397,7 @@ namespace SimsOnlineServerHost
             }
 
             string kind = f[1];
-            if (kind == "Pz" || kind == "Rs" || kind == "Rt" || kind == "Rte" || kind == "Rx" || kind == "Rh" || kind == "Ru" || kind == "Rn" || kind == "Ne" || kind == "Vp")
+            if (kind == "Pz" || kind == "Rs" || kind == "Rt" || kind == "Rte" || kind == "Rx" || kind == "Rh" || kind == "Ru" || kind == "Ne" || kind == "Vp")
             {
                 return;
             }

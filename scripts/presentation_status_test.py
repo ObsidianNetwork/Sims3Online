@@ -120,6 +120,8 @@ class PresentationStatusTests(unittest.TestCase):
         source = status.source(route_tasks=True)
         self.assertIn("RouteTaskCensus.DetailsLoaded()", source)
         self.assertIn("class RouteTaskCensus", source)
+        self.assertIn('.Append(" @ ").Append(frame.Length > 0 ? frame : "-")', status.TEMPLATE,
+                      "a statusError names the frame that threw")
         self.assertIn('GetField("mObjHash"', source)
         self.assertEqual(source.count("using System.Collections;"), 1)
         result = {"verdict": "INCOMPLETE"}
@@ -246,6 +248,17 @@ class PresentationStatusTests(unittest.TestCase):
                     "7|42|99|1|1|extra", "7|42|99|1|1\n7|42|100|1|1"):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 status.parse(self.portal_fields(row), route_task_portals=True)
+
+    def test_route_tokens_link_to_the_live_callback_and_survive_without_one(self):
+        f = self.portal_fields("")
+        self.assertNotIn("routeOrder", status.parse(f, route_task_portals=True))  # archived, no order observation
+        f[("-", "routeOrderModule")] = ["508a0f97-ceb4-46d8-9476-3c08a095e2ed"]
+        f[("-", "routeOrderHex")] = ["42|0|99|99|333|1|0|0|0\n43|7|77|0|123|0|0|0|0".encode().hex()]
+        parsed = status.parse(f, route_task_portals=True)
+        self.assertEqual([row["retainedTaskId"] for row in parsed["routeOrder"]], [99, 0])
+        f[("-", "routeOrderHex")] = ["43|0|99|99|333|1|0|0|0".encode().hex()]
+        with self.assertRaisesRegex(ValueError, "differs from the observed task"):
+            status.parse(f, route_task_portals=True)
         for name, value in (("routePortalObjects", "1025"), ("routePortalObjects", "0"),
                             ("routePortalObjects", "02"), ("routePortalComponentsMissing", "3"),
                             ("routePortalComponentsMissing", "2"), ("routePortalWaitersHex", "gg"),
@@ -307,9 +320,10 @@ class PresentationStatusTests(unittest.TestCase):
 
     def test_native_partial_error_never_produces_complete_status(self):
         f = fields()
-        f[("-", "statusError")] = ["InvalidOperationException:failed"]
-        with self.assertRaises(ValueError):
+        f[("-", "statusError")] = ["InvalidOperationException:retained route detail unreadable at entry-flags @ Detail ()"]
+        with self.assertRaises(ValueError) as failed:
             status.parse(f)
+        self.assertIn("unreadable at entry-flags @ Detail", str(failed.exception), "the reason, not only that it failed")
 
     def test_capture_retains_raw_failure_and_probe_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -337,6 +351,26 @@ class PresentationStatusTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "INCOMPLETE")
         self.assertEqual(result["error"], "process unavailable")
         self.assertEqual(result["raw"], [])
+
+    def test_capture_forwards_deadline_to_real_probe_transport_and_keeps_timeout(self):
+        probe = Path(__file__).resolve()
+        with patch.object(sim_compare.subprocess, "run", side_effect=subprocess.TimeoutExpired("bridgectl", 7)) as run:
+            result = status.capture("127.0.0.1:1", probe, timeout=7)
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+        self.assertEqual(result["verdict"], "INCOMPLETE")
+        self.assertIn("timed out", result["error"])
+
+    def test_route_order_retains_missing_callbacks_and_unavailable_legacy_ids(self):
+        rows = status.route_order_rows("42|2|101|0|333|1|1|1|0\n42|2|-|202|-|0|0|0|0")
+        self.assertEqual(rows[0], {"owner": 42, "generation": 2, "registeredTaskId": 101, "retainedTaskId": 0,
+                                   "serverRouteHandle": 333, "nativeWork": True, "cancelled": True,
+                                   "stopSent": True, "finished": False})
+        self.assertEqual((rows[1]["registeredTaskId"], rows[1]["retainedTaskId"], rows[1]["serverRouteHandle"]),
+                         (None, 202, None))
+        self.assertEqual(status.route_order_rows(""), [])
+        for bad in ("42|2|101|-|333|1|1|1|0", "42|2|101|0|333|1|1|1", "0|2|-|0|-|1|1|1|0"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                status.route_order_rows(bad)
 
     def test_existing_receipt_refuses_before_any_native_work(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -253,20 +253,8 @@ namespace SimsOnline.Presentation
         }
     }
 
-    // Lane C: what each path of the walk kinds and Rn did (internal documentation, piece 3). The handlers in
-    // Walks.cs (engine-bound) name the path they took; the answers live here, engine-free, so the tests read the table.
-    internal enum TurnPath
-    {
-        Malformed,      // too few fields, or no facing in the line
-        Unbound,
-        NotASim,
-        Fenced,         // held behind the copy's attachment fence (Attachments.HoldFollowing)
-        FenceRefused,   // fenced, and the hold refused it (no run to follow, a faulted owner, a full hold)
-        Aligned,        // the copy already faces the server's way
-        Held,           // walking, on an object, on rails or switched off: the mirror's settle turns it at rest
-        Started         // the copy's own turn in place is under way
-    }
-
+    // Lane C: what each path of the walk kinds did (internal documentation, piece 3). The handlers in Walks.cs
+    // (engine-bound) name the path they took; the answers live here, engine-free, so the tests read the table.
     internal enum RouteStartPath
     {
         Receipt,             // a boundary route receipt (not a native route line), stored
@@ -276,7 +264,6 @@ namespace SimsOnline.Presentation
         Fenced,
         FenceRefused,
         AttachmentOwnsRoot,  // a transform parent or slot owns the copy's root: no walk for this line
-        Rails,               // walk.rails: the copy follows the position lines, no walk
         NextLeg,             // the next leg of the walk the copy is on, to the same goal
         Started,             // the copy's walk task is registered
         AfterCurrent,        // the copy finishes (or stops) its current walk, then walks this one
@@ -291,34 +278,16 @@ namespace SimsOnline.Presentation
         Unbound,
         Fenced,
         FenceRefused,
-        RailsEnded,          // a walk on rails ends where its last position line put the copy
         VehicleHeld,         // vehicle ownership holds this Sim or an older route end does not match SourceRoutes
         NoWalk,              // the copy has no walk of its own for this end
-        Placed,              // the copy's walk had ended: it is at the server's end (snapped, or within walk.end-snap)
-        SnapWaits,           // a stopped walk's end snap waits (walk.stop-snap-defer)
+        Placed,              // the copy's walk had ended: it is at the server's end
         AttachmentOwnsRoot,  // the snap was left to an attachment
         PlaceFailed,         // the snap threw
-        StillWalking         // the copy is still on its walk: its end, or the overrun stop, places it
+        StillWalking         // the copy is still on its walk: its end places it
     }
 
     internal static class WalkAnswers
     {
-        internal static ApplyAnswer Turn(TurnPath path)
-        {
-            switch (path)
-            {
-                case TurnPath.Malformed: return ApplyAnswer.Rejected(ApplyWhy.Malformed);
-                case TurnPath.Unbound: return ApplyAnswer.Rejected(ApplyWhy.Unbound);
-                case TurnPath.NotASim: return ApplyAnswer.Rejected(ApplyWhy.NotASim);
-                case TurnPath.Fenced: return ApplyAnswer.Deferred(ApplyWhy.Attachment);
-                case TurnPath.FenceRefused: return ApplyAnswer.Rejected(ApplyWhy.Attachment);
-                case TurnPath.Aligned: return ApplyAnswer.Applied();
-                case TurnPath.Held: return ApplyAnswer.Deferred(ApplyWhy.MirrorSettle);
-                case TurnPath.Started: return ApplyAnswer.Deferred(ApplyWhy.Turn);
-                default: return default(ApplyAnswer);
-            }
-        }
-
         internal static ApplyAnswer RouteStart(RouteStartPath path)
         {
             switch (path)
@@ -330,7 +299,6 @@ namespace SimsOnline.Presentation
                 case RouteStartPath.Fenced: return ApplyAnswer.Deferred(ApplyWhy.Attachment);
                 case RouteStartPath.FenceRefused: return ApplyAnswer.Rejected(ApplyWhy.Attachment);
                 case RouteStartPath.AttachmentOwnsRoot: return ApplyAnswer.Deferred(ApplyWhy.Attachment);
-                case RouteStartPath.Rails: return ApplyAnswer.Applied();
                 case RouteStartPath.NextLeg: return ApplyAnswer.Applied();
                 case RouteStartPath.Started: return ApplyAnswer.Applied();
                 case RouteStartPath.AfterCurrent: return ApplyAnswer.Deferred(ApplyWhy.ClientWalk);
@@ -349,11 +317,9 @@ namespace SimsOnline.Presentation
                 case RouteEndPath.Unbound: return ApplyAnswer.Rejected(ApplyWhy.Unbound);
                 case RouteEndPath.Fenced: return ApplyAnswer.Deferred(ApplyWhy.Attachment);
                 case RouteEndPath.FenceRefused: return ApplyAnswer.Rejected(ApplyWhy.Attachment);
-                case RouteEndPath.RailsEnded: return ApplyAnswer.Applied();
                 case RouteEndPath.VehicleHeld: return ApplyAnswer.Applied();
                 case RouteEndPath.NoWalk: return ApplyAnswer.Rejected(ApplyWhy.NoWalk);
                 case RouteEndPath.Placed: return ApplyAnswer.Applied();
-                case RouteEndPath.SnapWaits: return ApplyAnswer.Deferred(ApplyWhy.StopSnap);
                 case RouteEndPath.AttachmentOwnsRoot: return ApplyAnswer.Deferred(ApplyWhy.Attachment);
                 case RouteEndPath.PlaceFailed: return ApplyAnswer.Faulted(ApplyWhy.RouteTask);
                 case RouteEndPath.StillWalking: return ApplyAnswer.Deferred(ApplyWhy.ClientWalk);

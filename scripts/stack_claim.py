@@ -84,6 +84,27 @@ def main_checkout() -> Path:
 
 
 CLAIM = main_checkout() / ".omo" / "run" / "stack-claim.txt"
+_OWN_CLAIM = CLAIM
+# A copy of the claim outside the repository, where a tester kit's controller and join.ps1 can find it: they refuse to
+# join a server on this computer while it names a holder (SimsOnline.Client/KitJoinGuard.cs; 2026-12-05, a kit check's
+# controller joined the live server as player 1 and ended the holder's suite).
+MIRROR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SimsOnline-dev" / "stack-claim.txt"
+
+
+def mirror(to: Path | None = None) -> None:
+    """Make the copy say what CLAIM says (gone when there is no claim). Without `to`, only for the real claim file: a
+    test that points CLAIM elsewhere leaves the computer's copy alone. Never fails the caller."""
+    if to is None and CLAIM is not _OWN_CLAIM:
+        return
+    target = MIRROR if to is None else to
+    try:
+        if CLAIM.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(CLAIM.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
 STALE_HOURS = 4
 DOWN_REFUSED = "stackctl down refused"  # the first words of down_refusal()
 
@@ -377,6 +398,7 @@ def claim_for(session: str, purpose: str, now: datetime) -> None:
     """Write the claim and take session out of the line."""
     CLAIM.parent.mkdir(parents=True, exist_ok=True)
     CLAIM.write_text(f"{format_line(session, now, purpose)}\nworktree {WORKTREE}\n", encoding="utf-8")
+    mirror()
     turn_path().unlink(missing_ok=True)
     queue = read_queue()
     if any(entry[0] == session for entry in queue):
@@ -622,4 +644,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    mirror()  # after a release, and so that any status call brings a stale copy up to date
+    sys.exit(code)

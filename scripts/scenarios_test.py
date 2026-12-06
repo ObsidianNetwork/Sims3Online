@@ -31,6 +31,7 @@ import routing_evidence as routing  # noqa: E402
 _RUN, _PYTHON, _ENSURE_PLAYER2, _LEDGER_RECORD = subprocess.run, sc.python, sc.ensure_player2, sc.ledger_record
 _ENSURE_PLAYER = sc.ensure_player
 _RESET_CHECK = sc.reset_check
+_WAIT_START = sc.reset_start.wait_for_start
 _SELECT_SERVER_SIM = sc.select_server_sim
 _DIAG_STATE = sc.diag_state
 _PHYSICAL_FORK_CENSUS = quick_loop.physical_fork_census
@@ -57,6 +58,7 @@ def setUpModule() -> None:
     sc.ensure_player = lambda player, sim: (True, f"player {player} on {sim}")
     # the reset's last check reads both games' Sims and conversations: offline everything the reset left is fine
     sc.reset_check = lambda sims, players, clients: ([], ["reset check: offline"])
+    sc.reset_start.wait_for_start = lambda *a, **kw: ([], ["native start: offline"])
     sc.select_server_sim = lambda name="Jennifer": f"server selected: {name} (OK)"
     sc.ledger_record = lambda: None  # health() notes the change set in the main checkout's ledger: not from tests
     sc.diag_state = lambda endpoint: None  # the reset's speed check reads DIAG_STATE in process: no game answers here
@@ -69,6 +71,7 @@ def tearDownModule() -> None:
     sc.WATCHDOG = True
     sc.ensure_player = _ENSURE_PLAYER
     sc.reset_check = _RESET_CHECK
+    sc.reset_start.wait_for_start = _WAIT_START
     sc.select_server_sim = _SELECT_SERVER_SIM
     sc.diag_state = _DIAG_STATE
     quick_loop.physical_fork_census = _PHYSICAL_FORK_CENSUS
@@ -773,6 +776,24 @@ class ArmSets(unittest.TestCase):
                              ["retune walk.track=2 after the restart: error=not answering"])
         with mock.patch.object(sc, "RUN_TUNES", []), mock.patch.object(sc, "tune") as none:
             self.assertEqual(sc.retune_restarted([sc.CLIENT]), [])
+        none.assert_not_called()
+
+    def test_retune_lost_sets_the_run_tunes_again_only_where_a_reset_restart_lost_them(self) -> None:
+        other = "127.0.0.1:59999"
+        lists = {sc.CLIENT: {"walk.track": "2"}, other: {"walk.track": "0"}, sc.SERVER: {}}
+        with mock.patch.object(sc, "RUN_TUNES", ["walk.track=2", "server:x=1"]), \
+                mock.patch.object(sc, "tune_endpoints", side_effect=lambda side: {"client": [sc.CLIENT, other],
+                                                                                 "server": [sc.SERVER]}.get(side)), \
+                mock.patch.object(sc, "tunable_values", side_effect=lambda e: lists[e]) as reads, \
+                mock.patch.object(sc, "side_of", side_effect=lambda e: "client2" if e == other else "client"), \
+                mock.patch.object(sc, "tune", side_effect=lambda e, n, v=None: f"[x] {n}={v} (default 0)") as sets:
+            notes = sc.retune_lost()
+        # the client that kept it and the server that did not answer the list read are left alone
+        self.assertEqual([c.args for c in sets.call_args_list], [(other, "walk.track", "2")])
+        self.assertEqual(notes, ["client2: walk.track was 0, set to 2: [x] walk.track=2 (default 0)"])
+        self.assertEqual(reads.call_count, 3)  # one list read per game
+        with mock.patch.object(sc, "RUN_TUNES", []), mock.patch.object(sc, "tunable_values") as none:
+            self.assertEqual(sc.retune_lost(), [])
         none.assert_not_called()
 
     def test_holds_on_an_unchanged_process_make_no_mod_call(self) -> None:
@@ -2640,6 +2661,14 @@ class Probes(unittest.TestCase):
             with self.subTest(code=code, text=text), mock.patch.object(sc, "python", return_value=(code, text)):
                 self.assertEqual(sc.probe_reply("host:1234", "fixture.cs"), {})
 
+    def test_checked_probe_distinguishes_bridge_refusal_and_missing_reply(self) -> None:
+        for reply, reason in (((1, '{"accepted":false,"reason":"endpoint is busy"}'), "endpoint is busy"),
+                              ((1, "failed to compile probe"), "failed to compile probe"),
+                              ((0, '{"accepted":true,"probe":{"error":true}}'), "failed native probe report")):
+            with self.subTest(reason=reason), mock.patch.object(sc, "python", return_value=reply):
+                with self.assertRaisesRegex(ValueError, reason):
+                    sc.checked_probe_reply("host:1234", "fixture.cs")
+
     @unittest.skipIf(crash_catch is None, 'internal crash_catch/gc_watch excluded in mirror')
     def test_probe_failures_never_stop_a_run(self) -> None:
         with mock.patch.object(crash_catch, "debugger_kinds", side_effect=OSError("no access")):
@@ -2906,6 +2935,18 @@ class TwoClients(unittest.TestCase):
         self.assertEqual(record["verdict"], "BLOCKED")
         self.assertIn("err=target not found", record["failures"][0])
         self.assertNotIn(("quick", "hud:2:5:hudQueue=1"), calls)  # the rest is skipped
+
+    def test_two_chairs_binds_the_pair_before_waiting_for_either_sit(self) -> None:
+        import client_pick
+        pair, *remaining = json.loads((sc.SCENARIOS / "two-chairs.json").read_text())["steps"]
+        self.assertEqual(remaining[:2], ["until:server:Jennifer:SittingPosture:45", "until:server:Pablo:SittingPosture:45"])
+        with mock.patch.object(self, "SPEC", {**self.SPEC, "steps": [pair, "hud:2:5:hudQueue=1"]}), \
+                mock.patch.object(client_pick, "pick_pair", return_value=(1, "client 2 unavailable")) as bind:
+            record, calls = self.run_two({"1": 0, "2": 0})
+        bind.assert_called_once_with([sc.compare_client.resolve("1"), sc.compare_client.resolve("2")],
+                                     "ChairDining", "Sit", "Jennifer", sc.probe_reply)
+        self.assertEqual(record["verdict"], "BLOCKED")
+        self.assertNotIn(("quick", "hud:2:5:hudQueue=1"), calls)
 
     def run_steps(self, failing: str) -> tuple[dict, list[str]]:
         """A scenario whose step `failing` fails; the quick steps it ran."""
@@ -3329,6 +3370,8 @@ class ResetStart(unittest.TestCase):
             if "--place-all" in args:
                 return 0, "placed=Jennifer,Pablo"
             if "--clear" in args:
+                if any("--place-all" in c for c in calls):
+                    return 0, self.IDLE[args[0]]  # the post-place check: on its spot
                 return 0, ("released=- held=Jennifer,Pablo " if args[0] == "Jennifer" else "") + first[args[0]]
             return 0, reads[args[0]].pop(0)
 
@@ -3347,9 +3390,33 @@ class ResetStart(unittest.TestCase):
     def places(calls: list[list[str]]) -> list[int]:
         return [i for i, c in enumerate(calls) if "--place-all" in c]
 
+    def test_reset_records_each_games_actual_placed_actor_before_arming(self) -> None:
+        receipt = {"targets": {"Jennifer": self.HOME["Jennifer"]}}
+        events = []
+
+        def invoke(script, *args, **kwargs):
+            if "--place-all" not in args:
+                return 0, self.IDLE[args[0]]
+            endpoint = args[args.index("--endpoint") + 1]
+            events.append(endpoint)
+            self.assertIn("--place-proof", args)
+            self.assertEqual(args[args.index("--place-proof") + 1], "Jennifer")
+            local = 70 + len(events)
+            seq = 200 if endpoint == sc.SERVER else 0
+            return 0, f"placed=Jennifer placeProof=Jennifer,{local},100,45.898,{seq}"
+
+        with mock.patch.object(sc, "python", invoke), mock.patch.object(sc.time, "sleep"), \
+                mock.patch.object(sc, "start_spots", return_value=self.HOME), \
+                mock.patch.object(sc, "camera", return_value=[]):
+            sc.reset(clients=["c1", "c2"], start_proof=receipt)
+        self.assertEqual(events, [sc.SERVER, "c1", "c2"])
+        self.assertEqual(receipt["placements"][sc.SERVER]["Jennifer"][3], 200)
+        self.assertEqual(receipt["placements"]["c2"]["Jennifer"], (73, 100, 45.898, 0))
+
     def test_an_idle_household_is_placed_without_a_read(self) -> None:
         calls, note, log = self.run_reset(self.IDLE, {})
-        self.assertEqual(len(calls), 4)  # the two first calls, then one place on the server and one on the client
+        # the two first calls, one place on the server and one on the client, then each Sim's post-place check
+        self.assertEqual(len(calls), 6)
         self.assertEqual(self.places(calls), [2, 3])
         self.assertEqual(note, {})
         self.assertNotIn("start:", log)
@@ -3389,6 +3456,35 @@ class ResetStart(unittest.TestCase):
         self.assertEqual(sc.camera_games("server", endpoints), {"server": sc.SERVER})
         self.assertEqual(sc.camera_games("server,2", endpoints), {"server": sc.SERVER, "client 2": endpoints["2"]})
         self.assertEqual(list(sc.camera_games("all", endpoints)), ["server", "client 1", "client 2"])
+
+    def test_an_idle_step_waits_for_the_queue_to_empty_and_has_a_deadline(self) -> None:
+        clock = [0.0]
+        slept: list[float] = []
+        asked: list[tuple[str, float]] = []
+
+        def wait(name: str, left: float) -> dict[str, str]:
+            asked.append((name, left))
+            clock[0] += 7.0 if name == "Pablo" else 50.0
+            return {"actor": name, "was": "-", "queued": "0"} if clock[0] <= 30.0 else {"actor": name, "was": "RecycleNewspaper", "queued": "1"}
+
+        text, late = sc.idle_step("Pablo:30", wait=wait, sleep=slept.append, now=lambda: clock[0])
+        self.assertIsNone(late)
+        self.assertEqual(text, "Pablo idle after 7 s")
+        self.assertEqual(slept, [sc.IDLE_SHOWN_S])  # the clients get the end of the stream before the compare
+        self.assertEqual(asked, [("Pablo", 30.0)])
+
+        clock[0], slept[:], asked[:] = 0.0, [], []
+        text, late = sc.idle_step("Pablo, Jennifer:30", wait=wait, sleep=slept.append, now=lambda: clock[0])
+        self.assertEqual(asked, [("Pablo", 30.0), ("Jennifer", 23.0)])  # one deadline for all of them
+        self.assertIn("Jennifer still busy after 30 s (running RecycleNewspaper, queued 1)", late or "")
+        self.assertIn("Pablo idle after 7 s", text)
+        self.assertEqual(slept, [])  # nothing to wait for the clients to show
+
+        self.assertEqual(sc.idle_step("Pablo", wait=lambda name, left: asked.append((name, left)) or {"was": "-", "queued": "0"},
+                                      sleep=slept.append, now=lambda: 0.0)[1], None)
+        self.assertEqual(asked[-1], ("Pablo", sc.IDLE_S))
+        self.assertIsNotNone(sc.idle_step(":30")[1])
+        self.assertIsNotNone(sc.idle_step("Pablo:soon")[1])
 
     def test_the_fields_of_a_read_and_who_is_busy(self) -> None:
         self.assertAlmostEqual(sc.off_spot(sc.act_fields("actor=Pablo at=1127.40,989.70"), [1127.4, 988.9]), 0.8)
@@ -3703,6 +3799,12 @@ class Households(unittest.TestCase):
         self.assertEqual(sc.player2_for({}, ["1", "2"]), "Pablo")
         self.assertEqual(sc.player2_for({}, ["1"]), "")
 
+    def test_conv_client_cancel_claims_iliana(self) -> None:
+        """Suite 11: unclaimed, Iliana is the server's townie and its game sent her home mid-test; player 2 claims
+        her, so the cancel runs on a claimed pair (the go-home gate's scope)."""
+        spec = sc.load(["conv-client-cancel"])[0]
+        self.assertEqual(sc.players_for(spec, ["1"]), {"2": "Iliana"})
+
     def test_players_for_three_players(self) -> None:
         """"players" names each later player's Sim; "player2" is player 2's short form; player 3 has no
         default Sim."""
@@ -3793,6 +3895,34 @@ class Households(unittest.TestCase):
         self.assertEqual(step.call_count, 1)
         self.assertFalse(ok)
         self.assertTrue(text.endswith("player 2 now on Pablo"))
+
+    def test_a_step_that_times_out_is_its_scenarios_failure_not_the_runs_end(self) -> None:
+        # run 20261205-170603 died at 14 of 51: a late join's rejoin step outlived its 900 s
+        timeout = subprocess.TimeoutExpired(["quick_loop.py"], 900)
+        with mock.patch.object(sc, "quick_run", side_effect=timeout):
+            code, text = sc.quick_step("rejoin:paused")
+        self.assertEqual(code, 124)
+        self.assertIn("rejoin:paused timed out after 900 s", text)
+
+    def test_ensure_player_selects_again_when_the_selection_lags_the_rejoins_claim(self) -> None:
+        # run 20261205-143508: the rejoin claimed Pablo (sim_claimed) but the game still had Jennifer selected
+        # seconds later, while the controller re-asserts its claim only every 30 s
+        import household_read
+
+        reads = [{"active": {"name": n}, "error": None} for n in ("Iliana", "Jennifer", "Pablo")]
+        claims = [(False, "player 2 claim mismatch"), (True, "claims=272"), (True, "claims=272")]
+        with (
+            mock.patch.object(household_read, "read", side_effect=reads),
+            mock.patch.object(sc, "ensure_player_claim", side_effect=claims),
+            mock.patch.object(sc, "reselect_player", return_value=True) as reselect,
+            mock.patch.object(sc, "quick_step", return_value=(0, "client 2 claimed in 70s")) as step,
+        ):
+            ok, text = _ENSURE_PLAYER("2", "Pablo")
+        self.assertTrue(ok)
+        step.assert_called_once_with("rejoin:2:as=Pablo")
+        reselect.assert_called_once_with("2", "Pablo")
+        self.assertIn("player 2 now on Jennifer", text)
+        self.assertIn("player 2 selection lagged its claim of Pablo: selected again, now on Pablo", text)
 
     @mock.patch.object(sc, "ensure_player_claim", return_value=(True, "claims=123"))
     @mock.patch.object(sc, "reselect_player", return_value=False)
@@ -3908,6 +4038,8 @@ class Households(unittest.TestCase):
                 return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=0 at=968.00,1076.00"
             if args[0] == "Iliana" and len(args) == 1:
                 return 0, "actor=Iliana was=- queued=0 autonomyOff=1 room=0 at=968.60,1076.00"
+            if args[0] == "Pablo":  # no park spot: placed on his home spot
+                return 0, "actor=Pablo was=- queued=0 autonomyOff=1 room=3 at=1127.40,988.90"
             return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
 
         def fake_camera(on: dict[str, str], target: str, distance: float = 1.0, level: str = "") -> list[str]:
@@ -3930,6 +4062,70 @@ class Households(unittest.TestCase):
         self.assertEqual(order.count("place"), 6)  # 3 endpoints initially + 3 endpoints after post-place drift
         self.assertLess(order.index("post-clear:Iliana"), order.index(f"select:{self.C2}:1416"))
         self.assertLess(order.index(f"select:{self.C2}:1416"), order.index("camera"))
+
+    def test_reset_park_places_again_an_idle_sim_the_game_moved_off_its_spot(self) -> None:
+        # Suite 7 conv-save-stale (2026-12-06): the server's Gunther was idle but 1.19 m off his park spot after the
+        # place (a RouteAway that had already ended), and the reset check failed on it.
+        order: list[str] = []
+        park = {"Jennifer": [968.0, 1072.5, 0.0, 1.0], "Gunther": [971.0, 1074.25, -1.0, 0.0]}
+        gunther_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs) -> tuple[int, str]:
+            if "--place-all" in args:
+                order.append("place")
+                return 0, "placed=Jennifer,Gunther"
+            if args[0] == "Gunther" and "--clear" in args:
+                if "place" not in order:
+                    return 0, "actor=Gunther was=- queued=0 autonomyOff=1 room=0 at=971.00,1074.25"
+                gunther_clears[0] += 1
+                at = "971.00,1073.06" if gunther_clears[0] == 1 else "971.00,1074.25"
+                return 0, f"actor=Gunther was=- queued=0 autonomyOff=1 room=0 at={at}"
+            if args[0] == "Gunther" and len(args) == 1:
+                return 0, "actor=Gunther was=- queued=0 autonomyOff=1 room=0 at=971.00,1073.06"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=968.00,1072.50"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            (Path(tmp) / "park.json").write_text(json.dumps(park), encoding="utf-8")
+            with mock.patch.object(sc, "HOME", home), mock.patch.object(sc, "python", fake_python), \
+                    mock.patch.object(sc.time, "sleep"), mock.patch.object(sc, "settle") as settle, \
+                    mock.patch.object(sc, "camera", return_value=[]):
+                log = sc.reset("park", [self.C1], household=["Jennifer", "Gunther"])
+        settle.assert_any_call("Gunther")
+        self.assertIn("post-place: actor=Gunther was=- queued=0 autonomyOff=1 room=0 at=971.00,1073.06", log)
+        self.assertEqual(order.count("place"), 4)  # server and client, then again after the drift
+        self.assertEqual(gunther_clears[0], 2)
+
+    def test_reset_home_places_again_an_idle_sim_the_game_moved_off_its_spot(self) -> None:
+        # Suite 20261206-123506 two-hud-server-away and two-lots-apart: the server's Jennifer idle 1.188 m off her home
+        # spot after the place; the post-place check ran only for a scenario's own start, so the home reset failed.
+        order: list[str] = []
+        jennifer_clears = [0]
+
+        def fake_python(script: str, *args: str, **kwargs) -> tuple[int, str]:
+            if "--place-all" in args:
+                order.append("place")
+                return 0, "placed=Jennifer,Pablo"
+            if args[0] == "Jennifer" and "--clear" in args:
+                if "place" not in order:
+                    return 0, "actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at=1128.40,988.00"
+                jennifer_clears[0] += 1
+                at = "1128.40,989.19" if jennifer_clears[0] == 1 else "1128.40,988.00"
+                return 0, f"actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at={at}"
+            if args[0] == "Jennifer" and len(args) == 1:
+                return 0, "actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at=1128.40,989.19"
+            return 0, f"actor={args[0]} was=- queued=0 autonomyOff=1 room=0 at=1127.40,988.90"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.files(tmp)
+            with mock.patch.object(sc, "HOME", home), mock.patch.object(sc, "python", fake_python), \
+                    mock.patch.object(sc.time, "sleep"), mock.patch.object(sc, "settle") as settle, \
+                    mock.patch.object(sc, "camera", return_value=[]):
+                log = sc.reset(None, [self.C1])
+        settle.assert_any_call("Jennifer")
+        self.assertIn("post-place: actor=Jennifer was=- queued=0 autonomyOff=1 room=0 at=1128.40,989.19", log)
+        self.assertEqual(order.count("place"), 4)  # server and client, then again after the drift
+        self.assertEqual(jennifer_clears[0], 2)
 
     def test_a_player_2_that_never_lands_on_its_sim_fails_the_reset_before_it(self) -> None:
         # a player that is not on the Sim the scenario is about is the reset's failure, not the scenario's
@@ -3973,6 +4169,32 @@ class Households(unittest.TestCase):
         self.assertEqual([c.args[0] for c in check.call_args_list], ["Langerak", "Langerak"])
         self.assertEqual(check.call_args.args[2], ["1", "2"])
         self.assertEqual(record["failures"], ["households: client 2: Langerak funds 3400 (server 3906)"])
+
+    @staticmethod
+    def _funds(value: int) -> dict:
+        return {"households": {"Langerak": {"funds": value}}, "pairs": {}, "error": None}
+
+    def test_a_client_a_publish_behind_agrees_on_the_next_read(self) -> None:
+        # run 20261206-021809, two-families-late-join: the server's 5083 -> 5209 just before the check, the clients'
+        # apply 9 s later.
+        import household_read
+        replies = iter([self._funds(5209), self._funds(5083), self._funds(5209), self._funds(5209)])
+        with mock.patch.object(household_read, "read", side_effect=lambda *a: next(replies)), \
+                mock.patch.object(household_read, "summary", return_value=[]), \
+                mock.patch.object(sc.time, "sleep") as slept:
+            diffs, _ = sc.households_check("Langerak", {"1": "c1"}, ["1"])
+        self.assertEqual(diffs, [])
+        self.assertEqual(slept.call_count, 1)
+
+    def test_a_client_that_stays_different_still_fails(self) -> None:
+        import household_read
+        clock = iter(range(0, 1000, 5))
+        with mock.patch.object(household_read, "read",
+                               side_effect=lambda endpoint, *a: self._funds(5209 if endpoint == sc.SERVER else 5083)), \
+                mock.patch.object(household_read, "summary", return_value=[]), \
+                mock.patch.object(sc.time, "sleep"), mock.patch.object(sc.time, "time", side_effect=lambda: next(clock)):
+            diffs, _ = sc.households_check("Langerak", {"1": "c1"}, ["1"])
+        self.assertEqual(diffs, ["client 1: Langerak funds 5083 (server 5209)"])
 
 
 class ResetGate(unittest.TestCase):
@@ -4100,6 +4322,16 @@ class ResetGate(unittest.TestCase):
         problems, _, _, _ = self.clean(sims={"Jennifer": [queued, queued, still], "Pablo": [self.state("Pablo")]})
         self.assertEqual(problems, ["reset: Jennifer: left in SocializingPosture (its stand-up ran and it did not get up)"])
 
+    def test_an_interaction_still_running_after_the_settle_is_cancelled_again(self) -> None:
+        # burnt-floor in 20261205-074503: Eat's exit queued Sink+WashDishes after the reset's clear
+        eating = {"actor": "Jennifer", "was": "Sink+WashDishes", "queued": "1"}
+        idle = {"actor": "Jennifer", "was": "-", "queued": "0"}
+        reads = iter([eating, idle])
+        with mock.patch.object(sc, "sim_state", side_effect=lambda name, clear=False: next(reads)) as state, \
+                mock.patch.object(sc, "settle", return_value=eating):
+            self.assertEqual(sc.reset_state("Jennifer"), idle)
+        self.assertEqual(state.call_args_list[-1], mock.call("Jennifer", clear=True))
+
     def test_a_queue_the_reset_never_cleared_blocks_the_scenario_from_its_first_step(self) -> None:
         problems, _, settled, _ = self.clean(
             sims={"Jennifer": [self.state("Jennifer", queued="2"), self.state("Jennifer", queued="2")],
@@ -4170,6 +4402,20 @@ class ResetGate(unittest.TestCase):
         self.assertEqual(sc.CODES["RESET-FAILED"], "R")
         self.assertIn("RESET-FAILED", sc.NOT_RUN)  # it never started: no exposure minutes, nothing to rescore
 
+    def test_failed_native_start_for_a_watched_actor_never_arms_or_runs_steps(self) -> None:
+        spec = {"name": "sit-dining", "watch": {"sims": ["Jennifer", "Unplaced"]}, "clients": [1, 2], "steps": ["sleep:1"]}
+        reason = "reset: client 2 Jennifer: awaiting applied start Pz"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "reset", return_value=""), \
+                mock.patch.object(sc.reset_start, "wait_for_start", return_value=([reason], [reason])) as verify, \
+                mock.patch.object(sc, "quick_step") as step, mock.patch.object(sc.threading, "Thread") as watcher:
+            record = sc.run_scenario(spec, Path(folder))
+        self.assertEqual(record["verdict"], "RESET-FAILED")
+        self.assertEqual(record["failures"], [reason])
+        self.assertEqual(list(verify.call_args.args[0]), ["Jennifer"])
+        self.assertEqual(verify.call_args.args[2], [sc.SERVER, self.C1, self.C2])
+        watcher.assert_not_called()
+        step.assert_not_called()
+
     def test_a_scenario_whose_reset_check_failed_never_starts(self) -> None:
         spec = {"name": "fam", "summary": "", "clients": [1, 2], "steps": ["sleep:1"], "expect": "pass"}
         why = ["reset: Pablo: a trip in SittingInVehicle (stand=none:SittingInVehicle)"]
@@ -4184,6 +4430,48 @@ class ResetGate(unittest.TestCase):
         self.assertIn("## reset check\nPablo: a trip in SittingInVehicle", "\n".join(record["log"]))
         self.assertNotIn("total", record["timings"])  # no scenario minutes in the crash exposure
         self.assertIn("reset", record["timings"])  # its own phase is still booked
+
+    def test_reset_attachment_stall_captures_once_per_affected_client_before_next_scenario(self) -> None:
+        reason = "reset: waiting for a native position"
+        spec = {"name": "two-chairs", "watch": {"sims": ["Jennifer", "Pablo"]}, "clients": [1, 2], "sample": 2}
+        actors = [{"name": "Jennifer", "localId": 21}, {"name": "Pablo", "localId": 22}]
+
+        def held(*args, attachment_stalls, **kwargs):
+            attachment_stalls[self.C2] = actors
+            return [reason], [reason]
+
+        import presentation_status
+        native = {"verdict": "INCOMPLETE", "error": "native task registry unavailable", "raw": ["kept"]}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sc, "reset", return_value=""), \
+                mock.patch.object(sc.reset_start, "wait_for_start", side_effect=held), \
+                mock.patch.object(presentation_status, "prepare", return_value=Path("probe.cs")) as prepare, \
+                mock.patch.object(presentation_status, "capture", return_value=native) as run, \
+                mock.patch.object(sc, "quick_step") as step:
+            record = sc.run_scenario(spec, Path(folder))
+            prepare.assert_called_once_with(route_task_portals=True)
+            run.assert_called_once_with(self.C2, Path("probe.cs"), timeout=20, route_task_portals=True)
+            step.assert_not_called()
+            self.assertEqual((record["verdict"], record["failures"]), ("RESET-FAILED", [reason]))
+            diagnostic, = record["resetRouteTasks"]
+            self.assertEqual(diagnostic["actors"], actors)
+            self.assertEqual(diagnostic["endpoint"], self.C2)
+            self.assertIn("native task registry unavailable", diagnostic["error"])
+            self.assertEqual(json.loads((Path(folder) / diagnostic["receipt"]).read_text(encoding="utf-8")), native)
+            sc.report(Path(folder), [record])
+            self.assertIn("](" + diagnostic["receipt"] + ")", (Path(folder) / "report.md").read_text(encoding="utf-8"))
+
+    def test_route_capture_timeout_keeps_stall_and_continues_to_next_client(self) -> None:
+        import presentation_status
+        stalls = {self.C1: [{"name": "Jennifer"}], self.C2: [{"name": "Pablo"}]}
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(presentation_status, "prepare"), \
+                mock.patch.object(presentation_status, "capture",
+                                  side_effect=[subprocess.TimeoutExpired("probe", 20), {"verdict": "COMPLETE"}]) as probe:
+            captures = sc.capture_reset_route_tasks(stalls, Path(root), Path(root))
+        self.assertEqual(probe.call_count, 2)
+        self.assertIn("timed out", captures[0]["error"])
+        self.assertNotIn("receipt", captures[0])
+        self.assertNotIn("error", captures[1])
+        self.assertIn("receipt", captures[1])
 
 
 class CameraStep(unittest.TestCase):
@@ -4261,6 +4549,17 @@ class RoseCheck(unittest.TestCase):
         self.assertEqual(sc.counter_value(self.STATUS, "spareResent"), 4)
         self.assertIsNone(sc.counter_value(self.STATUS, "missing"))
 
+    def test_held_failure_wants_no_change(self) -> None:
+        self.assertIsNone(sc.held_failure("stingsPlayed", 1, 1))  # a sting before the scenario is not this one's
+        self.assertEqual(sc.held_failure("stingsPlayed", 1, 2), "stingsPlayed moved (1 -> 2)")
+        self.assertEqual(sc.held_failure("stingsPlayed", None, 0), "no stingsPlayed counter before the steps")
+        self.assertEqual(sc.held_failure("stingsPlayed", 0, None), "no stingsPlayed counter after them")
+
+    def test_sting_owner_reads_player_twos_change(self) -> None:
+        spec = json.loads((Path(__file__).resolve().parents[1] / "scenarios" / "sting-owner.json").read_text(encoding="utf-8"))
+        self.assertIn("held:client2:SACS_REPLAY 00:stingsPlayed", spec["after"])
+        self.assertFalse(any("stingsPlayed:0" in c for c in spec["after"]), "no from-boot total of 0")
+
     def test_rose_failure_wants_a_rise(self) -> None:
         self.assertIsNone(sc.rose_failure("reseeded", 0, 3))
         self.assertEqual(sc.rose_failure("reseeded", 3, 3), "reseeded did not rise (3 -> 3)")
@@ -4275,13 +4574,14 @@ class RoseCheck(unittest.TestCase):
         self.assertTrue(re.search(pattern, "seedCoverage=active:9,seeded:4,spareOnly:0,borrowed:5,borrowedSpare:5,unseeded:0"))
         self.assertFalse(re.search(pattern, "seedCoverage=active:9,unseeded:01"))
 
-    def test_stand_walk_keeps_the_unrepaired_driver_finding_open(self) -> None:
+    def test_stand_walk_still_asks_for_the_stream_repair(self) -> None:
+        """'s unrepaired-driver finding closed (PRs 236/250; the idleRepairStream rise passes in suite 11):
+        the check stays. 's slide and turn jitter were gone on every client in suites 13, 14 and 15
+        (20261206-105604, 20261206-123506, 20261206-141458: FIXED?), so it is expected to pass."""
         spec = sc.load(["idle-repair-stand-walk"])[0]
         self.assertEqual(spec["steps"][0], "premise:1:borrowed-idle:Jennifer")
         self.assertIn("rose:client:SACS_RECORDER status:idleRepairStream", spec["after"])
-        self.assertTrue(spec["expect"].startswith("known-failing:"))
-        self.assertIn("20261110-204629", spec["expect"])
-        self.assertIn("stream never repaired", spec["expect"])
+        self.assertEqual(spec["expect"], "pass")
 
 
 class TuneSides(unittest.TestCase):
@@ -4945,7 +5245,10 @@ q.main()
                     mock.patch.object(sc, "python", _PYTHON),
                     mock.patch.object(sc, "load", return_value=[]),
                     mock.patch.object(sc, "active_sim", side_effect=[("Wrong", ""), ("Wrong", ""), ("Pablo", "")]),
-                    mock.patch.object(sc, "ensure_player_claim", side_effect=[(False, "claim mismatch"), (True, "ok")]),
+                    # the claim is read before the first rejoin, after it (the game still on another Sim: a mismatch, so no
+                    # reselect for a lagging selection, PR 331) and after the second rejoin lands on Pablo
+                    mock.patch.object(sc, "ensure_player_claim",
+                                      side_effect=[(False, "claim mismatch"), (False, "claim mismatch"), (True, "ok")]),
                     mock.patch.object(sc, "health", side_effect=at_health_check),
                     mock.patch.object(quick_loop, "active_boot_trace", return_value=inherited),
                     mock.patch("stack_claim.warning", return_value=None),
@@ -6397,11 +6700,8 @@ class ScenarioCatalogIntegrityTests(unittest.TestCase):
     KNOWN_FAILING_NINE = frozenset(
         {
             "fridge-snack",
-            "idle-repair-stand-walk",
-            "late-join-phone",
-            "late-join-seated",
-            "park-menu-parity",
             "park-walk",
+            "routed_walk_multiroom_lot",  # parked with the Rust work (2026-12-05, )
             "three-park-meet",
             "two-lots-apart",
             "two-lots-walk",
@@ -6489,7 +6789,7 @@ class ScenarioCatalogIntegrityTests(unittest.TestCase):
                     if step.startswith("probe:"):
                         parts = step.split(":", 2)
                         self.assertEqual(len(parts), 3, f"{spec_path.name}: malformed probe step {step!r}")
-                        referenced.add(parts[2])
+                        referenced.add(re.sub(r":\d+(?:\.\d+)?$", "", parts[2]))  # a polled probe's :<seconds>
                     elif step.startswith("assert:"):
                         parts = step.split(":", 3)
                         if len(parts) >= 3 and parts[2].startswith("probe "):
@@ -6504,6 +6804,41 @@ class ScenarioCatalogIntegrityTests(unittest.TestCase):
             self.assertFalse(rel.startswith("scratch/"), f"stale untracked scratch probe reference: {rel}")
             probe_path = sc.ROOT / rel
             self.assertTrue(probe_path.is_file(), f"referenced scenario probe does not exist on disk: {rel}")
+
+
+class AgreeCheck(unittest.TestCase):
+    """agree:<bridge command>:<field> (conv-group-leave, run 20261206-011727): a park Sim chatted with Iliana 1 s after the
+    scenario's own conversations ended, and a literal 'Iliana:none' failed client 1, which showed the server's."""
+
+    REPLY = "-- DIAG_RUN --\n  ok          = true\n  stale       = 0\n  convs       = Gunther:none,Iliana:Abraham+Iliana\n"
+
+    def test_reply_field_reads_the_probe_field(self) -> None:
+        self.assertEqual(sc.reply_field(self.REPLY, "convs"), "Gunther:none,Iliana:Abraham+Iliana")
+        self.assertEqual(sc.reply_field(self.REPLY, "stale"), "0")
+        self.assertIsNone(sc.reply_field(self.REPLY, "missing"))
+
+    def test_the_client_catches_up_within_the_wait(self) -> None:
+        replies = {"s": [self.REPLY, self.REPLY], "c": [self.REPLY.replace("Abraham+Iliana", "none"), self.REPLY]}
+        why, values = sc.agree_check("probe X.cs", "convs", {"server": "s", "client 1": "c"},
+                                     read=lambda endpoint, _: replies[endpoint].pop(0), limit=5, pause=0)
+        self.assertIsNone(why)
+        self.assertEqual(values["client 1"], "Gunther:none,Iliana:Abraham+Iliana")
+
+    def test_a_lasting_difference_fails_with_both_values(self) -> None:
+        why, _ = sc.agree_check("probe X.cs", "convs", {"server": "s", "client 1": "c"},
+                                read=lambda endpoint, _: self.REPLY if endpoint == "s" else "convs = Iliana:none",
+                                limit=0, pause=0)
+        self.assertEqual(why, "server convs=Gunther:none,Iliana:Abraham+Iliana; client 1 convs=Iliana:none")
+
+    def test_no_server_value_never_agrees(self) -> None:
+        why, _ = sc.agree_check("probe X.cs", "convs", {"server": "s", "client 1": "c"},
+                                read=lambda endpoint, _: "no reply", limit=0, pause=0)
+        self.assertEqual(why, "server convs=None; client 1 convs=None")
+
+    def test_conv_group_leave_ends_on_agreement(self) -> None:
+        after = sc.load(["conv-group-leave"])[0]["after"]
+        self.assertIn("agree:probe scenarios/probes/ConversationProbe.cs:convs", after)
+        self.assertFalse(any("Iliana:none" in c for c in after))
 
 
 if __name__ == "__main__":

@@ -385,7 +385,7 @@ internal static partial class Program
 		return tests;
 	}
 
-	private sealed class FakeMirrorHost : IMirrorHost
+	private sealed partial class FakeMirrorHost : IMirrorHost
 	{
 		private int _callIndex;
 
@@ -396,6 +396,12 @@ internal static partial class Program
 		public List<(ulong sim, ulong description, Vector3Dto position)> SpawnCalls { get; } = new List<(ulong, ulong, Vector3Dto)>();
 
 		public List<(ulong sim, ulong description)> DespawnCalls { get; } = new List<(ulong, ulong)>();
+
+		public Func<string[][], CancellationToken, Task<string?>>? ReplayGroup { get; init; }
+		public bool SupportsBulkReplay => ReplayGroup != null;
+		public int ExtendedReplayGroupLimit { get; init; } = SimsOnlineServerHost.ReplayBatchGroup.MaxBatches;
+		public int MaxBulkReplayBatches => SupportsBulkReplay ? ExtendedReplayGroupLimit : 0;
+		public Task<string?> SacsReplayGroupAsync(string[][] batches, CancellationToken token) => ReplayGroup!(batches, token);
 
 		public List<IReadOnlyList<string>> SacsReplayCalls { get; } = new List<IReadOnlyList<string>>();
 
@@ -421,7 +427,7 @@ internal static partial class Program
 		public Task<string?> SpawnSimAsync(ulong simObjectId, ulong simDescriptionId, Vector3Dto position, CancellationToken cancellationToken)
 		{
 			SpawnCalls.Add((simObjectId, simDescriptionId, position));
-			return Task.FromResult<string?>(MissingDescriptions.Contains(simDescriptionId) ? "result=missing-description; description=" + simDescriptionId : "result=spawned");
+			return Task.FromResult<string?>(MissingDescriptions.Contains(simDescriptionId) ? "result=missing-description; description=" + simDescriptionId : NativeSpawnResult);
 		}
 
 		public Task<string?> ImportSimDescriptionAsync(SimDescriptionPayload payload, CancellationToken cancellationToken)
@@ -434,12 +440,13 @@ internal static partial class Program
 		public Task<string?> DespawnSimAsync(ulong simObjectId, ulong simDescriptionId, CancellationToken cancellationToken)
 		{
 			DespawnCalls.Add((simObjectId, simDescriptionId));
-			return Task.FromResult<string?>("result=despawned");
+			return Task.FromResult<string?>(NativeDespawnResult);
 		}
 
 		public Task<string?> SetSimAliasesAsync(IReadOnlyList<SimAlias> aliases, bool reset, CancellationToken cancellationToken)
 		{
 			SimAliasCalls.Add((aliases, reset, AutonomyCalls.Count));
+			if (RefuseAlias) throw new InvalidOperationException("alias refused");
 			return Task.FromResult<string?>("ok");
 		}
 
@@ -1137,6 +1144,50 @@ internal static partial class Program
 		Assert(!ClientAuthorityPolicy.ShouldPublish(enforce, a, enforce, t0, t0.AddSeconds(5), retry), "A just-failed state waits for the retry window.");
 	}
 
+	[Test("KitJoinGuard.RefusesDefaultsAndAKitJoiningAClaimedLocalServer")]
+	private static void KitJoinGuardRefusesDefaultsAndAKitJoiningAClaimedLocalServer()
+	{
+		string root = Path.Combine(Path.GetTempPath(), "kit-join-guard-" + Guid.NewGuid().ToString("N"));
+		string kitClient = Path.Combine(root, "kit", "client");
+		string devBin = Path.Combine(root, "dev", "bin");
+		string claim = Path.Combine(root, "stack-claim.txt");
+		Directory.CreateDirectory(kitClient);
+		Directory.CreateDirectory(devBin);
+		try
+		{
+			File.WriteAllText(Path.Combine(root, "kit", "manifest.json"), "{}");
+			File.WriteAllText(Path.Combine(root, "kit", "join.ps1"), "");
+			string[] local = { "--endpoint", "127.0.0.1:34019", "--player", "2" };
+
+			Assert(SimsOnline.Client.KitJoinGuard.IsHelp(new[] { "--help" }), "--help is a help request, not a join.");
+			Assert(!SimsOnline.Client.KitJoinGuard.IsHelp(local), "A join is not a help request.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(new[] { "--player", "1" }, devBin, claim) != null,
+				"No --endpoint is refused: the default was the live server on this computer.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(local, kitClient, claim) is null, "No claim: a kit may join a local server.");
+
+			File.WriteAllText(claim, "0b7d0476 2026-12-05T09:09:33 W1 suite (fresh boot)\nworktree C:\\repo\n");
+			Assert(SimsOnline.Client.KitJoinGuard.ClaimHolder(claim) == "0b7d0476", "The holder is the words before the time.");
+			string? refused = SimsOnline.Client.KitJoinGuard.Refusal(local, kitClient, claim);
+			Assert(refused != null && refused.Contains("0b7d0476"), "A kit joining a local server under another session's claim is refused, naming the holder.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(new[] { "--endpoint", "localhost:34019" }, kitClient, claim) != null, "localhost is this computer.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(new[] { "--endpoint", "100.101.102.103:34019" }, kitClient, claim) is null,
+				"A kit joining another computer is not this stack's business.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(local, devBin, claim) is null,
+				"The repository's own controller (stackctl starts it for the holder) is not a kit.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(local.Concat(new[] { "--stack-claim", "0b7d0476" }).ToArray(), kitClient, claim) is null,
+				"The holder's own kit join names the claim and passes.");
+			Assert(SimsOnline.Client.KitJoinGuard.Refusal(local.Concat(new[] { "--stack-claim", "deadbeef" }).ToArray(), kitClient, claim) != null,
+				"Another claim id does not pass.");
+
+			File.WriteAllText(claim, "\"Session C: \" 2026-12-05T09:09:33 a series\nended 2026-12-05T10:00:00 closed\n");
+			Assert(SimsOnline.Client.KitJoinGuard.ClaimHolder(claim) == "Session C: ", "A session named with spaces, quotes dropped; an ended holder still holds.");
+		}
+		finally
+		{
+			Directory.Delete(root, true);
+		}
+	}
+
 	[Test("OrderCompletionReassert.KeepsOnlyTheCompletedActor")]
 	private static void OrderCompletionReassertKeepsOnlyTheCompletedActor()
 	{
@@ -1422,6 +1473,19 @@ internal static partial class Program
 		SimPresenceReport? empty = SimPresenceReport.Parse(SimsOnlineServerHost.SimPresenceWire.FormatReply(3L, false, 0L, new List<string>()));
 		Assert(empty != null && empty.Seq == 3L && !empty.More && empty.Entries.Count == 0, "An empty reply parses.");
 		Assert(SimPresenceReport.Parse("nope") == null && SimPresenceReport.Parse(null) == null, "A reply without seq/entries is rejected.");
+	}
+
+	[Test("SimPresenceWire.ReusedObjectIdChangesNativeInstance")]
+	private static void SimPresenceReusedObjectIdChangesNativeInstance()
+	{
+		Dictionary<ulong, ulong> previous = new() { [7] = 42, [8] = 50 };
+		Dictionary<ulong, ulong> current = new() { [7] = 43, [8] = 50 };
+		Assert(!SimsOnlineServerHost.SimPresenceWire.ContainsInstance(current, 7, 42),
+			"The old description must leave the journal even while the object ID remains present.");
+		Assert(!SimsOnlineServerHost.SimPresenceWire.ContainsInstance(previous, 7, 43),
+			"The new description must enter the journal under that same object ID.");
+		Assert(SimsOnlineServerHost.SimPresenceWire.ContainsInstance(current, 8, 50),
+			"An unchanged identity must not produce journal entries.");
 	}
 
 	[Test("BridgeLineCodec.EncodesPresenceAndSpawnCommands")]
@@ -5828,10 +5892,27 @@ internal static partial class Program
 		{
 			new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
 			new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL),
-			new SimSnapshot(3uL, "Elsewhere", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 2000uL)
+			new SimSnapshot(3uL, "Elsewhere", 0uL, new Vector3Dto(500f, 0f, 0f), null, null, null, 2000uL)
 		};
 		Assert(PresentationStream.Targets(claims, sims).OrderBy(x => x).SequenceEqual(new ulong[] { 1uL, 2uL }), "Targets are the claimed Sim and every Sim on its lot.");
 		Assert(PresentationStream.Targets(new Dictionary<ulong, int>(), sims).Count == 0, "No claims, no targets.");
+		// Sight: a Sim off the interest lots is streamed while a player can see it from a claimed Sim or an interest lot.
+		List<SimSnapshot> street = new List<SimSnapshot>
+		{
+			new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
+			new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(100f, 0f, 0f), null, null, null, 1000uL),
+			new SimSnapshot(3uL, "AtKerb", 0uL, new Vector3Dto(20f, 0f, 0f), null, null, null, null),
+			new SimSnapshot(4uL, "Leaving", 0uL, new Vector3Dto(0f, 0f, 35f), null, null, null, 2000uL),
+			new SimSnapshot(5uL, "NearVisitor", 0uL, new Vector3Dto(110f, 0f, 0f), null, null, null, 2000uL),
+			new SimSnapshot(6uL, "Chained", 0uL, new Vector3Dto(45f, 0f, 0f), null, null, null, null),
+			new SimSnapshot(7uL, "Gone", 0uL, new Vector3Dto(0f, 0f, 45f), null, null, null, null)
+		};
+		Assert(PresentationStream.SightRadius == 25f && PresentationStream.SightExitRadius == 40f, "Sight is the mod's world radius, 25 m in and 40 m out.");
+		Assert(PresentationStream.Targets(claims, street).OrderBy(x => x).SequenceEqual(new ulong[] { 1uL, 2uL, 3uL, 5uL }),
+			"Sight adds a Sim within 25 m of a claimed Sim or of a Sim on an interest lot; not one 35 m away, and not one that is only near another Sim in by sight.");
+		Assert(PresentationStream.Targets(claims, street, new ulong[] { 4uL, 6uL, 7uL }).OrderBy(x => x).SequenceEqual(new ulong[] { 1uL, 2uL, 3uL, 4uL, 5uL }),
+			"A Sim already streamed stays streamed out to 40 m from an anchor, and leaves beyond it.");
+		Assert(PresentationStream.Targets(new Dictionary<ulong, int>(), street, new ulong[] { 3uL }).Count == 0, "No claims, nothing in sight.");
 		List<string> dump = PresentationStream.ParseDump("seq=42;more=1\n40|R|7|1|2|0|1\n41|X|7\n", out long seq, out bool more);
 		Assert(seq == 42L && more && dump.SequenceEqual(new[] { "40|R|7|1|2|0|1", "41|X|7" }), "dump: cursor, more flag, lines.");
 		Assert(PresentationStream.ParseDump("seq=5;more=0\n", out seq, out more).Count == 0 && seq == 5L && !more, "An empty dump still moves the cursor.");
@@ -5925,14 +6006,14 @@ internal static partial class Program
 		{
 			new SimSnapshot(1uL, "Owner", 0uL, new Vector3Dto(0f, 0f, 0f), null, 1, null, 1000uL),
 			new SimSnapshot(2uL, "Visitor", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 1000uL),
-			new SimSnapshot(3uL, "Elsewhere", 0uL, new Vector3Dto(0f, 0f, 0f), null, null, null, 2000uL)
+			new SimSnapshot(3uL, "Elsewhere", 0uL, new Vector3Dto(500f, 0f, 0f), null, null, null, 2000uL)
 		}, Array.Empty<ObjectSnapshot>());
 		session.UpdateInterestLotIndex(index);
 		host.SacsRecorderCalls.Clear();
 		dumps.Enqueue("seq=12;more=1\n11|P|7|4|5\n12|R|7|9|6|0|1");
 		dumps.Enqueue("seq=13;more=0\n13|X|7");
 		int lines = session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
-		Assert(host.SacsRecorderCalls.Select(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal) ? string.Join(" ", call.Split(' ').Take(3)) : call).SequenceEqual(new[] { "snapshot 1,2", "snapshot-driver 7 0", "snapshot-driver 7 3", "dump 10 1,2", "dump 12 1,2" }), "New targets get history first, then the targeted dump pages. Got " + string.Join(" / ", host.SacsRecorderCalls));
+		Assert(host.SacsRecorderCalls.Where(call => !call.StartsWith("snapshot-drivers ", StringComparison.Ordinal) /* this host answers one driver a call */).Select(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal) ? string.Join(" ", call.Split(' ').Take(3)) : call).SequenceEqual(new[] { "snapshot 1,2", "snapshot-driver 7 0", "snapshot-driver 7 3", "dump 10 1,2 posture-entry=1,2", "dump 12 1,2" }), "New targets get history first, then the targeted dump pages. Got " + string.Join(" / ", host.SacsRecorderCalls));
 		string[] historyCalls = host.SacsRecorderCalls.Where(call => call.StartsWith("snapshot-driver ", StringComparison.Ordinal)).Select(call => call.Split(' ').Last()).ToArray();
 		Assert(historyCalls[0].Length == 32 && historyCalls.Distinct().Count() == 1, "All pages reuse the same snapshot token.");
 		Assert(lines == 7 && sent.Count == 1 && sent[0] is ServerEvent.SimAnimation first && first.Lines.SequenceEqual(new[] { "0|Z|1", "0|A|7|1|1|2|3|0", "0|S|7|9|1", "0|R|7|9|5|0|1", "11|P|7|4|5", "12|R|7|9|6|0|1", "13|X|7" }), "Reset and history then live lines, in one SimAnimation.");
@@ -5941,8 +6022,8 @@ internal static partial class Program
 		sent.Clear();
 		Assert(session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult() == 0 && sent.Count == 0, "Nothing new: nothing sent.");
 		Assert(host.SacsRecorderCalls.SequenceEqual(new[] { "dump 13 1,2" }), "Known targets: no snapshot, the cursor carries on. Got " + string.Join(" / ", host.SacsRecorderCalls));
+		host.SetActiveSnapshot(index);
 		session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-		session.UpdateInterestLotIndex(index); // the join refreshed the index from this host's empty snapshot
 		host.SacsRecorderCalls.Clear();
 		sent.Clear();
 		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
@@ -5954,6 +6035,91 @@ internal static partial class Program
 		host.SacsRecorderCalls.Clear();
 		session.PublishPresentationAsync(enqueue, CancellationToken.None).GetAwaiter().GetResult();
 		Assert(!host.SacsRecorderCalls.Any(c => c.StartsWith("snapshot", StringComparison.Ordinal)) && session.JoinHistoryWithheld == 1, "Only once per join.");
+	}
+
+	[Test("AuthoritativeSession.PostureEntryOnlyConsumesAValidReceipt")]
+	private static void AuthoritativeSessionPostureEntryOnlyConsumesAValidReceipt()
+	{
+		Assert(PostureEntryRequest.ConfirmsDump("seq=12;more=0\n12|Po|1|Standing|0", 11), "valid dump");
+		foreach (string bad in new[] {"seq=12", "seq=12;more=0;seq=12", "seq=10;more=0", "seq=12;more=0\n13|Po|1|Standing|0", "seq=12;more=0;error=x"})
+			Assert(!PostureEntryRequest.ConfirmsDump(bad, 11), bad);
+		Assert(PostureEntryRequest.ConfirmsPush("push=on,cursor=10,sequence=12,targets=2;health=ok", "5,9"), "valid push");
+		foreach (string bad in new[] {"push=on", "push=on,cursor=10,sequence=12,targets=0", "push=on,cursor=13,sequence=12,targets=2", "push=on,cursor=10,sequence=12,targets=2,targets=2"})
+			Assert(!PostureEntryRequest.ConfirmsPush(bad, "5,9"), bad);
+		ulong[] ids = Enumerable.Range(0, 190).Select(i => ulong.MaxValue - 190 + (ulong)i).ToArray();
+		string all = SimScopeWire.Format(ids);
+		HashSet<ulong> entries = ids.Where((_, i) => i % 2 == 0).ToHashSet();
+		foreach ((string verb, string compact) in new[] { ("dump", "d"), ("push-on", "p"), ("push-targets", "t") })
+		{
+			var args = verb == "push-targets" ? new[] { verb, all } : new[] { verb, "100", all };
+			Assert(PostureEntryRequest.Encode(args, entries, false).SequenceEqual(args), "legacy host retains full target set");
+			var wire = PostureEntryRequest.Encode(args, entries, true);
+			Assert(wire[0] == compact && wire[^1] == SimScopeWire.Format(entries.OrderBy(id => id).ToList())
+				&& wire[^2] == SimScopeWire.Format(ids.Where(id => !entries.Contains(id)).ToList()), "compact disjoint sets");
+			Assert(32 + "SACS_RECORDER|".Length + wire.Sum(arg => 1 + arg.Length) <= BridgeSharedRegionLayout.SlotPayloadMax, "maximum bridge frame");
+		}
+	}
+	[Test("AuthoritativeSession.PostureEntryFollowsTheOrdinaryDumpScope")]
+	private static void AuthoritativeSessionPostureEntryFollowsTheOrdinaryDumpScope()
+	{
+		InMemoryAuthoritativeHost host = new();
+		AuthoritativeSession session = new(host);
+		string fromNow = PresentationStream.FromNowCursor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+		string trace = Environment.GetEnvironmentVariable("SIMSONLINE_TRANSPORT_TRACE") == "1" ? " trace" : "";
+		string? dumpReply = "seq=10;more=0";
+		host.SacsRecorderHandler = args => args[0] switch
+		{
+			"ring-on" => "recorder=on;ring=on",
+			"dump" when args[1] == fromNow => "seq=10;more=0",
+			"dump" => dumpReply,
+			"snapshot" => "drivers=-",
+			_ => null
+		};
+		long tick = 0;
+		void SetLots(ulong lot3, ulong lot9, string world = "W")
+		{
+			// 100 m apart: lots alone decide the scope, not the stream's sight radius.
+			SimSnapshot Sim(ulong id, ulong lot) => new(id, "Sim", 0, new Vector3Dto(id * 100f, 0, 0), null, null, null, lot);
+			SimulationSnapshot index = new(++tick, world, "S", GameSpeed.Normal,
+				new[] { Sim(1, 1000), Sim(9, lot9), Sim(3, lot3) }, Array.Empty<ObjectSnapshot>());
+			host.SetActiveSnapshot(index);
+			session.UpdateInterestLotIndex(index);
+		}
+		void Command(ClientCommand command) => session.HandleCommandAsync(command, CancellationToken.None).GetAwaiter().GetResult();
+		void Join(int player) => Command(new ClientCommand.JoinSession(Guid.NewGuid(), player, "player"));
+		void Claim() => Command(new ClientCommand.ClaimSim(Guid.NewGuid(), 1, 1));
+		void Publish(string[] expected, bool privateJoin = false)
+		{
+			host.SacsRecorderCalls.Clear();
+			session.PublishPresentationAsync((_, _) => Task.FromResult(true), CancellationToken.None,
+				privateJoin ? (_, _, _) => Task.FromResult(true) : null).GetAwaiter().GetResult();
+			string[] calls = host.SacsRecorderCalls.Where(c => c.StartsWith("dump ") || c.StartsWith("snapshot ")).ToArray();
+			Assert(calls.SequenceEqual(expected), "Expected " + string.Join(" / ", expected) + ", got " + string.Join(" / ", calls));
+		}
+
+		SetLots(2000, 2000);
+		Join(1);
+		Claim();
+		Publish(new[] { "dump " + fromNow, "snapshot 1", "dump 10 1" + trace + " posture-entry=1" });
+		SetLots(1000, 1000);
+		Join(1); // The inline join snapshot includes known Sim 1; the dump's entrants are only 3 and 9.
+		dumpReply = null;
+		Publish(new[] { "snapshot 1,3,9", "dump 10 1,3,9" + trace + " posture-entry=3,9" });
+		SetLots(2000, 1000); // Sim 3 leaves before the retry. A failed entry for 3 must not survive.
+		dumpReply = "seq=10;more=0";
+		Publish(new[] { "dump 10 1,9" + trace + " posture-entry=9" });
+		Publish(new[] { "dump 10 1,9" + trace });
+		SetLots(1000, 1000);
+		Publish(new[] { "snapshot 3", "dump 10 1,3,9" + trace + " posture-entry=3" });
+		Join(2);
+		Publish(new[] { "snapshot 1,3,9", "dump 10 1,3,9" + trace }, privateJoin: true);
+		Command(new ClientCommand.LeaveSession(Guid.NewGuid(), 2));
+		Command(new ClientCommand.LeaveSession(Guid.NewGuid(), 1));
+		Join(1); // The idle presentation loop can skip the empty audience entirely.
+		Claim();
+		Publish(new[] { "snapshot 1,3,9", "dump 10 1,3,9" + trace + " posture-entry=1,3,9" });
+		SetLots(2000, 1000, world: "New World");
+		Publish(new[] { "snapshot 1,9", "dump 10 1,9" + trace + " posture-entry=1,9" });
 	}
 
 	// a joiner gets every known target's history on its own; the broadcast carries none of it
@@ -6003,8 +6169,8 @@ internal static partial class Program
 		Assert(broadcast.Count == 1 && toPlayer.Count == 0, "The first targets' history is broadcast (everyone needs it); alice's own join added nothing more.");
 		broadcast.Clear();
 		host.SacsRecorderCalls.Clear();
+		host.SetActiveSnapshot(index);
 		session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-		session.UpdateInterestLotIndex(index); // the join refreshed the index from this host's empty snapshot
 		session.PublishPresentationAsync(enqueue, CancellationToken.None, enqueueToPlayer).GetAwaiter().GetResult();
 		Assert(toPlayer.ContainsKey(2) && toPlayer[2].Count == 1 && toPlayer[2][0] is ServerEvent.SimAnimation history && history.Lines.SequenceEqual(joinHistory),
 			"Bob alone gets the reset, driver setup and state history in order.");
@@ -8827,6 +8993,23 @@ internal static partial class Program
 			"Seeded, but a client met it while the copy was off: a fresh spare with the seeds as they are now.");
 		Assert(DriverIntroduction.CopyOnResend(true, true, false) == DriverIntroduction.CopyOnSpare,
 			"With seed-copy=1, the spare alone, like a driver acquired while the copy was off.");
+	}
+
+	// tier 1 (copy-flip-resend, suites 20261205-204954 and -222342): seeds sent after the server's copy turned on but
+	// before the copy-on resend went out can reach a client whose own copy is still off; such a driver must be resent.
+	[Test("DriverIntroduction.SeedsInTheCopyOnWindowAreResent")]
+	private static void DriverIntroductionSeedsInTheCopyOnWindowAreResent()
+	{
+		Assert(DriverIntroduction.InCopyOnWindow(false, false),
+			"The copy is on but CopyOnTick has not seen the switch yet: in the window.");
+		Assert(DriverIntroduction.InCopyOnWindow(true, true),
+			"The switch was seen and its resend is still pending: in the window.");
+		Assert(!DriverIntroduction.InCopyOnWindow(true, false),
+			"The resend went out (or none was due): seeds sent now reach clients whose copy is on.");
+		bool seedsSent = true;
+		bool metWithoutSeeds = DriverIntroduction.InCopyOnWindow(true, true);
+		Assert(DriverIntroduction.CopyOnResend(seedsSent, metWithoutSeeds, true) == DriverIntroduction.CopyOnSeeds,
+			"A driver seeded in the window is resent with its seeds as they are then, not skipped as CopyOnNone.");
 	}
 
 	// option C: the AW| line carries each walker's four counters in walker order, under the spare they were read with.

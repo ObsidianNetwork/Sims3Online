@@ -139,10 +139,10 @@ internal static partial class Program
     private static void ApplyResultsChannelsAndEntitiesAreSeparate()
     {
         ApplyLedger ledger = new ApplyLedger();
-        ledger.Settle("Rn", ApplySim, 70, ApplyResult.Deferred(ApplyWhy.ClientWalk), 0);
+        ledger.Settle("Rt", ApplySim, 70, ApplyResult.Deferred(ApplyWhy.ClientWalk), 0);
         ledger.Settle("Pz", ApplySim, 71, ApplyResult.Applied(), 0);
         ledger.Settle("Pz", 78uL, 72, ApplyResult.Deferred(ApplyWhy.Attachment), 0);
-        Assert(ledger.Watermark("Rn", ApplySim).HasGap, "A position apply does not close a turn's gap.");
+        Assert(!ledger.Watermark("Rt", ApplySim).Known, "A walk line keeps no watermark beside the positions.");
         Assert(!ledger.Watermark("Pz", ApplySim).HasGap, "Sim 77's positions are applied.");
         Assert(ledger.Watermark("Pz", 78uL).HasGap, "Sim 78's gap is its own.");
     }

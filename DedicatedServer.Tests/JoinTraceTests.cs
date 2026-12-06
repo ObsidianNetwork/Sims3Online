@@ -145,8 +145,8 @@ internal static partial class Program
             "The first joiner's targets are all fresh (broadcast to everyone), so its own history is empty: " + string.Join(" / ", traces));
         traces.Clear();
 
+        host.SetActiveSnapshot(index);
         session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-        session.UpdateInterestLotIndex(index);
         session.PublishPresentationAsync(enqueue, CancellationToken.None, enqueueToPlayer).GetAwaiter().GetResult();
         Assert(traces.Count == 1, "One history block per joiner: " + string.Join(" / ", traces));
         string[] lines = traces[0].Split('\n');
@@ -240,8 +240,8 @@ internal static partial class Program
         traces.Clear();
 
         freezeJoin = frozen;
+        host.SetActiveSnapshot(index);
         session.HandleCommandAsync(new ClientCommand.JoinSession(Guid.NewGuid(), 2, "bob"), CancellationToken.None).GetAwaiter().GetResult();
-        session.UpdateInterestLotIndex(index); // the join refreshed the index from this host's empty snapshot
         gate.Reset();
         lock (dumps)
         {

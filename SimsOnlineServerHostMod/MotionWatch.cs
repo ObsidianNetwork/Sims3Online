@@ -206,13 +206,46 @@ namespace SimsOnlineServerHost
                 int a = line.IndexOf('|');
                 int b = a < 0 ? -1 : line.IndexOf('|', a + 1);
                 ulong obj;
-                if (b < 0 || !ulong.TryParse(line.Substring(a + 1, b - a - 1), NumberStyles.None, CultureInfo.InvariantCulture, out obj) || !sWatched.ContainsKey(obj))
+                if (b < 0 || !ulong.TryParse(line.Substring(a + 1, b - a - 1), NumberStyles.None, CultureInfo.InvariantCulture, out obj))
                 {
                     return;
                 }
 
                 string call = line.Substring(b + 1);
-                Note(obj, line.Substring(0, a) + " " + (call.Length > 90 ? call.Substring(0, 90) : call) + " by " + Who());
+                if (call.Length > 90)
+                {
+                    call = call.Substring(0, 90);
+                }
+
+                if (sWatched.ContainsKey(obj))
+                {
+                    Note(obj, line.Substring(0, a) + " " + call + " by " + Who());
+                    return;
+                }
+
+                // A write on the vehicle a watched Sim rides in moves that Sim with it (slot child): noted on the rider,
+                // so a jump during a ride names the car's writer.
+                ulong[] riders = VehiclePlayoutBridge.RidersOf(obj);
+                for (int i = 0; i < riders.Length; i++)
+                {
+                    if (sWatched.ContainsKey(riders[i]))
+                    {
+                        Note(riders[i], "ridden " + obj.ToString(CultureInfo.InvariantCulture) + " " + line.Substring(0, a) + " " + call
+                            + " by " + Who());
+                    }
+                }
+
+                // A hidden-flags write on a prop a watched Sim holds (its slot parent) is noted on that Sim, so a hand
+                // prop whose flags differ from the server's names its last writer on each game.
+                if (call.StartsWith("ObjectSetHiddenFlags", StringComparison.Ordinal))
+                {
+                    ObjectGuid parent = Slots.GetParentId(new ObjectGuid(obj));
+                    if (parent.IsValid && sWatched.ContainsKey(parent.Value))
+                    {
+                        Note(parent.Value, "held " + obj.ToString(CultureInfo.InvariantCulture) + " " + line.Substring(0, a) + " " + call
+                            + " by " + Who());
+                    }
+                }
             }
             catch (Exception)
             {

@@ -30,12 +30,6 @@ namespace SimsOnline.Presentation
         private static class PlayoutHooks
         {
             [MethodImpl(MethodImplOptions.NoInlining)]
-            internal static bool TryTakeVehiclePose(string[] fields)
-            {
-                return VehiclePlayoutBridge.TryTakeVehiclePose(fields, new Converter<ulong, ObjectGuid>(PresentationApi.ReplayObject));
-            }
-
-            [MethodImpl(MethodImplOptions.NoInlining)]
             internal static bool OwnsVehicle(ulong localVehicle)
             {
                 return localVehicle != 0uL && VehiclePlayoutBridge.OwnsObject(localVehicle);
@@ -69,19 +63,6 @@ namespace SimsOnline.Presentation
             internal static void ClearRiders()
             {
                 VehiclePlayoutBridge.ClearRiders();
-            }
-        }
-
-        private static bool TryTakePlayoutVehiclePose(string[] fields)
-        {
-            try
-            {
-                return PlayoutHooks.TryTakeVehiclePose(fields);
-            }
-            catch (Exception)
-            {
-                // Older shell without VehiclePlayoutBridge: fall back to direct Vehicles.Tick placement.
-                return false;
             }
         }
 
@@ -289,22 +270,6 @@ namespace SimsOnline.Presentation
                 return false;
             }
 
-            if (fields[1] == "Vp" && fields[2] != "rt")
-            {
-                if (!sTravel.Apply(fields))
-                {
-                    return false;
-                }
-
-                if (TryTakePlayoutVehiclePose(fields))
-                {
-                    return true;
-                }
-
-                Tick();
-                return true;
-            }
-
             if (!sTravel.Apply(fields))
             {
                 return false;
@@ -437,7 +402,7 @@ namespace SimsOnline.Presentation
 
         internal static void Tick()
         {
-            // Move the parent before attaching its passengers; late-join Vh may precede Vp.
+            // A drive's end pose (Ve) before its passengers are attached.
             foreach (KeyValuePair<ulong, VehicleTravel.Pose> pair in sTravel.Poses)
             {
                 try

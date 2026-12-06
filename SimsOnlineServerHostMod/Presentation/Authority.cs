@@ -11,20 +11,17 @@ using SimsOnlineServerHost;
 
 namespace SimsOnline.Presentation
 {
-    // The module's calls into the shell's client authority boundary (internal documentation, piece 6): the shell's
-    // CopyAuthority decides what each copy walk does (one plan, then its named fallback), FollowTrace keeps the follower
-    // trace card 55 reads. Walks does every native thing.
+    // The module's calls into the shell's client authority boundary (internal documentation, piece 6): the shell
+    // lays each copy walk's puppet route from the server's path with no search and counts it (CopyAuthority), and
+    // FollowTrace keeps the follower trace card 55 reads. Walks does every other native thing.
     //
     // Each call goes through Shell, a separate class, inside a try here, as Recovery and Reconcile do: Mono resolves a
     // whole method when it first runs it, so in a module reloaded into an older shell without these members only Shell's
     // one-line methods fail. The first MissingMethodException (or TypeLoadException) turns the authority off for this
-    // module (Available false): the arm reads off, Choose answers Unavailable and the walk runner keeps today's order on
-    // its own; the trace and the report are absent.
+    // module (Available false): Lay answers "shell" with no route (the copy stands and the walk track places it); the
+    // trace and the report are absent.
     internal static class Authority
     {
-        // Choose's answer when the shell has no authority: the caller keeps today's order itself.
-        internal const int Unavailable = -1;
-
         private static bool sMissing;
         private static long sErrors;
         private static string sLastError = "-";
@@ -55,103 +52,20 @@ namespace SimsOnline.Presentation
             sLastError = what + ":" + ex.GetType().Name;
         }
 
-        // walk.own-search 0 on this client (false in an older shell).
-        internal static bool Arm()
+        // A copy walk's route laid from the server's path (PresentationApi.LayCopyRoute): null when laid (route set), else
+        // why (route null). "shell": an older shell without the laid route, no route.
+        internal static string Lay(ulong sim, Sims3.SimIFace.Vector3 start, Sims3.SimIFace.Vector3 goal, string waypointField, string legsField,
+            float goalTolerance, float gapMetres, CopyRouteSource make, out Sims3.SimIFace.Route route)
         {
+            route = null;
             EnsureClientIsolation(false);
             if (sMissing)
             {
-                return false;
+                return "shell";
             }
 
-            try { return Shell.Arm(); }
-            catch (Exception ex) { Failed("arm", ex); return false; }
-        }
-
-        // A new copy walk: its first plan (a PresentationApi.AuthorityPlan* value), or Unavailable.
-        internal static int Choose(ulong sim, ulong handle, bool turnOnly, bool mirror, bool hasWaypoints, bool waypointsOnGoal,
-            bool hasTypedPaths, bool slotTarget, string noPathWhy)
-        {
-            EnsureClientIsolation(false);
-            if (sMissing)
-            {
-                return Unavailable;
-            }
-
-            try { return Shell.Choose(sim, handle, turnOnly, mirror, hasWaypoints, waypointsOnGoal, hasTypedPaths, slotTarget, noPathWhy); }
-            catch (Exception ex) { Failed("choose", ex); return Unavailable; }
-        }
-
-        // The current plan was refused: the next plan or the fallback; Unavailable when the shell cannot say.
-        internal static int Refused(ulong sim, string why)
-        {
-            if (sMissing)
-            {
-                return Unavailable;
-            }
-
-            try { return Shell.Refused(sim, why); }
-            catch (Exception ex) { Failed("refused", ex); return Unavailable; }
-        }
-
-        internal static void Took(ulong sim)
-        {
-            if (sMissing)
-            {
-                return;
-            }
-
-            try { Shell.Took(sim); }
-            catch (Exception ex) { Failed("took", ex); }
-        }
-
-        // True when the walk goes on rails for the rest of it (the arm, once per walk).
-        internal static bool FastFail(ulong sim, string exit)
-        {
-            if (sMissing)
-            {
-                return false;
-            }
-
-            try { return Shell.FastFail(sim, exit); }
-            catch (Exception ex) { Failed("fastFail", ex); return false; }
-        }
-
-        internal static bool OnRails(ulong sim)
-        {
-            EnsureClientIsolation(false);
-            if (sMissing)
-            {
-                return false;
-            }
-
-            try { return Shell.OnRails(sim); }
-            catch (Exception ex) { Failed("onRails", ex); return false; }
-        }
-
-        // The walk with handle ended (its Rx): true when it was a rails walk (the caller places the copy at the Rx end).
-        internal static bool Ended(ulong sim, ulong handle, float endOffM)
-        {
-            if (sMissing)
-            {
-                return false;
-            }
-
-            try { return Shell.Ended(sim, handle, endOffM); }
-            catch (Exception ex) { Failed("ended", ex); return false; }
-        }
-
-        // A rails placement's hold: null to place, else the attachment hold's why. An older shell: the module's own rule
-        // (nothing attached, fenced or with runs out) has already been checked by the caller, so null.
-        internal static string RailsHold(bool fence, bool fault, bool runs, bool parented)
-        {
-            if (sMissing)
-            {
-                return fence || fault || runs || parented ? "attachment" : null;
-            }
-
-            try { return Shell.RailsHold(fence, fault, runs, parented); }
-            catch (Exception ex) { Failed("railsHold", ex); return fence || fault || runs || parented ? "attachment" : null; }
+            try { return Shell.Lay(sim, start, goal, waypointField, legsField, goalTolerance, gapMetres, make, out route); }
+            catch (Exception ex) { Failed("lay", ex); route = null; return "shell"; }
         }
 
         internal static void Reaction(ulong sim)
@@ -187,7 +101,7 @@ namespace SimsOnline.Presentation
             }
         }
 
-        // The follower trace (memory only): a copy walk began, fell back after it began, and one step of it.
+        // The follower trace (memory only): a copy walk began, and one step of it.
         internal static void TraceWalk(ulong sim, ulong handle, string pathField, bool typedField, string fallback)
         {
             if (sMissing)
@@ -197,17 +111,6 @@ namespace SimsOnline.Presentation
 
             try { Shell.TraceWalk(sim, handle, pathField, typedField, fallback); }
             catch (Exception ex) { Failed("traceWalk", ex); }
-        }
-
-        internal static void TraceFallback(ulong sim, string fallback)
-        {
-            if (sMissing)
-            {
-                return;
-            }
-
-            try { Shell.TraceFallback(sim, fallback); }
-            catch (Exception ex) { Failed("traceFallback", ex); }
         }
 
         internal static void TraceStep(ulong sim, long tick, float x, float z, int leg, float serverX, float serverZ)
@@ -593,35 +496,10 @@ namespace SimsOnline.Presentation
         private static class Shell
         {
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static bool Arm() { return PresentationApi.AuthorityArm(); }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static int Choose(ulong sim, ulong handle, bool turnOnly, bool mirror, bool hasWaypoints, bool waypointsOnGoal,
-                bool hasTypedPaths, bool slotTarget, string noPathWhy)
+            internal static string Lay(ulong sim, Sims3.SimIFace.Vector3 start, Sims3.SimIFace.Vector3 goal, string waypointField, string legsField,
+                float goalTolerance, float gapMetres, CopyRouteSource make, out Sims3.SimIFace.Route route)
             {
-                return PresentationApi.AuthorityChoose(sim, handle, turnOnly, mirror, hasWaypoints, waypointsOnGoal, hasTypedPaths, slotTarget,
-                    noPathWhy);
-            }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static int Refused(ulong sim, string why) { return PresentationApi.AuthorityRefused(sim, why); }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static void Took(ulong sim) { PresentationApi.AuthorityTook(sim); }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static bool FastFail(ulong sim, string exit) { return PresentationApi.AuthorityFastFail(sim, exit); }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static bool OnRails(ulong sim) { return PresentationApi.AuthorityOnRails(sim); }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static bool Ended(ulong sim, ulong handle, float endOffM) { return PresentationApi.AuthorityEnded(sim, handle, endOffM); }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static string RailsHold(bool fence, bool fault, bool runs, bool parented)
-            {
-                return PresentationApi.AuthorityRailsHold(fence, fault, runs, parented);
+                return PresentationApi.LayCopyRoute(sim, start, goal, waypointField, legsField, goalTolerance, gapMetres, make, out route);
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -635,9 +513,6 @@ namespace SimsOnline.Presentation
             {
                 PresentationApi.TraceWalk(sim, handle, pathField, typedField, fallback);
             }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-            internal static void TraceFallback(ulong sim, string fallback) { PresentationApi.TraceFallback(sim, fallback); }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
             internal static void TraceStep(ulong sim, long tick, float x, float z, int leg, float serverX, float serverZ)

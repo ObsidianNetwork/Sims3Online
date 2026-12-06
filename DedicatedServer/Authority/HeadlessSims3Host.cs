@@ -149,7 +149,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
     public async Task LoadSaveAsync(string saveName, CancellationToken cancellationToken)
     {
         EnsureStarted();
-        CheckBootSave(saveName);
+        CheckBootSaveIn(saveName, BootSaveRoots(_config.ClientSavesDirectory));
         _reusableWorld = null; // a load replaces the world the last save held
         BridgeResponse response = await SendBridgeCommandAsync(new BridgeCommand.LoadSave(Guid.NewGuid(), saveName), cancellationToken);
         if (!response.IsAccepted)
@@ -796,16 +796,93 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         return response.ProbeReport ?? string.Empty;
     }
 
+    private bool _reportedBulkReplay;
+    public bool SupportsBulkReplay => MaxBulkReplayBatches > 0;
+    public int MaxBulkReplayBatches => _bridge.MaxBulkReplayBatches;
+
     /// <summary>SACS_REPLAY (client role; see IMirrorHost.SacsReplayAsync).</summary>
     public async Task<string?> SacsReplayAsync(IReadOnlyList<string> lines, CancellationToken cancellationToken)
     {
         EnsureStarted();
-        BridgeResponse response = await SendBridgeCommandAsync(new BridgeCommand.SacsReplay(Guid.NewGuid(), lines), cancellationToken);
-        if (!response.IsAccepted)
+        return await SendReplayAsync(new BridgeCommand.SacsReplay(Guid.NewGuid(), lines), cancellationToken);
+    }
+
+    private bool _reportedReplayFallback;
+
+    public async Task<string?> SacsReplayGroupAsync(string[][] batches, CancellationToken cancellationToken)
+    {
+        EnsureStarted();
+        var (report, bulk) = await DeliverReplayGroupAsync(batches, SendBridgeCommandAsync, cancellationToken);
+        if (bulk && !_reportedBulkReplay)
         {
-            throw new InvalidOperationException($"SACS_REPLAY rejected: {response.RejectionReason}");
+            _reportedBulkReplay = true;
+            Console.WriteLine($"[presentation] native bulk replay acknowledged: frames={batches.Length} lines={batches.Sum(frame => frame.Length)}");
+        }
+        else if (!bulk && !_reportedReplayFallback)
+        {
+            _reportedReplayFallback = true;
+            Console.WriteLine("[presentation] bulk replay slot unavailable; acknowledged history on ordinary bridge frames");
+        }
+        return report;
+    }
+
+    internal static async Task<(string? Report, bool Bulk)> DeliverReplayGroupAsync(string[][] batches,
+        Func<BridgeCommand, CancellationToken, Task<BridgeResponse>> send, CancellationToken cancellationToken)
+    {
+        async Task<BridgeResponse> SendOrderedAsync(BridgeCommand command)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return await send(command, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (HostBridgeServer.ReplaySlotUnavailableException) { throw; }
+            catch (Exception ex)
+            {
+                throw new ReplayAcknowledgementException("Native replay acknowledgement lost; closing the presentation connection.", ex);
+            }
         }
 
+        BridgeResponse? receipt = null;
+        try
+        {
+            receipt = await SendOrderedAsync(new BridgeCommand.SacsReplayGroup(Guid.NewGuid(), batches));
+        }
+        catch (HostBridgeServer.ReplaySlotUnavailableException) { /* No BULK_REF was submitted. */ }
+        if (receipt is { IsAccepted: true })
+        {
+            if (receipt.ProbeReport == null)
+                throw new ReplayAcknowledgementException("Native replay acknowledgement is missing its completion report.");
+            return (receipt.ProbeReport, true);
+        }
+        if (receipt?.RejectionReason == "World changed during SACS replay.")
+            throw new ReplayAcknowledgementException("The native world changed during replay; closing the old presentation connection.");
+        if (receipt != null && receipt.RejectionReason != "SACS replay not started: invalid bulk slot")
+            throw new InvalidOperationException($"SACS replay rejected: {receipt.RejectionReason}");
+
+        // Only a known pre-apply refusal can use the fallback. Preserve ordinary dispatch's
+        // per-frame failure isolation; a missing receipt still ends the session.
+        List<Exception>? failures = null;
+        string? lastReport = null;
+        foreach (var frame in batches)
+        {
+            var response = await SendOrderedAsync(new BridgeCommand.SacsReplay(Guid.NewGuid(), frame));
+            if (response.IsAccepted)
+                lastReport = response.ProbeReport ?? throw new ReplayAcknowledgementException(
+                    "Ordinary replay acknowledgement is missing its completion report.");
+            else
+                (failures ??= new()).Add(new InvalidOperationException($"SACS_REPLAY rejected: {response.RejectionReason}"));
+        }
+        if (failures != null) throw new AggregateException("One or more ordinary replay frames failed.", failures);
+        return (lastReport, false);
+    }
+
+    private async Task<string?> SendReplayAsync(BridgeCommand command, CancellationToken cancellationToken)
+    {
+        BridgeResponse response = await SendBridgeCommandAsync(command, cancellationToken);
+        if (!response.IsAccepted)
+            throw new InvalidOperationException($"SACS_REPLAY rejected: {response.RejectionReason}");
         return response.ProbeReport ?? "(no report)";
     }
 
@@ -940,6 +1017,9 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         string? folder = FindNewestSaveFolder(saveName);
         if (folder == null)
         {
+            // The game answered OK and its folder is not there (run 20261205-074503, 21:24:04Z: the join was refused
+            // with "no world save to send" and nothing said why). Say what is there instead.
+            Console.WriteLine($"[world] checkpoint NOT FOUND after the save answered OK: no {EnsureSims3Extension(saveName)} with an .nhd; the Saves folders hold: {SaveFoldersNamed(saveName)}");
             return null;
         }
 
@@ -1113,10 +1193,20 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
     /// <summary>Before the server loads its save, recovers any Window-2 <c>.lastgood.old</c> backup and checks or
     /// restores the save via <see cref="SaveRollbackGuard.EnsureBootableOrFailClosed"/>. Fails closed if the save on
     /// disk is broken and no valid last-good copy exists.</summary>
-    private static void CheckBootSave(string saveName)
+    private static void CheckBootSave(string saveName) => CheckBootSaveIn(saveName, SaveRoots());
+
+    /// <summary>Where the save this host loads is: a client's own saves folder when it has one, else the server's
+    /// roots. A client's controller runs outside its game's sandbox, so the server's roots resolve to the real
+    /// Documents folder: on one computer that is the server's Saves, where the world the client downloaded has a
+    /// namesake, the server's live checkpoint. Run 20261205-074503: each joining client checked that folder, and when
+    /// it judged it not whole it moved the server's checkpoint aside and put an older copy in its place.</summary>
+    internal static List<string> BootSaveRoots(string? clientSavesDirectory) =>
+        string.IsNullOrWhiteSpace(clientSavesDirectory) ? SaveRoots() : new List<string> { clientSavesDirectory };
+
+    internal static void CheckBootSaveIn(string saveName, IReadOnlyList<string> roots)
     {
         string folderName = EnsureSims3Extension(saveName);
-        string? folder = SaveRoots()
+        string? folder = roots
             .Select(root => Path.Combine(root, folderName))
             .FirstOrDefault(f =>
                 Directory.Exists(f)
@@ -1492,6 +1582,20 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
 
     private static string? FindNewestSaveFolder(string saveName) => FindNewestSaveFolder(saveName, SaveRoots());
 
+    // Every folder in the save roots whose name starts with the save's, with whether it has an .nhd: for the log line
+    // of a save that answered OK and left no folder.
+    private static string SaveFoldersNamed(string saveName)
+    {
+        string stem = Path.GetFileNameWithoutExtension(EnsureSims3Extension(saveName));
+        List<string> found = SaveRoots()
+            .Where(Directory.Exists)
+            .SelectMany(root => Directory.GetDirectories(root, stem + "*"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(folder => $"{Path.GetFileName(folder)}{(Directory.GetFiles(folder, "*.nhd").Length > 0 ? string.Empty : " (no .nhd)")}")
+            .ToList();
+        return found.Count == 0 ? "none of that name" : string.Join(", ", found);
+    }
+
     internal static string? FindNewestSaveFolder(string saveName, IEnumerable<string> roots)
     {
         string suffixed = EnsureSims3Extension(saveName);
@@ -1804,6 +1908,62 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         }
     }
 
+    public bool SupportsAutonomyBatch => _bridge.SupportsAutonomyBatch;
+
+    public async Task ApplyGuardedPositionsAsync(IReadOnlyList<(ulong SimObjectId, Vector3Dto Position)> positions, CancellationToken token)
+    {
+        EnsureStarted();
+        if (!SupportsAutonomyBatch) throw new NotSupportedException("Snapshot guards were not negotiated.");
+        foreach (var chunk in positions.Chunk(SimsOnline.Handlers.SnapshotAutonomyBatch.MaxIds))
+        {
+            var reply = await SendBridgeCommandAsync(new BridgeCommand.GuardedPositions(Guid.NewGuid(), chunk), token);
+            if (!reply.IsAccepted) throw new InvalidOperationException(reply.RejectionReason);
+        }
+    }
+
+    public async Task ReleaseSnapshotGuardAsync(ulong id, CancellationToken token)
+    {
+        EnsureStarted();
+        if (!SupportsAutonomyBatch) throw new NotSupportedException("Snapshot guards were not negotiated.");
+        var reply = await SendBridgeCommandAsync(new BridgeCommand.ReleaseSnapshotGuard(Guid.NewGuid(), id), token);
+        if (!reply.IsAccepted) throw new InvalidOperationException(reply.RejectionReason);
+    }
+
+    public async Task<IReadOnlyList<AutonomySuppressionOutcome>> SuppressAutonomyBatchAsync(IReadOnlyList<ulong> simObjectIds, CancellationToken cancellationToken)
+    {
+        EnsureStarted();
+        if (!SupportsAutonomyBatch) throw new NotSupportedException("The native host did not negotiate snapshot autonomy batches.");
+        if (simObjectIds.Count is 0 or > SimsOnline.Handlers.SnapshotAutonomyBatch.MaxIds
+            || simObjectIds.Contains(0UL) || simObjectIds.Distinct().Count() != simObjectIds.Count)
+            throw new ArgumentException("Invalid snapshot autonomy batch.", nameof(simObjectIds));
+
+        var command = new BridgeCommand.SuppressAutonomyBatch(Guid.NewGuid(), simObjectIds);
+        bool published = false;
+        try
+        {
+            BridgeResponse response = await SendBridgeCommandAsync(command, cancellationToken, () => published = true);
+            if (!response.IsAccepted) throw new AutonomyBatchRejectedException($"APPLY_AUTONOMY batch rejected: {response.RejectionReason}");
+            return ParseAutonomyBatchReport(response.ProbeReport, simObjectIds.Count);
+        }
+        catch (Exception ex) when (published && ex is not AutonomyBatchRejectedException)
+        {
+            throw new AutonomyBatchUnacknowledgedException($"APPLY_AUTONOMY batch outcome unknown: {ex.Message}", ex);
+        }
+    }
+
+    internal static IReadOnlyList<AutonomySuppressionOutcome> ParseAutonomyBatchReport(string? report, int expectedCount)
+    {
+        if (report is null || report.Length != expectedCount)
+            throw new InvalidDataException("APPLY_AUTONOMY batch reply has the wrong number of results.");
+        return report.Select(status => status switch
+        {
+            'A' => AutonomySuppressionOutcome.Applied,
+            'M' => AutonomySuppressionOutcome.Missing,
+            'F' => AutonomySuppressionOutcome.Failed,
+            _ => throw new InvalidDataException("APPLY_AUTONOMY batch reply has an unknown result.")
+        }).ToArray();
+    }
+
     /// <summary>P5.0: time/speed authority — typed IMirrorHost surface for the existing SET_GAME_SPEED bridge command. Used by the client-role mirror loop to sync the local TS3 to the server-decided speed.</summary>
     public async Task SetGameSpeedAsync(GameSpeed speed, CancellationToken cancellationToken)
     {
@@ -2029,7 +2189,10 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
         };
     }
 
-    private async Task<BridgeResponse> SendBridgeCommandAsync(BridgeCommand command, CancellationToken cancellationToken)
+    private Task<BridgeResponse> SendBridgeCommandAsync(BridgeCommand command, CancellationToken cancellationToken) =>
+        SendBridgeCommandAsync(command, cancellationToken, null);
+
+    private async Task<BridgeResponse> SendBridgeCommandAsync(BridgeCommand command, CancellationToken cancellationToken, Action? published)
     {
         TimeSpan commandTimeout = CommandTimeoutFor(command, _config.HostBridgeTimeout, _config.EffectivePlayerCommandTimeout);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -2037,7 +2200,7 @@ public sealed class HeadlessSims3Host : IAuthoritativeSimulationHost, IMirrorHos
 
         try
         {
-            return await _bridge.SendAsync(command, timeout.Token);
+            return await _bridge.SendAsync(command, timeout.Token, published);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {

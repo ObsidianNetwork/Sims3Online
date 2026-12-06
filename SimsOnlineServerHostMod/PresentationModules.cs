@@ -367,6 +367,9 @@ namespace SimsOnlineServerHost
         }
     }
 
+    // Makes a copy walk's puppet route (Walks.NewCopyRoute) for PresentationApi.LayCopyRoute.
+    public delegate Route CopyRouteSource();
+
     // What a presentation module may use of the shell. Grows as kinds move into the module; keep it small and stable.
     public static class PresentationApi
     {
@@ -386,6 +389,13 @@ namespace SimsOnlineServerHost
             ServerHostMain.NoteAppliedLater(channel, serverId, stamp);
         }
 
+        // Whether a pass over every copy's place runs at this batch end: true for the first batch of a simulator update
+        // only (UpdatePass.cs). targets: how many copies the pass walks over, for the status line.
+        public static bool MirrorPassDue(int targets)
+        {
+            return ServerHostMain.MirrorPassDue(targets);
+        }
+
         // The step a module is in, for the task watchdog's report when a batch apply does not return.
         public static void Stage(string stage)
         {
@@ -398,6 +408,18 @@ namespace SimsOnlineServerHost
         public static double LineDelayMs
         {
             get { return LineDelay.DelayMs; }
+        }
+
+        // The stream's own time: the newest clock line this client has read, in the server's milliseconds (0: none).
+        public static long StreamMs
+        {
+            get { return LineClock.StreamMs; }
+        }
+
+        // The server Sim left the stream (Sl): the shell drops a visible state still parked for it (ParkedSimStates).
+        public static void SimLeftStream(ulong serverSim)
+        {
+            ServerHostMain.SimLeftStream(serverSim);
         }
 
         public static ObjectGuid ReplayObject(ulong serverId)
@@ -711,80 +733,15 @@ namespace SimsOnlineServerHost
 
         // ---- Piece 6 (internal documentation, "the client authority boundary") ----
         // Newer than the oldest shell a module may be reloaded into: the module calls these only through a guarded Shell
-        // class (as Presentation/Recovery.cs does), so in an older shell the arm reads off and the trace and the
-        // authority report are absent, and the walk code around them runs as before.
+        // class (as Presentation/Recovery.cs does), so in an older shell the trace and the authority report are absent,
+        // and the walk code around them runs as before.
 
-        // The arm: walk.own-search 0 on this client (the copy never searches for its own route). Default 1: today's order.
-        // The shell's CopyAuthority reads it, walk.lay-path and the bound (walk.authority-fallback-pct,
-        // walk.authority-searches-over-slots) at each use.
-        public static bool AuthorityArm()
+        // A copy walk's route laid from the server's path with no search (ServerHostMain.LayCopyRoute): null when laid
+        // (route set), else why (route null: no route). make makes the copy's puppet route, only when there is a path.
+        public static string LayCopyRoute(ulong localSim, Vector3 start, Vector3 goal, string waypointField, string legsField,
+            float goalTolerance, float gapMetres, CopyRouteSource make, out Route route)
         {
-            return ServerHostMain.AuthorityArm();
-        }
-
-        // The plans CopyAuthority gives (CopyPlan's values): what a copy walk does next.
-        public const int AuthorityPlanNone = (int)CopyPlan.None;     // nothing: the copy stands
-        public const int AuthorityPlanTurn = (int)CopyPlan.Turn;     // a turn in place to the server's facing
-        public const int AuthorityPlanLay = (int)CopyPlan.Lay;      // the server's waypoints (Rs field 9) laid as one custom path
-        public const int AuthorityPlanTyped = (int)CopyPlan.Typed;    // the typed paths (Rs field 17, RouteLegs) laid path by path
-        public const int AuthorityPlanSlot = (int)CopyPlan.Slot;     // a slot plan to the server's destination object (the one counted search)
-        public const int AuthorityPlanCorner = (int)CopyPlan.Corner;   // arm off: a plan to the first waypoint, the rest appended
-        public const int AuthorityPlanOwn = (int)CopyPlan.Own;      // arm off: the copy's own plan to the goal
-        public const int AuthorityPlanStraight = (int)CopyPlan.Straight; // a laid straight line to the mirror's target
-        public const int AuthorityPlanRails = (int)CopyPlan.Rails;    // no native walk: each Pz places the copy until the walk's Rx
-        public const int AuthorityPlanPlace = (int)CopyPlan.Place;    // one placement at the mirror's target
-
-        // A new copy walk: its first plan (CopyAuthority.Choose). handle is Rs field 16 (a newer one replaces the copy's
-        // walk, a rails walk too); noPathWhy the server's reason no path was sent, when known, else null.
-        public static int AuthorityChoose(ulong localSim, ulong handle, bool turnOnly, bool mirror, bool hasWaypoints, bool waypointsOnGoal,
-            bool hasTypedPaths, bool slotTarget, string noPathWhy)
-        {
-            return ServerHostMain.AuthorityChoose(localSim, handle, turnOnly, mirror, hasWaypoints, waypointsOnGoal, hasTypedPaths,
-                slotTarget, noPathWhy);
-        }
-
-        // The current plan was refused (why: the refusal as the walk code names it): the next plan, or the fallback.
-        public static int AuthorityRefused(ulong localSim, string why)
-        {
-            return ServerHostMain.AuthorityRefused(localSim, why);
-        }
-
-        // The current plan took: the copy walks it.
-        public static void AuthorityTook(ulong localSim)
-        {
-            ServerHostMain.AuthorityTook(localSim);
-        }
-
-        // The plan the copy's current walk is on (AuthorityPlanNone when none).
-        public static int AuthorityCurrent(ulong localSim)
-        {
-            return ServerHostMain.AuthorityCurrent(localSim);
-        }
-
-        // The copy's walk failed within one tick (exit: its exit reason): true when it goes on rails for the rest of the
-        // walk (the arm, once per walk), false when it waits for the walk end as today.
-        public static bool AuthorityFastFail(ulong localSim, string exit)
-        {
-            return ServerHostMain.AuthorityFastFail(localSim, exit);
-        }
-
-        // Whether each Pz places the copy now (its walk is on rails).
-        public static bool AuthorityOnRails(ulong localSim)
-        {
-            return ServerHostMain.AuthorityOnRails(localSim);
-        }
-
-        // The walk with handle ended (its Rx); endOffM: how far the copy was from the Rx end. True when it was a rails
-        // walk: the caller places the copy at the Rx end.
-        public static bool AuthorityEnded(ulong localSim, ulong handle, float endOffM)
-        {
-            return ServerHostMain.AuthorityEnded(localSim, handle, endOffM);
-        }
-
-        // A rails placement's hold (CopyAuthority.RailsHold): null to place, else the attachment hold's why.
-        public static string AuthorityRailsHold(bool fence, bool fault, bool runs, bool parented)
-        {
-            return CopyAuthority.RailsHold(fence, fault, runs, parented);
+            return ServerHostMain.LayCopyRoute(localSim, start, goal, waypointField, legsField, goalTolerance, gapMetres, make, out route);
         }
 
         // The copy reacted to an obstacle on its own (the route interrupt: ObstacleEncountered, StandAndWait): counted.
@@ -800,7 +757,7 @@ namespace SimsOnlineServerHost
             return ServerHostMain.AuthorityReport();
         }
 
-        // PlanCensus's copy-walk caller: plan entries other than replans (searches; the arm predicts 0) and replans.
+        // PlanCensus's copy-walk caller: plan entries other than replans (searches) and replans.
         public static long CopySearches()
         {
             return PlanCensus.CopySearches();
@@ -818,12 +775,6 @@ namespace SimsOnlineServerHost
         public static void TraceWalk(ulong localSim, ulong serverHandle, string pathField, bool typedField, string fallback)
         {
             ServerHostMain.TraceWalk(localSim, serverHandle, pathField, typedField, fallback);
-        }
-
-        // The copy's current walk fell back after it began (a fast fail to rails, a refused lay).
-        public static void TraceFallback(ulong localSim, string fallback)
-        {
-            ServerHostMain.TraceFallback(localSim, fallback);
         }
 
         // One step of the copy's current walk: the game tick, the copy's position, the leg it is on, and the server's

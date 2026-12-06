@@ -7,8 +7,8 @@ sim 18031287978496800272
 lag 200
 base 63930589685026
 clock 09:08:05.026
-expect 4974 5174 own-plan-failed:no-path-to-destination
-expect 16974 17174 own-plan-failed:destination-portal-locked
+expect 4974 5174 not-laid:no-path-to-destination
+expect 16974 17174 not-laid:destination-portal-locked
 e -26 s route-start 6
 c 0 59288 1262.936 49.725 1205.228 0.886 0.464 1 e9a2077ed45629ff:2689084685
 s 6 1262.937 49.725 1205.229 0.886 0.464 1 e9a2077ed45629ff:2689084685

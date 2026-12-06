@@ -706,6 +706,18 @@ namespace SimsOnlineServerHost
                 return FindSimByDescription(aliasDescriptionId);
             }
 
+            // An id a non-Sim object owns is no Sim's: object ids are unique in the process, so the Actors scan below
+            // cannot match it. Every prop line (H, Pl, T, B) resolves its object and parent through here (ReplayObject),
+            // and a full state resend (every 10 s and after a join) is ~240 such lines, each a scan of every Sim in town
+            // that ends in a miss: stairs-sit 2026-12-05 (motion 015023), client frames of 150-280 ms with drain.lines.H
+            // 35-43 ms and drain.lines.Pl 33-41 ms at each resend.
+            ObjectGuid guid = new ObjectGuid(objectId);
+            GameObject owner = guid.ObjectFromId<GameObject>();
+            if (owner != null && !(owner is Sim))
+            {
+                return null;
+            }
+
             // M4 prep: prefer LotManager.Actors linear scan so any Sim that
             // appears in SnapshotSims is also resolvable here. ObjectGuid.
             // ObjectFromId<Sim>() only resolves Sims currently active on a
@@ -721,7 +733,6 @@ namespace SimsOnlineServerHost
                 }
             }
 
-            ObjectGuid guid = new ObjectGuid(objectId);
             return guid.ObjectFromId<Sim>();
         }
 
@@ -1605,12 +1616,26 @@ namespace SimsOnlineServerHost
 
             foreach (KeyValuePair<ulong, PendingPositionApply> entry in sPendingPositionApplies)
             {
-                if (sBridgeProbeTicks - entry.Value.EnqueuedAtBridgeTick > PendingPositionApplyMaxTicks)
+                int age = sBridgeProbeTicks - entry.Value.EnqueuedAtBridgeTick;
+                if (entry.Value.Guarded)
+                {
+                    ulong description;
+                    sSimAliases.TryGetValue(entry.Key, out description);
+                    SimsOnline.Handlers.SnapshotAutonomyBatch.PendingAction action =
+                        SimsOnline.Handlers.SnapshotAutonomyBatch.PendingBaseline(age,
+                            PresentationSession.Current.BindingCurrent(entry.Key, entry.Value.Generation, entry.Value.Binding),
+                            IsAuthorityOwned(entry.Key), entry.Value.Description, description);
+                    if (action == SimsOnline.Handlers.SnapshotAutonomyBatch.PendingAction.Discard)
+                        expired.Add(entry.Key);
+                    else if (action == SimsOnline.Handlers.SnapshotAutonomyBatch.PendingAction.Apply
+                        && ApplyGuardedPosition(entry.Key, entry.Value.Target)) resolved.Add(entry.Key);
+                    continue;
+                }
+                if (age > PendingPositionApplyMaxTicks)
                 {
                     expired.Add(entry.Key);
                     continue;
                 }
-
                 Sim sim = FindSim(entry.Key);
                 if (sim != null)
                 {
@@ -1987,6 +2012,18 @@ namespace SimsOnlineServerHost
         // runs it. While in client role and in-world, keep it Disabled; restore it if the role goes back
         // to server. Cheap per tick: one role/in-world check, the engine call only on a transition.
         private static bool sClientStoryProgressionDisabled;
+
+        // A joining client's world is the server's save, and a Sim's exit reasons (Sim.mExitReason) are saved with it.
+        // They belong to the interaction the server's Sim was running when the save was taken; the save carries no
+        // interaction, and the game clears them when the Sim's next interaction starts (InteractionQueue
+        // .ProcessOneInteraction). A copy never starts one: its interactions are the server's. So on a client the
+        // saved reasons stay on the copy for the whole session, and an engine action that re-arms its own interrupt mask
+        // (the stair's PortalAnimateThroughAction) cancels the copy's walk. Suite 13 stairs-sit (motion 113442): client 1
+        // rejoined at 00:20:49 and loaded the world while the server's Jennifer still carried ExitReason.Default from the
+        // phone's BrowseTheWebLoop (00:20:00.108); the exit-reason watch logged no add on the copy, and 14 minutes later
+        // her walk failed at both staircases. Once per world, in client role, the copies start with none: what the game
+        // itself would do at their next interaction. (docs/design/copy-walk-stair-ends.md, "The writer: the save")
+        private static bool sLoadedExitReasonsDropped;
 
         // presentation stream: the server records every animation call from world load on, so
         // the controller can stream them and late joiners get each driver's full path. A world load
@@ -2635,6 +2672,37 @@ namespace SimsOnlineServerHost
                 }
 
                 SacsRecorder.RingEnabled = true;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static void DropLoadedExitReasons()
+        {
+            try
+            {
+                bool inWorld = SafeIsInWorld();
+                if (!SavedExitReasons.Due(sCurrentRole == "client", inWorld, sLoadedExitReasonsDropped))
+                {
+                    if (!inWorld)
+                    {
+                        sLoadedExitReasonsDropped = false;
+                    }
+
+                    return;
+                }
+
+                sLoadedExitReasonsDropped = true;
+                foreach (Sim sim in Sims3.Gameplay.Queries.GetObjects<Sim>())
+                {
+                    if (sim != null && sim.ExitReason != ExitReason.None)
+                    {
+                        sim.ClearExitReasons();
+                        MethodSwap.SavedExitReasonsDropped++;
+                    }
+                }
             }
             catch (Exception)
             {

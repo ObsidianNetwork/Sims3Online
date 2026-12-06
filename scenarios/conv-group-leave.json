@@ -61,7 +61,8 @@
     "seconds": 90
   },
   "after": [
-    "assert:client:probe scenarios/probes/ConversationProbe.cs:convs\\s*=\\s*Gunther:none,Iliana:none,Jennifer:none,Pablo:none",
+    "agree:probe scenarios/probes/ConversationProbe.cs:convs",
+    "assert:client:probe scenarios/probes/ConversationProbe.cs:stale\\s*=\\s*0\\b",
     "assert:server:probe scenarios/probes/ConversationProbe.cs:streamBuilt\\s*=\\s*0\\b"
   ],
   "expect": "pass"

@@ -24,6 +24,7 @@
   <ItemGroup>
     <Compile Include="..\SimsOnlineServerHostMod\AnimationSafety.cs" Link="Linked\AnimationSafety.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\SacsRecorder.cs" Link="Linked\SacsRecorder.cs" />
+    <Compile Include="..\SimsOnlineServerHostMod\DriverLiveness.cs" Link="Linked\DriverLiveness.cs" />
     <Compile Include="..\SimsOnlineServerHostMod\BoundaryState.cs" Link="Linked\BoundaryState.cs" />
     <Compile Include="AnimationSafetyTests.cs" />
     <Compile Include="RustAuthoritySidecarTests.cs" />

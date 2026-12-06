@@ -35,8 +35,8 @@ namespace SimsOnlineServerHost
     }
 
     // The codec of Rs field 17, the typed paths: "type/object/portalX:Y:Z/x:y:z,x:y:z,..." per path, paths joined by
-    // ';', or "-" with a reason. Shared by the server's encoder (ServerHostMain.RoutePathsForStream) and the copy's
-    // parse (Walks.LayTypedPaths), so both are tested together (RouteLegsTests.cs). Pure and static.
+    // ';', or "-" with a reason. Shared by the server's encoder (ServerHostMain.RoutePathsForStream) and the follower
+    // trace's parse (ServerHostMain.TraceWalk), so both are tested together (RouteLegsTests.cs). Pure and static.
     public static class RouteLegs
     {
         public const string None = "-";

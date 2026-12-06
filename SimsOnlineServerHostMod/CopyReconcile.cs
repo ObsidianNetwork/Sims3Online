@@ -43,10 +43,10 @@ namespace SimsOnlineServerHost
         public ulong Sim;
         public ReconcileField Field;
         public ReconcileRung Rung;
-        // Reapply of Route or Position: false = hand the mirror its target without the settle wait (a standing copy
-        // 0.5 to 6 m off walks there, a nearer one is placed); true = place the copy at the server's place at T. A route
-        // reapply starts as a mirror walk; when the caller reports that walk failed (Repaired with done false), the next
-        // step is the same rung with Place true (user decision 11-18: "server walks, copy stands").
+        // Reapply of Route or Position: false = hand the mirror its target without the settle wait (the module places
+        // the copy); true = place the copy at the server's place at T. When the caller reports a route reapply could not
+        // run (Repaired with done false), the next step is the same rung with Place true (user decision 11-18: "server
+        // walks, copy stands").
         public bool Place;
         public string FenceId; // the fence the step settles (FenceRelease, FenceApply, or a Rebaseline for a fence)
         // FenceRelease for a fence whose server parent is absent (piece 5): SettleFence(owner, null, false), and the
@@ -1477,7 +1477,7 @@ namespace SimsOnlineServerHost
             return step;
         }
 
-        // The caller ran a step (done) or could not (not done). A route reapply's mirror walk that failed falls back to a
+        // The caller ran a step (done) or could not (not done). A route reapply that could not run falls back to a
         // placement at once (the next Next). Any other rung that could not run lets the next rung be chosen at the next
         // observation outside the tolerance. A fence step that could not run makes the fence Diverged. Whether a rung
         // worked is read from the next observations: the field back inside its tolerance ends the climb.
@@ -2203,30 +2203,6 @@ namespace SimsOnlineServerHost
     // Pure presentation settle rules shared across the host shell, presentation module, and unit tests.
     public static class SettlePolicy
     {
-        // Defers join settle on a seated copy while the server posture change window is still settling.
-        public static bool ShouldDeferSeatedJoinSettle(bool onSeat, bool serverRecentlyPostured)
-        {
-            return onSeat && serverRecentlyPostured;
-        }
-
-        // Skips join settle position/facing snaps when a copy is already seated on its container within
-        // posture-snap tolerance, leaving fine slot alignment to the seat settle path.
-        public static bool ShouldSkipSeatedJoinSettle(bool onSeat, bool copySeated, float offsetMeters, float postureSnapDistance)
-        {
-            if (!onSeat || !copySeated)
-            {
-                return false;
-            }
-
-            if (float.IsNaN(offsetMeters) || float.IsInfinity(offsetMeters)
-                || float.IsNaN(postureSnapDistance) || float.IsInfinity(postureSnapDistance))
-            {
-                return false;
-            }
-
-            return offsetMeters <= postureSnapDistance;
-        }
-
         // Advances planar (XZ) facing toward target by at most maxStepDegrees per tick so facing
         // corrections never exceed the single-frame snap-turn threshold. Returns true when target is reached.
         public static bool StepPlanarFacing(

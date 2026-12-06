@@ -107,6 +107,14 @@ namespace SimsOnlineServerHost
             return !routeNull && !routeDisposed && simAlive;
         }
 
+        // A route whose goal is under minDistance from its Sim does not move it: the Sim turns in place (a social's turn
+        // to face, the visit greeting's resident turning to the visitor). It opens like a walk, so its root is sampled
+        // (Rm) until EvaluateOpenRoute ends it, but sends no Rs or Rx: the copy has no walk to start or end.
+        internal static bool TurnsInPlace(float goalDistance, float minDistance)
+        {
+            return goalDistance < minDistance;
+        }
+
         internal static string EvaluateOpenRoute(
             bool routeNull,
             bool routeDisposed,
@@ -162,17 +170,17 @@ namespace SimsOnlineServerHost
     //   Ru|sim|style|age|gender|species|route                                                               (walk style)
     //   Rh|sim|x|y|z|route|stopMs|mode|moved|leftBefore|leftAfter|sinceMs|sinceTicks                          (Stop taken)
     //   Rx|sim|x|y|z|route|endMs|fx|fz|by|stopMode|stopAccepted|stopMs                                       (end)
-    //   Rn|sim|fx|fz|startMs|route                                                                           (turn in place)
     // The first fields are the route stream's Rt/Rte, so a client walks the server's path the way it did, now from the
     // moment the server's Sim starts moving and in its walk style; nothing polls the gameplay route actions. A route
-    // that does not move the Sim (under RouteMinDistance) is not sent as a walk; one planned with a facing (a social's
-    // turn to face, Route.PlanToMatrix) is sent as Rn, the turn alone.
+    // that does not move the Sim (under RouteMinDistance) is not sent as a walk: it is the Sim turning in place, open
+    // for RouteMotionRecorder's Rm sampling from its start to its end (OpenTurn).
     internal sealed class RouteRecorder : ScriptCore.Route
     {
-        // STOPGAP(boundary-recording): route-min-distance a short walk is not sent (only its turn, as Rn); send every route.
+        // STOPGAP(boundary-recording): route-min-distance a short walk is not sent as a walk (only its turn in place, sampled as Rm); send every route.
         private const float RouteMinDistance = 0.3f;
         internal static long Starts;
         internal static long Turns;
+        internal static long TurnEnds;
         internal static long Stops;
         internal static long StyleChanges;
         internal static long StopCalls;
@@ -195,10 +203,8 @@ namespace SimsOnlineServerHost
         private long mStopMs;
         private ulong mPrivateRequest;
         private uint mAgeGenderFlags;
-        // The facing of the last point destination added since the destination list was cleared (Route.PlanToMatrix
-        // adds one with the matrix's forward): a route that does not move the Sim is that turn (SendTurn).
-        private Vector3 mDestFacing;
-        private bool mHasDestFacing;
+        // A route that does not move its Sim, open from its start to its end (OpenTurn): sampled, no Rs, Rh, Ru or Rx.
+        private bool mTurnOnly;
         private readonly RouteCallbackPinTable mCallbackPins = new RouteCallbackPinTable();
         // A stopped walk still routing this long after its Stop ends where its Sim is (the slowest rest seen: 0.9 s).
         private const long StopRestCapMs = 3000L;
@@ -426,7 +432,7 @@ namespace SimsOnlineServerHost
         internal static string Report()
         {
             CultureInfo c = CultureInfo.InvariantCulture;
-            return "installed:" + (Installed ? "1" : "0") + ",starts:" + Starts.ToString(c) + ",turns:" + Turns.ToString(c) + ",stops:" + Stops.ToString(c) + ",styles:" + StyleChanges.ToString(c)
+            return "installed:" + (Installed ? "1" : "0") + ",starts:" + Starts.ToString(c) + ",turns:" + Turns.ToString(c) + ",turnEnds:" + TurnEnds.ToString(c) + ",stops:" + Stops.ToString(c) + ",styles:" + StyleChanges.ToString(c)
                 + ",stopCalls:" + StopCalls.ToString(c) + ",stopsRefused:" + StopsRefused.ToString(c)
                 + ",objectRoutes:" + sObjectPoses.Count.ToString(c) + ",objectPoses:" + sObjectPoses.Emitted.ToString(c)
                 + ",objectPoseOverflow:" + sObjectPoses.Overflow.ToString(c) + ",objectPoseErrors:" + sObjectPoses.Errors.ToString(c)
@@ -446,6 +452,11 @@ namespace SimsOnlineServerHost
             }
 
             RoutePlanResult rust;
+            if (LaidGuard(out rust))
+            {
+                return rust;
+            }
+
             if (TryRustPlan(RustRoutePlan.EntryPlan, false, Vector3.Zero, out rust))
             {
                 return rust;
@@ -480,6 +491,11 @@ namespace SimsOnlineServerHost
             }
 
             RoutePlanResult rust;
+            if (LaidGuard(out rust))
+            {
+                return rust;
+            }
+
             if (TryRustPlan(RustRoutePlan.EntryPlanFromPoint, true, startPosition, out rust))
             {
                 return rust;
@@ -514,6 +530,11 @@ namespace SimsOnlineServerHost
             }
 
             RoutePlanResult rust;
+            if (LaidGuard(out rust))
+            {
+                return rust;
+            }
+
             if (TryRustPlan(RustRoutePlan.EntryReplan, false, Vector3.Zero, out rust))
             {
                 return rust;
@@ -548,6 +569,11 @@ namespace SimsOnlineServerHost
             }
 
             RoutePlanResult rust;
+            if (LaidGuard(out rust))
+            {
+                return rust;
+            }
+
             if (TryRustPlan(RustRoutePlan.EntryReplanFromPoint, true, fromPt, out rust))
             {
                 return rust;
@@ -861,6 +887,171 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // ---- A copy walk's laid route (2026-12-06, docs/design/client-walks-without-search.md) ----------------------
+        // A client's copy walk is the server's path laid here, at the RouteCtor seam, with no search: CopyRoutePath decides
+        // the pieces from the Rs line's fields 17 and 9, this layer puts them down the G1b way (InsertCustomPathAtIndex for
+        // a walking path, each of the server's door or stair paths typed as the server had it: PortalPath), then replans off
+        // and the plan result Succeeded. DoRoute walks it and never plans (RoutingComponent.cs:519-548). A search asked of
+        // a laid route later (a replan, an interaction's own Plan) is refused at the four plan entries: the laid plan
+        // answers it, counted in LaidSearches (authority=.../laidSearches:n).
+        private bool mLaid;
+        private static long sLaidSearches;
+
+        internal static long LaidSearches
+        {
+            get { return sLaidSearches; }
+        }
+
+        private bool LaidGuard(out RoutePlanResult result)
+        {
+            result = PlanResult;
+            if (!mLaid)
+            {
+                return false;
+            }
+
+            sLaidSearches++;
+            return true;
+        }
+
+        // The layer CopyRoutePath.Build lays this route through. serverToLocal maps the server's portal object ids.
+        internal ICopyRouteLayer CopyLayer(CopyObjectMap serverToLocal)
+        {
+            return new LaidLayer(this, serverToLocal);
+        }
+
+        internal delegate ObjectGuid CopyObjectMap(ulong serverId);
+
+        private static Vector3 At(double[] p)
+        {
+            return new Vector3((float)p[0], (float)p[1], (float)p[2]);
+        }
+
+        private sealed class LaidLayer : ICopyRouteLayer
+        {
+            private const float EntryMetres = 0.10f; // the laid portal path starts where the server's did
+            private readonly RouteRecorder mRoute;
+            private readonly CopyObjectMap mMap;
+            private string mWhy = "-";
+
+            internal LaidLayer(RouteRecorder route, CopyObjectMap map)
+            {
+                mRoute = route;
+                mMap = map;
+            }
+
+            public string Why
+            {
+                get { return mWhy; }
+            }
+
+            private bool Refuse(string why)
+            {
+                mWhy = why;
+                mRoute.ClearPaths();
+                return false;
+            }
+
+            public bool Walk(double[] points)
+            {
+                Vector3[] path = new Vector3[points.Length / 3];
+                for (int i = 0; i < path.Length; i++)
+                {
+                    path[i] = new Vector3((float)points[i * 3], (float)points[i * 3 + 1], (float)points[i * 3 + 2]);
+                }
+
+                return mRoute.InsertCustomPathAtIndex(mRoute.GetNumPaths(), path, false, true, PathType.SimPath) || Refuse("walk");
+            }
+
+            // One of the server's door or stair paths, laid as the server's route had it: a one-path route made for the
+            // same follower holds the path, typed with the door's id and portal start (PathData, as DoPortal types its lane
+            // path), and goes in after the paths laid so far (InsertRouteSubPathsAtIndex). The engine's own insert
+            // (InsertPortalSubPathAtIndex) gave a door a path of no length on a copy, and a door leg of two paths, so the
+            // door action walked nothing (suite 12: 0.00 m on every copy door leg, root motion on or off).
+            public bool PortalPath(ulong portalObject, uint type, double[] portalStart, double[] start, double[] end)
+            {
+                ObjectGuid id = mMap == null ? new ObjectGuid(portalObject) : mMap(portalObject);
+                GameObject obj = SafeLookupGameObject(id);
+                if (obj == null || obj.PortalComponent == null)
+                {
+                    return Refuse("portal-gone");
+                }
+
+                Sims3.SimIFace.Route one = Sims3.SimIFace.Route.Create(mRoute.Follower, mRoute.FollowerAgeGenderSpecies);
+                if (one == null)
+                {
+                    return Refuse("portal-route");
+                }
+
+                PathType pathType = (PathType)type;
+                if (!one.InsertCustomPathAtIndex(0u, new Vector3[] { At(start), At(end) }, false, false, pathType) || one.GetNumPaths() != 1u)
+                {
+                    return Refuse("portal-path");
+                }
+
+                PathData data = one.GetPathData(0u);
+                data.PathType = pathType;
+                data.ObjectId = id;
+                data.PortalStartPos = At(portalStart);
+                one.SetPathData(ref data);
+                uint before = mRoute.GetNumPaths();
+                mRoute.InsertRouteSubPathsAtIndex(before, one);
+                if (mRoute.GetNumPaths() != before + 1u)
+                {
+                    return Refuse("portal-insert");
+                }
+
+                bool typed = false;
+                for (uint i = before; i < mRoute.GetNumPaths(); i++)
+                {
+                    PathData path = mRoute.GetPathData(i);
+                    if (path.PathType == PathType.PortalPath || path.PathType == PathType.PortalTraversalPath)
+                    {
+                        if (path.ObjectId != id)
+                        {
+                            return Refuse("portal-identity");
+                        }
+
+                        typed = true;
+                    }
+                    else if (path.PathType != PathType.SimPath)
+                    {
+                        return Refuse("portal-type");
+                    }
+                }
+
+                if (!typed)
+                {
+                    return Refuse("portal-untyped");
+                }
+
+                Vector3 inserted = Vector3.Invalid;
+                mRoute.GetPathStartPoint(before, ref inserted);
+                if ((inserted - At(start)).Length() > EntryMetres)
+                {
+                    return Refuse("portal-entry");
+                }
+
+                return true;
+            }
+
+            public bool Finish(double[] goal)
+            {
+                if (mRoute.GetNumPaths() == 0u)
+                {
+                    return Refuse("empty");
+                }
+
+                mRoute.ReplanAllowed = false;
+                RoutePlanResult planned = mRoute.PlanResult;
+                planned.mType = RoutePlanResultType.Succeeded;
+                planned.mDestination = At(goal);
+                mRoute.PlanResult = planned;
+                mRoute.mLaid = true;
+                return true;
+            }
+        }
+
         // The G1b pattern (card 55 section I.1, scratch/InsertCustomRouteProbe.cs): the plan's points as one SimPath, replans off,
         // the plan result set to Succeeded by hand; the Sim's own DoRoute then walks it without the native search. False:
         // the caller runs the native planner. Never throws (a fault falls back to native and is noted).
@@ -1098,7 +1289,6 @@ namespace SimsOnlineServerHost
 
         public override void ClearDestinationList()
         {
-            mHasDestFacing = false;
             if (mDisposed)
             {
                 return;
@@ -1112,20 +1302,6 @@ namespace SimsOnlineServerHost
             if (mDisposed)
             {
                 return;
-            }
-
-            try
-            {
-                Sims3.SimIFace.RouteDestinations.PointDestination point = destination as Sims3.SimIFace.RouteDestinations.PointDestination;
-                if (point != null && point.mFacingDirection.x * point.mFacingDirection.x + point.mFacingDirection.z * point.mFacingDirection.z > 0.01f)
-                {
-                    mDestFacing = point.mFacingDirection;
-                    mHasDestFacing = true;
-                }
-            }
-            catch (Exception)
-            {
-                SwallowedErrors.Note();
             }
 
             base.AddDestination(destination);
@@ -1308,9 +1484,14 @@ namespace SimsOnlineServerHost
         // The walk's own events for the motion watch (scripts/motion_watch.py route_fields): a no-op unless a watch is on.
         private void WatchNote(string what)
         {
+            WatchNote(mSim, what);
+        }
+
+        private static void WatchNote(ulong sim, string what)
+        {
             try
             {
-                MotionWatch.Note(mSim, what);
+                MotionWatch.Note(sim, what);
             }
             catch (Exception)
             {
@@ -1355,6 +1536,40 @@ namespace SimsOnlineServerHost
             public void Yield()
             {
                 Simulator.Sleep(0u);
+            }
+        }
+
+        // A route's paths as one field: "n: Type start-to-end metres; ..." (the door-leg reading, 2026-12-06). The engine's
+        // door action (PortalRouteThroughAction.DoPortal) lays its lane crossing only on a leg with more than two paths,
+        // and otherwise walks the paths it has; the server's door legs moved its Sim 1.65 m, the copy's 0 m. This names
+        // what each side's leg held.
+        private static string PathList(Route route)
+        {
+            try
+            {
+                if (route == null)
+                {
+                    return "-";
+                }
+
+                CultureInfo c = CultureInfo.InvariantCulture;
+                uint n = route.GetNumPaths();
+                System.Text.StringBuilder text = new System.Text.StringBuilder(n.ToString(c) + ":");
+                for (uint i = 0; i < n && i < 8u; i++)
+                {
+                    Vector3 a = Vector3.Invalid;
+                    Vector3 b = Vector3.Invalid;
+                    route.GetPathStartPoint(i, ref a);
+                    route.GetPathEndPoint(i, ref b);
+                    text.Append(i == 0 ? " " : "; ").Append(route.GetPathData(i).PathType.ToString()).Append(' ')
+                        .Append((b - a).Length().ToString("F2", c));
+                }
+
+                return text.ToString();
+            }
+            catch (Exception)
+            {
+                return "?";
             }
         }
 
@@ -1523,9 +1738,9 @@ namespace SimsOnlineServerHost
                     return;
                 }
 
-                if ((goal - follower.Position).Length() < RouteMinDistance)
+                if (RouteGuardPolicy.TurnsInPlace((goal - follower.Position).Length(), RouteMinDistance))
                 {
-                    SendTurn(sim);
+                    OpenTurn(sim);
                     return;
                 }
 
@@ -1535,6 +1750,7 @@ namespace SimsOnlineServerHost
 
                 mSim = sim;
                 mSent = true;
+                mTurnOnly = false;
                 mStartPosition = follower.Position;
                 mStartMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
                 mStartTicks = Sims3.Gameplay.Utilities.SimClock.CurrentTicks;
@@ -1546,13 +1762,18 @@ namespace SimsOnlineServerHost
                 Open[sim] = new WeakReference(this);
                 string line = "Rs|" + sim.ToString(c) + "|" + goal.x.ToString("F3", c) + "|" + goal.y.ToString("F3", c) + "|" + goal.z.ToString("F3", c)
                     + "|" + plan.mDestinationTag.ToString(c) + "|" + plan.mDestSlotNameHash.ToString(c) + "|" + destObj.ToString(c)
-                    + "|" + ServerHostMain.RouteWaypointsForStream(this) + "|" + mStartMs.ToString(c)
+                    // Field 9 for every walk, to a point, an object or a slot: the segment ends, sampled from the planned
+                    // route when they stop short of the goal. Slot walks used to send the bare segment ends, which can stop
+                    // metres short (suite 8 carry-paper: 2.9 m before the outdoor bin), and a copy lays no path that ends
+                    // off its goal.
+                    + "|" + ServerHostMain.FootWaypointsForStream(this, sim, mStartPosition, goal) + "|" + mStartMs.ToString(c)
                     + "|" + Spec(animSpec) + "|" + ((uint)flags).ToString(c) + "|" + handle.ToString(c)
                     + "|" + ServerHostMain.RoutePathsForStream(this);
                 SacsRecorder.RingLine(line);
                 mLeg = RouteLegIndex.OnStart(mStartsOnRoute);
                 mStartsOnRoute++;
-                WatchNote("route start leg=" + mLeg.ToString(c) + " style=" + Spec(animSpec) + " paths=" + GetNumPaths().ToString(c));
+                WatchNote("route start leg=" + mLeg.ToString(c) + " style=" + Spec(animSpec) + " paths=" + GetNumPaths().ToString(c)
+                    + " [" + PathList(this) + "]");
                 BoundaryState.Remember(line, 2); // the walk under way, for a late joiner, until it ends
             }
             catch (Exception)
@@ -1561,30 +1782,34 @@ namespace SimsOnlineServerHost
             }
         }
 
-        // A route that does not move the Sim but was planned with a facing is the Sim turning in place: a social's turn
-        // to face, the visit greeting's resident turning to the visitor. Sent as Rn, so the copy turns with it; without
-        // it the facing mirror turned the copy only after mirror.settle at rest, and not at all for a Sim just out of a
-        // social (ride 207, 2026-11-17: both copies ended the greeting facing away from the server's Sims).
-        private void SendTurn(ulong sim)
+        // A route that does not move the Sim is the Sim turning in place: a social's turn to face, the visit greeting's
+        // resident turning to the visitor. It is open for as long as it runs, like a walk, so RouteMotionRecorder samples
+        // the Sim's root every update (Rm: a fixed place, the facing as the follower turns it), and it ends where a walk
+        // ends: PublishEnds once the route is inactive or its FollowRouteAction is gone, or Dispose. Never on a timer.
+        // No Rs, Rh, Ru or Rx: the copy has no walk to start, stop or end; the client's walk track plays the record's
+        // facing for a copy that is not routing.
+        // It replaced Rn (the final facing only, when the plan named one), which the client gave to the rest mirror:
+        // suite 20261205-222342 social-chat, the copy started no turn until its walk and then turned 60 deg in 27 ms;
+        // carry-paper, fridge-snack and shower, 9 turns in place with no facing in the plan and nothing sent.
+        private void OpenTurn(ulong sim)
         {
-            if (mDisposed || !mHasDestFacing)
+            if (mDisposed)
             {
                 return;
             }
 
-            float length = (float)Math.Sqrt(mDestFacing.x * mDestFacing.x + mDestFacing.z * mDestFacing.z);
-            if (length < 0.0001f)
-            {
-                return;
-            }
-
-            CultureInfo c = CultureInfo.InvariantCulture;
-            string fx = (mDestFacing.x / length).ToString("F4", c);
-            string fz = (mDestFacing.z / length).ToString("F4", c);
+            mSim = sim;
+            mSent = true;
+            mTurnOnly = true;
+            mStopping = false;
+            mStopMode = -1;
+            mStopAccepted = false;
+            mStopMs = 0L;
+            mStartMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
             Turns++;
-            SacsRecorder.RingLine("Rn|" + sim.ToString(c) + "|" + fx + "|" + fz + "|"
-                + (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond).ToString(c) + "|" + SafeBaseHandle().ToString(c));
-            WatchNote("route turn fx=" + fx + " fz=" + fz);
+            Open[sim] = new WeakReference(this);
+            RouteMotionRecorder.SampleOne(sim); // where the turn starts from, if the record has not got it yet
+            WatchNote("route turn in place");
         }
 
         public override bool Start(RouteAnimationSpec animSpec, RouteStartFlags routeStartFlags)
@@ -1639,7 +1864,7 @@ namespace SimsOnlineServerHost
         {
             try
             {
-                if (!mDisposed && mSent && SacsRecorder.RingEnabled)
+                if (!mDisposed && mSent && !mTurnOnly && SacsRecorder.RingEnabled)
                 {
                     StyleChanges++;
                     WatchNote("route style leg=" + mLeg.ToString(CultureInfo.InvariantCulture) + " style=" + Spec(spec));
@@ -1708,9 +1933,9 @@ namespace SimsOnlineServerHost
             if (stopped) RetirePrivatePlan();
             try
             {
-                if (mDisposed || !mSent)
+                if (mDisposed || !mSent || mTurnOnly)
                 {
-                    return;
+                    return; // a turn in place ends where its route ends (PublishEnds), stopped or not
                 }
 
                 StopCalls++;
@@ -1777,6 +2002,15 @@ namespace SimsOnlineServerHost
 
                 mSent = false;
                 mStopping = false;
+                if (mTurnOnly)
+                {
+                    mTurnOnly = false;
+                    TurnEnds++;
+                    RouteMotionRecorder.SampleOne(mSim); // the turn's last facing
+                    WatchNote("route turn end by=" + by);
+                    return;
+                }
+
                 Stops++;
                 BoundaryState.ForgetKey("Rs|" + mSim.ToString(CultureInfo.InvariantCulture));
 

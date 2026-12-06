@@ -21,6 +21,27 @@ fork locally do not establish IP clearance.
   forward the port to the Internet or expose bridge-admin ports. A private IP alone
   does not restrict who can join.
 
+## Connect the private network (Tailscale)
+
+The host runs the game server on their own PC and reaches you over Tailscale, a private
+VPN. Set it up once, before your first join:
+
+1. Install Tailscale for Windows from https://tailscale.com/download and sign in.
+2. Accept the host's invite: they share their PC with you, or add you to their tailnet.
+   Use the account the host invited.
+3. In the Tailscale menu (system tray), check that the host's PC is listed and connected,
+   and note its `100.x.y.z` address. The host gives you the full endpoint (address and port).
+4. Check that you can reach it, in PowerShell (use the host's address and port):
+
+   ```powershell
+   Test-NetConnection 100.101.102.103 -Port 34019
+   ```
+
+   `TcpTestSucceeded : True` means the network is ready. If it says `False`, check that
+   Tailscale is connected on both PCs and that the host's server is running.
+
+Keep Tailscale connected while you play. Do not use port forwarding or a public address.
+
 ## Install and join
 
 Unpack the complete kit, retain this folder, and close The Sims 3. Double-click

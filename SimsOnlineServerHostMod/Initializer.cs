@@ -41,6 +41,26 @@ namespace SimsOnlineServerHost
             get { return kOutfitReasonSwap; }
         }
 
+        // The insert-gate swap's own switch (MethodSwap.cs, W2): the package builder writes it True unless
+        // SIMSONLINE_INSERT_SWAP=0 is set on the build. It installs only where the gameplay fork is absent.
+        [Tunable]
+        protected static bool kInsertGateSwap = false;
+
+        public static bool InsertGateSwapWanted
+        {
+            get { return kInsertGateSwap; }
+        }
+
+        // The exit-reason watch's switch (MethodSwap.cs, 2026-12-06): the package builder writes it True unless
+        // SIMSONLINE_EXIT_WATCH=0 is set on the build. Observation only: it never changes a Sim's exit reasons.
+        [Tunable]
+        protected static bool kExitReasonWatch = false;
+
+        public static bool ExitReasonWatchWanted
+        {
+            get { return kExitReasonWatch; }
+        }
+
         private static bool sInitialized;
 
         static Initializer()

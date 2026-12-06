@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
 import uuid
 
@@ -74,7 +75,13 @@ namespace SimsOnline.Scratch
             catch (Exception ex)
             {
                 Exception cause = ex.InnerException ?? ex;
-                result.Append("\nstatusError|-|").Append(cause.GetType().Name).Append(':').Append(cause.Message);
+                // The frame that threw: the census's NullReferenceException named no place in four reset failures
+                // (three-park-meet x3, park-menu-parity 20261206-011727), so leak B's parked-or-discarded never got read.
+                string frame = cause.StackTrace ?? "";
+                int cut = frame.IndexOf('\n');
+                frame = (cut >= 0 ? frame.Substring(0, cut) : frame).Trim().Replace('|', '/').Replace('\r', ' ');
+                result.Append("\nstatusError|-|").Append(cause.GetType().Name).Append(':').Append(cause.Message)
+                    .Append(" @ ").Append(frame.Length > 0 ? frame : "-");
             }
             return result.ToString();
         }
@@ -148,7 +155,19 @@ TASK_STACK_READ = r'''                if (tasks.Length > 16) throw new InvalidOp
 '''
 
 
-TASK_PORTAL_READ = r'''                Hashtable routeOwners = new Hashtable();
+TASK_PORTAL_READ = r'''                FieldInfo reportCallback = modules.GetField("sReport", flags);
+                Delegate activeCallback = reportCallback == null ? null : reportCallback.GetValue(null) as Delegate;
+                Type activeModule = activeCallback == null ? null : activeCallback.Method.DeclaringType;
+                Type attachments = activeModule == null ? null : activeModule.Assembly.GetType("SimsOnline.Presentation.Attachments");
+                FieldInfo orderField = attachments == null ? null : attachments.GetField("Order", flags);
+                object activeOrder = orderField == null ? null : orderField.GetValue(null);
+                if (activeOrder != null)
+                {
+                    string owners = SimsOnline.Presentation.RouteTaskCensus.DescribeOrder(activeOrder, tasks);
+                    result.Append("\nrouteOrderModule|-|").Append(attachments.Assembly.ManifestModule.ModuleVersionId);
+                    result.Append("\nrouteOrderHex|-|").Append(BitConverter.ToString(Encoding.UTF8.GetBytes(owners)).Replace("-", ""));
+                }
+                Hashtable routeOwners = new Hashtable();
                 for (int i = 0; i < tasks.Length; i++) routeOwners[tasks[i].Owner] = true;
                 int portalObjects = 0;
                 int portalComponentsMissing = 0;
@@ -246,8 +265,11 @@ def parse(fields: dict[Any, Any], *, route_stack: bool = False, route_tasks: boo
             raise ValueError(f"expected one native {name} row")
         return rows[0]
 
-    if any(field in ("error", "statusError") for _, field in fields):
-        raise ValueError("native presentation status failed")
+    failed = [str(value) for (_, field), values in fields.items() if field in ("error", "statusError") for value in values]
+    if failed or any(field in ("error", "statusError") for _, field in fields):
+        # The reason too (the census names its step and the frame that threw), not only that it failed.
+        raise ValueError(("native presentation status failed: " + "; ".join(failed))[:400] if failed
+                         else "native presentation status failed")
     if one("role") != "client":
         raise ValueError("presentation endpoint is not a client")
     host_module = str(uuid.UUID(one("module")))
@@ -366,6 +388,17 @@ def parse(fields: dict[Any, Any], *, route_stack: bool = False, route_tasks: boo
             raise ValueError("native scheduler task details differ from retained callbacks")
         result["routeTaskRuntime"] = runtime
     if route_task_portals:
+        if ("-", "routeOrderHex") in fields or ("-", "routeOrderModule") in fields:
+            result["routeOrderModule"] = str(uuid.UUID(one("routeOrderModule")))
+            encoded = one("routeOrderHex")
+            if len(encoded) > 65536 or len(encoded) % 2 or not re.fullmatch(r"[0-9a-fA-F]*", encoded):
+                raise ValueError("invalid route order details")
+            runs = route_order_rows(bytes.fromhex(encoded).decode("utf-8"))
+            observed = {row["taskId"]: (row["owner"], row["moduleMvid"]) for row in runtime}
+            if any(run["retainedTaskId"] and observed.get(run["retainedTaskId"]) !=
+                   (run["owner"], result["routeOrderModule"]) for run in runs):
+                raise ValueError("route token differs from the observed task")
+            result["routeOrder"] = runs
         counts = [one(name) for name in ("routePortalObjects", "routePortalComponentsMissing")]
         if any(not re.fullmatch(r"0|[1-9][0-9]{0,3}", value) or int(value) > 1024 for value in counts) \
                 or int(counts[1]) > int(counts[0]):
@@ -1110,6 +1143,28 @@ def walk_report_input(text: str) -> tuple[str, list[Any] | None]:
     return status["report"], status.get("routeTaskRuntime")
 
 
+def route_order_rows(text: str) -> list[dict[str, Any]]:
+    runs = []
+    for line in text.splitlines():
+        parts = line.split("|")
+        if len(runs) >= 128 or len(parts) != 9 or any(bit not in ("0", "1") for bit in parts[5:]):
+            raise ValueError("invalid route order row")
+        ids = []
+        for index, value in enumerate(parts[:5]):
+            if value == "-" and index in (2, 4):
+                ids.append(None)
+            elif re.fullmatch(r"0|[1-9][0-9]{0,19}", value) and int(value) < (1 << (31 if index == 1 else 64)):
+                ids.append(int(value))
+            else:
+                raise ValueError("invalid route order identifier")
+        if not ids[0]:
+            raise ValueError("invalid route order owner")
+        runs.append(dict(zip(("owner", "generation", "registeredTaskId", "retainedTaskId", "serverRouteHandle",
+                              "nativeWork", "cancelled", "stopSent", "finished"),
+                             [*ids, *(value == "1" for value in parts[5:])])))
+    return runs
+
+
 def capture(endpoint: str, probe: Path, timeout: float = 120, *, route_stack: bool = False,
             route_tasks: bool = False, route_task_stacks: bool = False, route_task_portals: bool = False) -> dict[str, Any]:
     if __package__:
@@ -1125,7 +1180,7 @@ def capture(endpoint: str, probe: Path, timeout: float = 120, *, route_stack: bo
         result["status"] = parse(fields, route_stack=route_stack, route_tasks=route_tasks,
                                  route_task_stacks=route_task_stacks, route_task_portals=route_task_portals)
         result["verdict"] = "COMPLETE"
-    except (OSError, UnicodeError, ValueError, TypeError, AttributeError) as error:
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired) as error:
         result["error"] = str(error)
     return result
 

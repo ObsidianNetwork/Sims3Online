@@ -8,10 +8,9 @@
   "steps": [
     "cpick:2:sim:Jennifer SocialInteractionA --name Chat",
     "until:server:Pablo:SocialInteraction:30",
-    "sleep:3",
-    "probe:server:scenarios/probes/LookAtCompareProbe.cs",
-    "probe:1:scenarios/probes/LookAtCompareProbe.cs",
-    "probe:2:scenarios/probes/LookAtCompareProbe.cs",
+    "probe:server:scenarios/probes/LookAtCompareProbe.cs:20",
+    "probe:1:scenarios/probes/LookAtCompareProbe.cs:10",
+    "probe:2:scenarios/probes/LookAtCompareProbe.cs:10",
     "until:server:Pablo:^(?:[^|]*\\|){9}(?![^|]*SocialInteraction):60",
     "sleep:3"
   ],

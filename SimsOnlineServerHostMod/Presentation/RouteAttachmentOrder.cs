@@ -24,6 +24,8 @@ namespace SimsOnline.Presentation
             internal bool Cancelled;
             internal bool Finished;
             internal object NativeWork;
+            internal ulong RegisteredTask;
+            internal ulong ServerRouteHandle;
             internal int ExitMask = -1;
             internal bool StopSent = false;
 

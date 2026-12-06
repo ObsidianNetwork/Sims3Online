@@ -13,7 +13,7 @@
     "rose:server:SACS_RECORDER status:stingsSent",
     "assert:client1:SACS_REPLAY 00:stingsPlayed:[1-9]",
     "assert:client1:DIALOG_AUTOANSWER:Sting:sting_career_positive",
-    "assert:client2:SACS_REPLAY 00:stingsPlayed:0[^0-9]"
+    "held:client2:SACS_REPLAY 00:stingsPlayed"
   ],
   "expect": "pass"
 }

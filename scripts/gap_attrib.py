@@ -57,7 +57,7 @@ CAUSE_SLACK_MS = 50.0     # a command sent this long after a gap began and answe
 DEFAULT_STALL_MS = 300.0  # the stall watch threshold when the status line names none
 # The motion watch's note for a long frame (piece 7 part 0): "frame 333 ms: own 290 (drain.lines:Z 180,
 # reconcile.repair 90), rest 43, ticks 10".
-FRAME_NOTE = re.compile(r"frame (\d+(?:\.\d+)?) ms: own (\d+(?:\.\d+)?) \(([^)]*)\), rest (\d+(?:\.\d+)?), ticks (\d+)")
+FRAME_NOTE = re.compile(r"frame (\d+(?:\.\d+)?) ms: own (\d+(?:\.\d+)?) \(([^)]*)\), rest (\d+(?:\.\d+)?), ticks (\d+)(?:, gc (\d+))?")
 # The stalled thread's frames, innermost first: the first one that names a class decides. Names come from
 # stall_report.py. The interpreter's own functions are mono_* and ves_exec_method*; the unnamed 0x00e5xxxx frames
 # beside them are the same interpreter's code (seen on p3h stacks called from ves_exec_method_with_context).

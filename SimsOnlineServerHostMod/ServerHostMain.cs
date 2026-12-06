@@ -149,13 +149,16 @@ namespace SimsOnlineServerHost
         private const int SpeedCaptureCooldownTicks = 8;
         // P5.2: client-role join mirror may arrive before every Sim is in LotManager.Actors.
         private static Dictionary<ulong, PendingPositionApply> sPendingPositionApplies;
-        private const int PendingPositionApplyMaxTicks = 240;
+        private const int PendingPositionApplyMaxTicks = SimsOnline.Handlers.SnapshotAutonomyBatch.PendingTicks;
         private const int PendingPositionApplyMaxEntries = 128;
 
         private sealed class PendingPositionApply
         {
             public Vector3 Target;
             public int EnqueuedAtBridgeTick;
+            public bool Guarded;
+            public int Generation, Binding;
+            public ulong Description;
         }
 
         private sealed class SimLifecycleSample
@@ -220,7 +223,17 @@ namespace SimsOnlineServerHost
 
         private static void OnWorldLoadFinished(object sender, EventArgs e)
         {
+            // Native objects belong to the world that created them; no previous lease or pending baseline may survive.
+            DropSnapshotGuards();
+            if (sPendingPositionApplies != null) sPendingPositionApplies.Clear();
+            if (sPendingBulkReplay != null)
+            {
+                string correlationId = sPendingBulkReplay.CorrelationId;
+                sPendingBulkReplay = null;
+                SendLine(BridgeCodec.Error(correlationId, "World changed during SACS replay."));
+            }
             sWorldLoadProbeSeen = true;
+            sLoadedExitReasonsDropped = false; // a new world: its Sims carry the reasons of the save it came from
             RecordSimLifecycleSample(sWorldLoadSample);
             StartBridgePump();
             EventTracker.AddListener(EventTypeId.kLoadingScreenDisposed, new ProcessEventDelegate(LoadingScreenDisposed));
@@ -279,6 +292,8 @@ namespace SimsOnlineServerHost
         private static string sReplayStage = "";
         private static long sPumpTickMaxMs;
         private static long sRingDrainMaxMs;
+        // When the controller last sent sidecar-client-ring (UTC ticks): the re-arm's slowPlan word covers the searches since.
+        private static long sRingArmedTicks;
 
         // Slow steps of a batch apply (2026-11-15: one drain took 1.28 s on both clients between two rides, too short
         // for the watchdog). A step is one stream line or one piece of the end-of-batch work. The slowest one and the
@@ -485,7 +500,17 @@ namespace SimsOnlineServerHost
                 sSpanStack.Clear(); // a span an exception left open
             }
 
-            string note = Ledger.Begin(LedgerNowUs / 1000.0, carried);
+            long gcCollections = -1L;
+            try
+            {
+                gcCollections = GC.CollectionCount(0);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+
+            string note = Ledger.Begin(LedgerNowUs / 1000.0, carried, gcCollections);
             if (note != null)
             {
                 MotionWatch.NoteEvery(note);
@@ -677,6 +702,20 @@ namespace SimsOnlineServerHost
                 + "/clock:" + (sLedgerWatch != null ? "sw" : "dt") + "/clockUs:" + least.ToString(c) + "/clockZeros:" + zeros.ToString(c);
         }
 
+        // Frame time for a suite's counters (replay_check.py reads name=N): the frames the ledger closed, how many were
+        // 100 ms or longer and 250 ms or longer, the mod's own milliseconds in them, the position mirror's share, and
+        // the mirror's passes, the batch ends that ran none (their update already had), and the copies it walks over.
+        private static string FrameTimeStatus(CultureInfo c)
+        {
+            long over250 = Ledger.Bucket(3) + Ledger.Bucket(4);
+            return "frames=" + Ledger.Frames.ToString(c) + ";frames100=" + (Ledger.Bucket(2) + over250).ToString(c)
+                + ";frames250=" + over250.ToString(c) + ";frameOwnMs=" + ((long)Ledger.OwnTotalMs).ToString(c)
+                + ";mirrorMs=" + ((long)Ledger.OwnMs(FrameLedger.Stage("walks:mirror"))).ToString(c)
+                + ";mirrorApplyMs=" + ((long)Ledger.OwnMs(FrameLedger.Stage("walks:mirror-apply"))).ToString(c)
+                + ";mirrorPasses=" + sMirrorPass.Passes.ToString(c) + ";mirrorSkips=" + sMirrorPass.Skips.ToString(c)
+                + ";mirrorTargets=" + sMirrorPass.Targets.ToString(c);
+        }
+
         private static long TaskClockMs
         {
             get { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; }
@@ -694,6 +733,59 @@ namespace SimsOnlineServerHost
             string where = (sReplayStage ?? "") + "~" + (SacsRecorder.LocalContext ?? "") + "~" + line;
             return (stage ?? "?") + "@" + quietMs.ToString(CultureInfo.InvariantCulture) + "ms~"
                 + where.Replace('|', '/').Replace(';', ',').Replace('=', ':');
+        }
+
+        // The last field of the reply to sidecar-client-ring, which the client controller sends to re-arm a ring that
+        // stopped (and logs). The hang dumps of 2026-12-05 show no thread waiting: the sim thread is in its frame loop,
+        // so a stopped consumer is a script task parked inside a game call. This names it from the mod's side: how long
+        // each task has been quiet and in which stage, what each watchdog saw, and the slowest replay steps (a parked
+        // step reads "(yield)" once it ends). One word, '/'-separated, never '=' or ';' (the reply is a status line).
+        private static string RingStallWords()
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            long now = TaskClockMs;
+            string words = "ringQuietMs:" + (sRingLastMs == 0L ? "-" : (now - sRingLastMs).ToString(c)) + "/ringStage:" + sRingStage
+                + "/pumpQuietMs:" + (sPumpLastMs == 0L ? "-" : (now - sPumpLastMs).ToString(c)) + "/pumpStage:" + sPumpStage
+                + "/ringRestarts:" + sRingRestarts.ToString(c) + "/ringDead:" + sRingDead
+                + "/pumpRestarts:" + sPumpRestarts.ToString(c) + "/pumpDead:" + sPumpDead
+                + "/ringDrainMaxMs:" + sRingDrainMaxMs.ToString(c) + "/slowSteps:" + sSlowSteps.ToString(c)
+                + "/slowMax:" + sSlowMax + "/slowLast:" + sSlowLast + "/slowPart:" + sSlowPart
+                + "/applying:" + TaskWas(sReplayStage, 0L)
+                // The slowest native route search since the ring was last armed: a search holds the simulation thread,
+                // and with it the ring task and the bridge pump, for as long as it runs (suite 6's 19 s STUCK on client
+                // 2 was one, by its hang dump; these words, read after it, named nothing).
+                + "/slowPlan:" + PlanCensus.Census.SlowestSince(sRingArmedTicks)
+                // The game alarm being run, and the slowest since the last read (the fork's alarm watch; "-" without it).
+                + "/" + AlarmStallWords();
+            return words.Replace(';', ',').Replace('=', ':');
+        }
+
+        private static MethodInfo sAlarmWords;
+        private static bool sAlarmWordsLooked;
+
+        // AuthorityHook.AlarmWords: alarm:<type.method>.<ms running>/slowAlarm:<type.method>.<ms>.<ms ago>/alarmsRun:N.
+        private static string AlarmStallWords()
+        {
+            try
+            {
+                if (!sAlarmWordsLooked)
+                {
+                    Type hook = AuthorityHook();
+                    if (hook == null)
+                    {
+                        return "alarm:-";
+                    }
+
+                    sAlarmWords = hook.GetMethod("AlarmWords", BindingFlags.Public | BindingFlags.Static);
+                    sAlarmWordsLooked = true;
+                }
+
+                return sAlarmWords == null ? "alarm:-" : (string)sAlarmWords.Invoke(null, null);
+            }
+            catch (Exception ex)
+            {
+                return "alarm:error-" + ex.GetType().Name;
+            }
         }
 
         // From an every-update task: the bridge pump has not run for TaskQuietMs.
@@ -821,7 +913,7 @@ namespace SimsOnlineServerHost
                 }
                 if (sBridgePumpStarted && generation == sPumpGeneration)
                 {
-                    float delay = sPendingOutboundLines.HasPending ? 0.01f : (sBridgeIdlePollMs / 1000f);
+                    float delay = sPendingOutboundLines.HasPending || sPendingBulkReplay != null ? 0.01f : (sBridgeIdlePollMs / 1000f);
                     ScheduleBridgeTask(delay);
                 }
             }
@@ -832,6 +924,7 @@ namespace SimsOnlineServerHost
             sBridgeProbeTicks++;
             sPumpStage = "policy";
             ApplyClientStoryProgressionPolicy();
+            DropLoadedExitReasons();
             ApplyServerDialogPolicy();
             sPumpStage = "stings";
             PumpStings();
@@ -876,6 +969,15 @@ namespace SimsOnlineServerHost
 
                 try
                 {
+                    SacsRecorder.LivenessTick(); // leak C: Xe for machines the engine says finished, by any state
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+
+                try
+                {
                     SacsSeedCopy.GcTick();
                 }
                 catch (Exception)
@@ -887,6 +989,7 @@ namespace SimsOnlineServerHost
             sPumpStage = "intents";
             DrainUserIntents();
             sPumpStage = "queue-mirror";
+            NoForkHudModel.TryInstall(AuthorityHook() != null && sAuthorityHookIsSwap);
             UpdateQueueMirror();
             sPumpStage = "own-queue-sweep";
             SweepOwnInteractions();
@@ -907,6 +1010,10 @@ namespace SimsOnlineServerHost
                     inboundProcessed++;
                 }
 
+                if (sPendingBulkReplay != null)
+                {
+                    PumpBulkReplay();
+                }
                 BridgeMemoryBuffer.TryCompleteMultiSlotUpgrade();
                 sPumpStage = "outbound";
                 SpanEnter(FrameLedger.Outbound);
@@ -1016,6 +1123,7 @@ namespace SimsOnlineServerHost
             for (int attempt = 0; attempt < 3000 && !sStartupLoadRequested; attempt++)
             {
                 ProcessMemoryCommandOnce();
+                if (sPendingBulkReplay != null) PumpBulkReplay();
                 // the alarm pump is not running yet, so drain any response a handler
                 // had to queue because the slot was not consumable at SendLine time.
                 FlushQueuedOutboundLine();
@@ -1026,6 +1134,8 @@ namespace SimsOnlineServerHost
 
         private static bool ProcessMemoryCommandOnce()
         {
+            // A later lifecycle command must see all frames of the current replay applied.
+            if (sPendingBulkReplay != null) return false;
             string line = BridgeMemoryBuffer.ReadServerLine();
             if (line == null)
             {
@@ -1130,6 +1240,9 @@ namespace SimsOnlineServerHost
             d["UNGATE_AUTONOMY"] = HandleUngateAutonomy;   // command-lifecycle gate clear
             d["SET_SIM_SCOPE"] = HandleSetSimScope;         // W1: player lots/Sims -> forked SimScopeHook
             d["SET_AUTHORITY"] = HandleSetAuthority;        // W2: client authority gate mode + owned Sims
+            d[SimsOnline.Handlers.SnapshotAutonomyBatch.Command] = HandleSuppressSnapshotAutonomy;
+            d["BASELINE_GUARDED_POSITIONS"] = HandleGuardedPositions;
+            d["RELEASE_SNAPSHOT_GUARD"] = HandleReleaseSnapshotGuard;
             d["PROBE_SIM_STATE"] = HandleProbeSimState;     // W2 part B: motives + buffs of up to 8 Sims
             d["APPLY_SIM_STATE"] = HandleApplySimState;     // W2 part B: set a mirrored Sim state (client)
             d["PROBE_SIM_DETAILS"] = HandleProbeSimDetails; // job, funds, skills of up to 8 Sims (server)
@@ -1215,6 +1328,7 @@ namespace SimsOnlineServerHost
         private static void HandleConnect(BridgeCommand command)
         {
             sConnected = true;
+            sStreamPostures.Clear();
 
             // a warm re-attach is a new controller session — drop queued outbound from the
             // prior attachment and consume orphan host-ring frames before answering CONNECT.
@@ -1248,7 +1362,9 @@ namespace SimsOnlineServerHost
 
             if (requestV11)
             {
-                string hello = BridgeCodec.HelloV6(SafeWorldFileName(), SafeTick(), BridgeSharedRegionLayout.DefaultHelloCaps);
+                string hello = BridgeCodec.HelloV6(SafeWorldFileName(), SafeTick(), BridgeSharedRegionLayout.DefaultHelloCaps
+                    + "," + ReplayBatchGroup.BulkCapability + "," + ReplayBatchGroup.ExtendedCapability
+                    + "," + SimsOnline.Handlers.SnapshotAutonomyBatch.Capability);
                 if (BridgeMemoryBuffer.MultiSlotEnabled)
                 {
                     // Re-attach on a live v11 session: HELLO must land on compat0 (ConnectAsync reads
@@ -1283,6 +1399,7 @@ namespace SimsOnlineServerHost
         private static void HandleDisconnect(BridgeCommand command)
         {
             sConnected = false;
+            sStreamPostures.Clear();
             if (sCurrentRole == "server")
             {
                 sScopeSims = new ulong[0];
@@ -3915,6 +4032,7 @@ namespace SimsOnlineServerHost
             // the client controller re-asserts its claimed Sim; selecting it again would move the camera.
             if (Sim.ActiveActor == sim)
             {
+                NoteSelectionAsked(sim);
                 SendLine(BridgeCodec.Ok(command.CorrelationId));
                 return;
             }
@@ -3925,7 +4043,75 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            NoteSelectionAsked(sim);
             SendLine(BridgeCodec.Ok(command.CorrelationId));
+        }
+
+        // Selection drift, report only (2026-12-05): after a rejoin the controller's SET_ACTIVE_SIM selected the claimed
+        // Sim and seconds later the game had another Sim selected (the 30 s re-assert hid it). Nothing in the mod
+        // selects except SelectSim, so the mover is the game. This names when the selection left the Sim the player
+        // asked for and what state that Sim was in, which tells the game's paths apart: its object destroyed (the game
+        // selects the next household Sim), no longer selectable, in another household, or none of these (a select
+        // call). SACS_RECORDER status: selection=asked:<sim>/drifts:N/last:<from>><to>@<ms after the ask>:<state>.
+        private static ulong sSelectionAsked;
+        private static long sSelectionAskedTicks;
+        private static ulong sSelectionSeen;
+        private static long sSelectionDrifts;
+        private static string sSelectionLastDrift = "-";
+
+        private static void NoteSelectionAsked(Sim sim)
+        {
+            sSelectionAsked = sim.ObjectId.Value;
+            sSelectionSeen = sSelectionAsked;
+            sSelectionAskedTicks = DateTime.UtcNow.Ticks;
+        }
+
+        // Client tick: the selected Sim, compared with the one last seen.
+        private static void WatchSelection()
+        {
+            if (sSelectionAsked == 0uL)
+            {
+                return;
+            }
+
+            try
+            {
+                Sim active = Sim.ActiveActor;
+                ulong now = active != null ? active.ObjectId.Value : 0uL;
+                if (now == sSelectionSeen)
+                {
+                    return;
+                }
+
+                ulong from = sSelectionSeen;
+                sSelectionSeen = now;
+                if (now == sSelectionAsked)
+                {
+                    return; // back on the asked Sim (the re-assert)
+                }
+
+                CultureInfo c = CultureInfo.InvariantCulture;
+                Sim asked = new ObjectGuid(sSelectionAsked).ObjectFromId<Sim>();
+                string state = asked == null ? "gone"
+                    : asked.HasBeenDestroyed ? "destroyed"
+                    : !asked.IsSelectable ? "unselectable"
+                    : asked.Household != Household.ActiveHousehold ? "other-household"
+                    : !asked.InWorld ? "out-of-world"
+                    : "selectable";
+                sSelectionDrifts++;
+                sSelectionLastDrift = from.ToString(c) + ">" + now.ToString(c) + "@"
+                    + ((DateTime.UtcNow.Ticks - sSelectionAskedTicks) / TimeSpan.TicksPerMillisecond).ToString(c) + ":" + state;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static string SelectionReport()
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            return "selection=asked:" + sSelectionAsked.ToString(c) + "/drifts:" + sSelectionDrifts.ToString(c) + "/last:" + sSelectionLastDrift;
         }
 
         // the one place the mod selects a Sim; every select names its cause. A replay keeps the player's
@@ -4480,6 +4666,32 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, ulong> sSimAliases = new Dictionary<ulong, ulong>();
         private static readonly Dictionary<ulong, ulong> sSimAliasByDescription = new Dictionary<ulong, ulong>();
 
+        private static void HandleSuppressSnapshotAutonomy(BridgeCommand command)
+        {
+            string result;
+            bool ok = SimsOnline.Handlers.SnapshotAutonomyBatch.TrySuppress(
+                sCurrentRole, command.Parts, SuppressSnapshotAutonomy, out result);
+            SendLine(ok ? BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", result)
+                : BridgeCodec.Error(command.CorrelationId, result));
+        }
+
+        private static char SuppressSnapshotAutonomy(ulong id)
+        {
+            if (IsAuthorityOwned(id)) return 'F';
+            Sim sim = FindSim(id);
+            if (sim == null) return 'M';
+            if (sim.Autonomy == null || IsAuthorityOwned(sim.ObjectId.Value)) return 'F';
+            Sim previous;
+            if (sSnapshotGuardIncrements.TryGetValue(id, out previous) && !Object.ReferenceEquals(sim, previous))
+                ReleaseSnapshotIncrement(id);
+            if (AutonomyRestrictions.IsAnyAutonomyEnabled(sim))
+            {
+                sim.Autonomy.IncrementAutonomyDisabled();
+                sSnapshotGuardIncrements[id] = sim;
+            }
+            return 'A';
+        }
+
         private static void HandleSetSimAliases(BridgeCommand command)
         {
             if (sCurrentRole != "client")
@@ -4540,6 +4752,12 @@ namespace SimsOnlineServerHost
             }
 
             PresentationSession.Current.AliasesChanged(aliasesBefore, sSimAliases, aliasReset, aliasesNamed, AliasClockMs);
+            foreach (KeyValuePair<ulong, ulong> oldAlias in aliasesBefore)
+            {
+                ulong current;
+                if (sSimAliases.TryGetValue(oldAlias.Key, out current) && current != oldAlias.Value)
+                    CancelSnapshotGuard(oldAlias.Key);
+            }
             int resolved = 0;
             int differ = 0;
             foreach (KeyValuePair<ulong, ulong> alias in sSimAliases)
@@ -4594,8 +4812,9 @@ namespace SimsOnlineServerHost
             get { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; }
         }
 
-        private static void RemoveSimAlias(ulong serverObjectId)
+        private static bool RemoveSimAlias(ulong serverObjectId)
         {
+            CancelSnapshotGuard(serverObjectId);
             ulong description;
             if (sSimAliases.TryGetValue(serverObjectId, out description))
             {
@@ -4605,7 +4824,9 @@ namespace SimsOnlineServerHost
                 {
                     sSimAliasByDescription.Remove(description);
                 }
+                return true;
             }
+            return false;
         }
 
         // W2 Sim identity step 3: PROBE_SIM_PRESENCE|corr|sinceSeq (any role, in world). Each call diffs
@@ -4616,7 +4837,6 @@ namespace SimsOnlineServerHost
         private static readonly List<string> sPresenceJournal = new List<string>();
         private static long sPresenceFirstSeq = 1L;
         private static long sPresenceSeq;
-
         private static void AppendPresence(string entry)
         {
             sPresenceSeq++;
@@ -4651,15 +4871,16 @@ namespace SimsOnlineServerHost
 
             foreach (KeyValuePair<ulong, ulong> gone in sPresence)
             {
-                if (!now.ContainsKey(gone.Key))
+                if (!SimPresenceWire.ContainsInstance(now, gone.Key, gone.Value))
                 {
+                    sStreamPostures.Forget(gone.Key);
                     AppendPresence(SimPresenceWire.FormatDespawn(gone.Key, gone.Value));
                 }
             }
 
             foreach (KeyValuePair<ulong, ulong> came in now)
             {
-                if (!sPresence.ContainsKey(came.Key))
+                if (!SimPresenceWire.ContainsInstance(sPresence, came.Key, came.Value))
                 {
                     Sim sim = sims[came.Key];
                     Vector3 position = sim.Position;
@@ -4754,11 +4975,18 @@ namespace SimsOnlineServerHost
 
             if (description.CreatedSim != null)
             {
+                ShowCopyThatCameBack(description.CreatedSim);
+                ReleaseParkedSimState(serverObjectId);
                 SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "result=existed; local=" + description.CreatedSim.ObjectId.Value.ToString(CultureInfo.InvariantCulture)));
                 return;
             }
 
             Sim sim = description.Instantiate(new Vector3(x, y, z));
+            if (sim != null)
+            {
+                ReleaseParkedSimState(serverObjectId); // the spawn landed: a state the server sent first applies now
+            }
+
             SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", sim == null
                 ? "result=failed; name=" + SafeString(description.FullName)
                 : "result=spawned; local=" + sim.ObjectId.Value.ToString(CultureInfo.InvariantCulture) + "; name=" + SafeString(description.FullName)));
@@ -5197,6 +5425,14 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            if (SimAliasWire.ConflictsWithBinding(serverObjectId, simDescriptionId, sSimAliases, sSimAliasByDescription))
+            {
+                SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "result=superseded"));
+                return;
+            }
+
+            sParkedSimStates.Drop(serverObjectId); // it leaves: a state parked for it is never applied
+
             // Piece 5: a rebuilt (or rebuilding) id: its new Sim is destroyed and the override dropped. An old instance
             // hidden in place is not destroyed here: it goes when its task returns (RebuildTick), never before.
             string rebuilt = DespawnRebuilt(serverObjectId);
@@ -5242,8 +5478,8 @@ namespace SimsOnlineServerHost
             }
 
             string name = SafeString(local.FullName);
-            local.Destroy();
-            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "result=despawned; local=" + localId.ToString(CultureInfo.InvariantCulture) + "; name=" + name));
+            string how = DestroyCopy(local) ? "" : "; destroy=after-walk-returns";
+            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "result=despawned" + how + "; local=" + localId.ToString(CultureInfo.InvariantCulture) + "; name=" + name));
         }
 
         // server-vs-client comparison (scripts/presentation_compare.py): what each Sim looks like
@@ -5313,6 +5549,17 @@ namespace SimsOnlineServerHost
         private static void HandleSacsRecorder(BridgeCommand command)
         {
             string action = command.Parts.Length > 2 ? command.Parts[2] : "status";
+            if (action == "d" || action == "p" || action == "t")
+            {
+                string[] expanded = StreamPostureCache.ExpandCompact(command.Parts);
+                if (expanded == null)
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "Invalid compact recorder target lists or arguments."));
+                    return;
+                }
+                command.Parts = expanded;
+                action = expanded[2];
+            }
             string state;
             if (action == "on")
             {
@@ -5328,6 +5575,7 @@ namespace SimsOnlineServerHost
             {
                 state = SacsRecorder.Install();
                 SacsRecorder.RingEnabled = true;
+                if (state == "recorder=on") state += ";posture-entry=1";
                 // Opt-in only; old clients/controllers continue using the same wire.
                 SacsRecorder.TraceTimestamps = command.Parts.Length > 3 && command.Parts[3] == "trace";
             }
@@ -5600,6 +5848,9 @@ namespace SimsOnlineServerHost
                     Dictionary<ulong, bool> armed = ParsePushTargets(command.Parts.Length > 4 ? command.Parts[4] : "-");
                     RingStreamLeaves(sPushEnabled ? sPushTargets : null, armed);
                     sPushTargets = armed;
+                    sStreamPostures.SetTargets(sPushTargets, sPushCursor);
+                    if (sCurrentRole == "server" && command.Parts.Length == 6)
+                        sStreamPostures.MarkDump(command.Parts[4], command.Parts[5], sPushCursor);
                     sPushNextObserve = DateTime.MinValue;
                     sPushLastPage = DateTime.MinValue;
                     sPushEnabled = true;
@@ -5612,12 +5863,19 @@ namespace SimsOnlineServerHost
                 Dictionary<ulong, bool> retargeted = ParsePushTargets(command.Parts.Length > 3 ? command.Parts[3] : "-");
                 RingStreamLeaves(sPushEnabled ? sPushTargets : null, retargeted);
                 sPushTargets = retargeted;
+                if (sPushEnabled)
+                {
+                    sStreamPostures.SetTargets(sPushTargets, sPushCursor);
+                    if (sCurrentRole == "server" && command.Parts.Length == 5)
+                        sStreamPostures.MarkDump(command.Parts[3], command.Parts[4], sPushCursor);
+                }
                 sPushNextObserve = DateTime.MinValue; // adopt the new targets at the next tick, not up to 250 ms later
                 state = DescribePush();
             }
             else if (action == "push-off")
             {
                 sPushEnabled = false;
+                sStreamPostures.EndPush();
                 state = DescribePush();
             }
             else if (action == "push-status")
@@ -5656,11 +5914,15 @@ namespace SimsOnlineServerHost
             else if (action == "sidecar-client-ring")
             {
                 // Experiment C, client ring path: sent by the client controller only after the sidecar registered.
+                string stall = RingStallWords(); // before the new ring task resets the ring's clock
+                sRingArmedTicks = DateTime.UtcNow.Ticks;
                 state = SimLinkShadow.EnableClientRing();
                 if (SimLinkShadow.RingEnabled)
                 {
                     ScheduleRingTask();
                 }
+
+                state += ";stall=" + stall;
             }
             else if (action == "sidecar-client-ring-off")
             {
@@ -5703,9 +5965,10 @@ namespace SimsOnlineServerHost
             else if (action == "dump")
             {
                 long since = 0L;
+                bool validCursor = false;
                 if (command.Parts.Length > 3)
                 {
-                    long.TryParse(command.Parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out since);
+                    validCursor = long.TryParse(command.Parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out since);
                 }
 
                 // Optional 4th field: target object ids (SimScopeWire list); only their drivers' lines.
@@ -5720,6 +5983,8 @@ namespace SimsOnlineServerHost
                     }
                 }
 
+                bool scopedPostureEntry = validCursor && targets != null && sCurrentRole == "server" && SacsRecorder.RingEnabled
+                    && since >= 0 && since <= SacsRecorder.Sequence;
                 if (since > SacsRecorder.Sequence)
                 {
                     since = SacsRecorder.Sequence; // a cursor from before a reload, or "from now on"
@@ -5728,6 +5993,13 @@ namespace SimsOnlineServerHost
                 AdoptTargetDrivers(targets, false);
                 PublishRoutes(targets);
                 PollPropVisibility(targets);
+                if (scopedPostureEntry)
+                {
+                    if (command.Parts.Length == 6)
+                        sStreamPostures.MarkDump(command.Parts[4], command.Parts[5], since);
+                    else if (command.Parts.Length == 7 && command.Parts[5] == "trace")
+                        sStreamPostures.MarkDump(command.Parts[4], command.Parts[6], since);
+                }
                 PublishPositions(targets);
 
                 // A small optional metadata header samples the first and last REAL
@@ -5792,6 +6064,9 @@ namespace SimsOnlineServerHost
             }
             else if (action == "snapshot")
             {
+                // A joiner's (or a fresh target's) history is being gathered: the state lines no history carries (H, Pl,
+                // Hd, Ou, Qu, Bf, Rl, Cv) go out in full at the next poll, after the history in the joiner's order.
+                sStateResendWanted = true;
                 // late join: the live drivers animating the given targets (handles, comma-joined).
                 Dictionary<ulong, bool> targets = new Dictionary<ulong, bool>();
                 ulong[] ids = command.Parts.Length > 3 ? SimScopeWire.Parse(command.Parts[3]) : null;
@@ -5813,40 +6088,105 @@ namespace SimsOnlineServerHost
             }
             else if (action == "snapshot-driver")
             {
-                // snapshot-driver <handle> [offset]: the driver's own calls (its path to the current state),
-                // paged to fit one bridge frame; next = offset of the following page or -1.
+                // snapshot-driver <handle> [offset] [snapshot] [scope] [page:<chars>]: the driver's own calls (its path
+                // to the current state), paged; next = offset of the following page or -1. A page fits one control
+                // slot (1500 chars). A last field "page:<chars>" asks for a larger page of the engine boundaries'
+                // state through a bulk slot (TrySendBulkReply): its 100-odd round trips become one or two. No bulk
+                // slot free: the small page. A mod without it reads the field as nothing and answers small pages.
+                int partCount = command.Parts.Length;
+                int pageChars = 1500;
+                if (partCount > 4 && command.Parts[partCount - 1].StartsWith("page:"))
+                {
+                    int.TryParse(command.Parts[partCount - 1].Substring(5), NumberStyles.None, CultureInfo.InvariantCulture, out pageChars);
+                    partCount--;
+                }
+
                 uint handle = 0u;
                 int offset = 0;
                 bool offsetValid = true;
-                if (command.Parts.Length > 3)
+                if (partCount > 3)
                 {
                     uint.TryParse(command.Parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out handle);
                 }
 
-                if (command.Parts.Length > 4)
+                if (partCount > 4)
                 {
                     offsetValid = int.TryParse(command.Parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out offset);
                 }
 
-                int next;
-                string snapshotKey = command.Parts.Length > 5 ? command.Parts[5] : null;
-                long cursor = -1;
-                List<string> lines;
-                if (handle == BoundaryState.Handle && snapshotKey != null && command.Parts.Length > 6)
+                string snapshotKey = partCount > 5 ? command.Parts[5] : null;
+                string boundaryScope = partCount > 6 ? command.Parts[6] : null;
+                if (handle == BoundaryState.Handle && snapshotKey != null && boundaryScope != null && (!offsetValid || offset < 0))
                 {
-                    if (!offsetValid || offset < 0) throw new ArgumentException("invalid boundary snapshot offset");
-                    lines = SacsRecorder.SnapshotBoundaryFrozen(offset, 1500, snapshotKey, command.Parts[6], out next, out cursor);
+                    throw new ArgumentException("invalid boundary snapshot offset");
                 }
-                else if (snapshotKey == null || handle == BoundaryState.Handle)
-                    lines = SacsRecorder.SnapshotDriver(handle, offset, 1500, out next);
-                else
-                    lines = SacsRecorder.SnapshotDriverFrozen(handle, offset, 1500, snapshotKey, out next, out cursor);
+
+                // The size is settled before the page is read, so a history is not read at two sizes.
+                int maxChars = handle == BoundaryState.Handle && pageChars > 1500 && BridgeBulkBuffer.HasWritableHostSlots(1)
+                    ? Math.Min(pageChars, BulkReplyMaxChars)
+                    : 1500;
+                List<string> lines;
+                string line = SnapshotDriverLine(command.CorrelationId, handle, offset, snapshotKey, boundaryScope, maxChars, out lines);
+                if (maxChars > 1500 && !TrySendBulkReply(command.CorrelationId, line))
+                {
+                    line = SnapshotDriverLine(command.CorrelationId, handle, offset, snapshotKey, boundaryScope, 1500, out lines);
+                    SendLine(line);
+                }
+                else if (maxChars <= 1500)
+                {
+                    SendLine(line);
+                }
+
                 LineKindCounts.AddLines(sSentByKind, lines); // the history's lines (seq 0) count as sent too
-                SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok",
-                    "lines=" + lines.Count.ToString(CultureInfo.InvariantCulture) + ";next=" + next.ToString(CultureInfo.InvariantCulture)
-                    + ";dropped=" + SacsRecorder.SnapshotDropped(handle).ToString(CultureInfo.InvariantCulture)
-                    + (cursor < 0 ? "" : ";snapshot=" + snapshotKey + ";cursor=" + cursor.ToString(CultureInfo.InvariantCulture))
-                    + "\n" + string.Join("\n", lines.ToArray())));
+                return;
+            }
+            else if (action == "snapshot-drivers")
+            {
+                // snapshot-drivers <handle:offset,...> <snapshot> [maxChars]: the frozen histories of several drivers
+                // in one reply (DriverHistoryBatch has the format and the reason). A larger maxChars goes through a
+                // bulk slot; no bulk slot free: one control slot's worth, and the caller asks again.
+                uint[] handles;
+                int[] offsets;
+                string snapshotTag = command.Parts.Length > 4 ? command.Parts[4] : null;
+                if (snapshotTag == null || !DriverHistoryBatch.TryParseRequest(command.Parts[3], out handles, out offsets))
+                {
+                    throw new ArgumentException("invalid snapshot-drivers request");
+                }
+
+                for (int i = 0; i < handles.Length; i++)
+                {
+                    if (handles[i] == BoundaryState.Handle) throw new ArgumentException("the boundary state is not a driver");
+                }
+
+                int maxChars = 1500;
+                if (command.Parts.Length > 5)
+                {
+                    int.TryParse(command.Parts[5], NumberStyles.None, CultureInfo.InvariantCulture, out maxChars);
+                    maxChars = Math.Max(1500, Math.Min(maxChars, BulkReplyMaxChars));
+                }
+
+                if (maxChars > 1500 && !BridgeBulkBuffer.HasWritableHostSlots(1))
+                {
+                    maxChars = 1500;
+                }
+
+                sBatchHistoryLines.Clear();
+                string line = BridgeCodec.AutonomyProbe(command.CorrelationId, "ok",
+                    DriverHistoryBatch.Build(handles, offsets, maxChars, snapshotTag, FrozenDriverPage));
+                if (maxChars > 1500 && !TrySendBulkReply(command.CorrelationId, line))
+                {
+                    sBatchHistoryLines.Clear();
+                    line = BridgeCodec.AutonomyProbe(command.CorrelationId, "ok",
+                        DriverHistoryBatch.Build(handles, offsets, 1500, snapshotTag, FrozenDriverPage));
+                    SendLine(line);
+                }
+                else if (maxChars <= 1500)
+                {
+                    SendLine(line);
+                }
+
+                LineKindCounts.AddLines(sSentByKind, sBatchHistoryLines);
+                sBatchHistoryLines.Clear();
                 return;
             }
             else if (action == "local")
@@ -5929,7 +6269,8 @@ namespace SimsOnlineServerHost
             }
             else if (action == "presentation-reset")
             {
-                // Client: drop what the presentation built (ResetPresentation); a rejoin or the next history rebuilds it.
+                // A renderer reset keeps active simulation ownership. Only a fresh public join has a new guard owner.
+                if (SimsOnline.Handlers.SnapshotAutonomyBatch.ReleasesForReset(command.Parts)) DropSnapshotGuards();
                 sLastPresentationReset = ResetPresentation();
                 SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "reset=" + sLastPresentationReset));
                 return;
@@ -6017,6 +6358,31 @@ namespace SimsOnlineServerHost
                 SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, report.StartsWith("error=", StringComparison.Ordinal) ? "error" : "ok", report));
                 return;
             }
+            else if (action == "replay-driver")
+            {
+                uint serverDriver;
+                CultureInfo c = CultureInfo.InvariantCulture;
+                if (command.Parts.Length != 4 || !uint.TryParse(command.Parts[3], NumberStyles.None, c, out serverDriver))
+                {
+                    SendLine(BridgeCodec.Error(command.CorrelationId, "replay-driver requires a decimal server driver handle"));
+                    return;
+                }
+
+                uint localDriver;
+                bool mapped = sReplayDrivers.TryGetValue(serverDriver, out localDriver);
+                List<string> pending;
+                sReplayPending.TryGetValue(serverDriver, out pending);
+                uint inspected = sCurrentRole == "server" ? serverDriver : localDriver;
+                string valid = inspected == 0u ? "unknown" : SacsRecorder.IsDriverQueueValid(inspected) ? "1" : "0";
+                SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok",
+                    "serverDriver=" + serverDriver.ToString(c) + ";mapped=" + (mapped ? "1" : "0")
+                    + ";clientDriver=" + localDriver.ToString(c) + ";valid=" + valid
+                    + ";borrowed=" + (sReplayBorrowed.ContainsKey(serverDriver) ? "1" : "0")
+                    + ";hasAcquire=" + (sReplayAcquireLines.ContainsKey(serverDriver) ? "1" : "0")
+                    + ";pendingLines=" + (pending == null ? 0 : pending.Count).ToString(c)
+                    + ";" + SacsRecorder.DriverEvidence(inspected)));
+                return;
+            }
             else if (action == "actor")
             {
                 // actor <objectId>: the machines animating that object here, with its latest state on each
@@ -6027,7 +6393,7 @@ namespace SimsOnlineServerHost
                     ulong.TryParse(command.Parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out actorId);
                 }
 
-                List<string> rows = SacsRecorder.ActorMachines(actorId);
+                List<string> rows = SacsRecorder.ActorMachines(actorId, sCurrentRole == "server" ? null : ExitedReplayCopies());
                 SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "machines=" + rows.Count.ToString(CultureInfo.InvariantCulture) + "\n" + string.Join("\n", rows.ToArray())));
                 return;
             }
@@ -6230,13 +6596,15 @@ namespace SimsOnlineServerHost
                     + ";idleRepairStream=" + sIdleRepairStream.ToString(c) + ";idleRepairDefault=" + sIdleRepairDefault.ToString(c)
                     + ";handovers=" + sReplayHandovers.ToString(c) + ";sessions=" + sControllerSessions.ToString(c)
                     + ";warmResets=" + sWarmResets.ToString(c) + ";joinResets=" + sJoinResets.ToString(c)
+                    + ";" + FrameTimeStatus(c)
+                    + ";stateResends=" + sStateResends.ToString(c) + "/join:" + sStateResendsByJoin.ToString(c) + "/scans:" + sStateScans.ToString(c)
                     + ";" + PlumbBobKeptStatus();
             }
 
             // The seam recorders' server counters (SACS_REPLAY is client-only): the batch B scenarios' rose:/assert:server checks.
             CultureInfo ci = CultureInfo.InvariantCulture;
             SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", state + ";" + SacsRecorder.Describe()
-                + ";" + MethodSwap.Describe() + ";audioServer=pointLines:" + AudioRecorder.PointLines.ToString(ci)
+                + ";" + MethodSwap.Describe() + ";" + SelectionReport() + ";audioServer=pointLines:" + AudioRecorder.PointLines.ToString(ci)
                 + ",pointsOwn:" + AudioRecorder.PointsOwn.ToString(ci) + ",pointsSent:" + SacsRecorder.PointSoundsSent.ToString(ci)
                 + ",stings:" + AudioRecorder.Stings.ToString(ci) + ",stingsSent:" + sStingsSent.ToString(ci)
                 + ",stingsUnowned:" + AudioRecorder.StingsUnowned.ToString(ci) + ";lookat=" + LookAtRecorder.Report()
@@ -6257,17 +6625,38 @@ namespace SimsOnlineServerHost
         // kProxyInvalid), so the client stayed in the previous machine. The replay borrows the Sim's own
         // driver instead and never releases it.
         private static readonly Dictionary<uint, bool> sReplayBorrowed = new Dictionary<uint, bool>();
+        // Server drivers whose copy has had its AW| line (WalkerCopyLine.TakesCopy: once per acquire).
+        private static readonly Dictionary<uint, bool> sReplayWalkersCopied = new Dictionary<uint, bool>();
         private static long sReplayBorrowCount;
 
         // The acquire line ("seq|A|...") of each mapped driver, to resolve it again when its handle goes stale.
         private static readonly Dictionary<uint, string> sReplayAcquireLines = new Dictionary<uint, string>();
         private static long sReplayReresolved;
         private static long sReplaySetupResent; // setup lines (sReplaySetup) re-queued by re-resolves
+        private static long sReplaySeedsKept; // seed lines kept across a repeated acquire of the same server driver
         // what each mapped driver was set up with (seeds, actors, parameters): a re-resolve acquires a new driver
         // from the acquire line alone, so these go with it, before the request that failed.
         private static readonly ReplaySetupCache sReplaySetup = new ReplaySetupCache();
         // B2: the latest state the stream gave each server driver (the entry RepairOwnMachines picks).
         private static readonly ReplayStateCache sReplayStates = new ReplayStateCache();
+
+        // Client: the local replay drivers whose server driver the server said finished (Xe), for the compare's machine
+        // rows (SacsRecorder.ActorMachines lists them by the server's rule).
+        private static Dictionary<uint, bool> ExitedReplayCopies()
+        {
+            Dictionary<uint, bool> exited = new Dictionary<uint, bool>();
+            foreach (KeyValuePair<uint, uint> pair in sReplayDrivers)
+            {
+                if (pair.Value != 0u && sReplayStates.IsExited(pair.Key))
+                {
+                    exited[pair.Value] = true;
+                }
+            }
+
+            return exited;
+        }
+        private static long sReplayExits; // Xe lines: a server machine's own exit
+        private static long sReplayExitsEntered; // of those, the copy's machine entered the exit too
         private static long sReplayBridges; // requests replayed with the bridge they named (a posture machine handing the Sim on)
         // A request handing the Sim to a machine this client does not have yet (its machine still loading, so its lines are
         // pending; or later in a late-join history): replayed right after that machine's own request. By the server's
@@ -6278,8 +6667,10 @@ namespace SimsOnlineServerHost
         private static void ReleaseReplayDriver(ISacsProxy proxy, uint serverDriver, uint driver)
         {
             sReplayAcquireLines.Remove(serverDriver);
+            sReplayWalkersCopied.Remove(serverDriver);
             sReplaySetup.Forget(serverDriver);
             sReplayStates.Forget(serverDriver);
+            SacsSeedCopy.NoteReleased(serverDriver);
             if (!sReplayBorrowed.Remove(serverDriver))
             {
                 proxy.ReleaseDriver(driver);
@@ -6491,7 +6882,15 @@ namespace SimsOnlineServerHost
                 return 0u;
             }
 
-            return ClientDriverHandle(client);
+            uint handle = ClientDriverHandle(client);
+            if (handle != 0u && !SacsRecorder.IsKnown(handle))
+            {
+                // A save-loaded posture can own its machine before the recorder hooks SACS. Register it
+                // before replay's SetActor and state requests so they bind to the actor on this game.
+                AdoptClient(client);
+            }
+
+            return handle;
         }
 
         // A StateMachineClient's driver handle, live or dead (0 when it has none): B2 reads a dead machine's to
@@ -6774,16 +7173,21 @@ namespace SimsOnlineServerHost
                 return ObjectGuid.InvalidObjectGuid;
             }
 
-            Sim sim = FindSim(serverObjectId);
-            if (sim != null)
-            {
-                return sim.ObjectId;
-            }
-
+            // An object alias first: it is this client's copy of a server object, never a Sim (Sims alias by description,
+            // inside FindSim). Its server id names nothing here, so FindSim's owner check missed it and scanned every Sim in
+            // town for each H, Pl, T and B line, the parent's included. Suite 14 (run 20261206-123506): the 10 s full state
+            // resend gave all three clients 200-600 ms frames at the same moments, drain.lines.H and drain.lines.Pl
+            // 30-70 ms each and equal (the same lookup ahead of different work), and no collection in any of them (gc 0).
             ObjectGuid aliased;
             if (sObjectAliases.TryGetValue(serverObjectId, out aliased))
             {
                 return aliased;
+            }
+
+            Sim sim = FindSim(serverObjectId);
+            if (sim != null)
+            {
+                return sim.ObjectId;
             }
 
             GameObject obj = new ObjectGuid(serverObjectId).ObjectFromId<GameObject>();
@@ -6876,6 +7280,17 @@ namespace SimsOnlineServerHost
                     {
                         AdoptClient(sim.IdleManager.FacialIdleStateMachineClient);
                     }
+
+                    // The standing and carry layers own a machine too (IsOwnedLayer above, and the recorder keeps a held
+                    // carry machine). One made before the recorder saw this Sim was never adopted, so history selection
+                    // left it out: suite 13 history-liveness, run 20261206-105604, "Susan Wainwright:542208287:standing:
+                    // recorded=0", the same for Gobias Koffi and Thornton Wolff (town Sims standing since the load).
+                    if (sim.Standing != null)
+                    {
+                        AdoptClient(sim.Standing.CurrentStateMachine);
+                    }
+
+                    AdoptClient(sim.CarryStateMachine);
                 }
             }
             catch (Exception)
@@ -7270,10 +7685,33 @@ namespace SimsOnlineServerHost
             }
 
             sLastPropPollTick = sBridgeProbeTicks;
-            bool resendHands = ++sHandResendCounter >= 3;
+            // The full resend (every key, changed or not) is for a client that has not seen the state yet: after a join's
+            // history gather asks for it (the recorder's snapshot), and at the first poll. Between resends only changes
+            // stream. It also went every 10 s of wall time as a "safety net" (8f0bb264 added that for joiners, before a
+            // join asked for its own): a rewrite of every key on every client, the repair loop AGENTS.md rules out, and in
+            // suite 14 a 200-600 ms frame on every client at once. A prop line that came before its object waits on the
+            // client instead (HeldPropLines). docs/design/state-resend-join-only.md.
+            int nowMs = System.Environment.TickCount;
+            bool resendHands = sStateResendWanted || sLastFullResendMs == 0;
             if (resendHands)
             {
-                sHandResendCounter = 0;
+                if (sStateResendWanted)
+                {
+                    sStateResendsByJoin++;
+                }
+
+                sStateResendWanted = false;
+                sLastFullResendMs = nowMs == 0 ? 1 : nowMs;
+                sStateResends++;
+            }
+
+            // The server's own scans keep a clock of their own: finding new inventories and objects in use to watch, and
+            // the list-pick retest of held refusals. They read the server's game and send only what changed.
+            bool scanDue = resendHands || unchecked(nowMs - sLastScanMs) >= ScanMs;
+            if (scanDue)
+            {
+                sLastScanMs = nowMs == 0 ? 1 : nowMs;
+                sStateScans++;
             }
 
             // What streamed Sims hold now is a prop too, even when it got there without a slot call (a phone
@@ -7308,11 +7746,11 @@ namespace SimsOnlineServerHost
             {
                 PublishRelationships(targets, resendHands);
                 PublishConversations(targets, resendHands);
-                PublishInventories(targets, resendHands);
-                PublishUses(targets, resendHands);
+                PublishInventories(targets, resendHands, scanDue);
+                PublishUses(targets, resendHands, scanDue);
             }
 
-            RetestRefusals(resendHands);
+            RetestRefusals(scanDue);
 
             VfxRecorder.ForgetCollected();
 
@@ -7337,7 +7775,7 @@ namespace SimsOnlineServerHost
 
                     uint flags = World.ObjectGetHiddenFlags(propId);
                     uint last;
-                    // On change, and every 10 seconds for a client that joined since.
+                    // On change, and in a join's full resend.
                     if (!sPropHidden.TryGetValue(id, out last) || last != flags || resendHands)
                     {
                         sPropHidden[id] = flags;
@@ -7368,7 +7806,7 @@ namespace SimsOnlineServerHost
         // Prop placement (2026-10-14). Slot lines (T) only stream when the object or its new parent is already of
         // interest, and they are not held while a client route walks the Sim, so a copy could end in the wrong place: a
         // plate stayed in the copy's hand at the table, flickering as the hand check hid it, while the server's sat on
-        // the table (cold-test-095). Server, every prop poll: where each prop is attached, on change and every 10 s:
+        // the table (cold-test-095). Server, every prop poll: where each prop is attached, on change and in a join's resend:
         //   Pl|obj|parent|slot|bone   (parent 0 = not attached)
         // Objects in a prop's own containment slots (the food on a plate) become props too. Attachments to a Sim are the
         // hand check's (Hd).
@@ -7426,6 +7864,78 @@ namespace SimsOnlineServerHost
         private static readonly Dictionary<ulong, string> sClientPlacements = new Dictionary<ulong, string>();
         private static long sPlacementsApplied;
         private static long sPlacementsFailed;
+
+        // Client: a prop state line (H, Pl) whose object, or Pl's parent, has no copy here yet waits for it, the newest per
+        // key (HeldPropLines); one that applied supersedes what waited. docs/design/state-resend-join-only.md.
+        private static readonly HeldPropLines sHeldPropLines = new HeldPropLines();
+        private static long sHeldPropLinesHeld;
+        private static long sHeldPropLinesApplied;
+
+        private static void NotePropLine(string kind, string[] f, bool applied)
+        {
+            if (f.Length < 3)
+            {
+                return;
+            }
+
+            if (applied)
+            {
+                sHeldPropLines.Supersede(kind, f[2]);
+                return;
+            }
+
+            if (HeldPropLines.Holds(kind, f) && (!PropResolvable(f[2]) || (kind == "Pl" && f[3] != "0" && !PropResolvable(f[3]))))
+            {
+                sHeldPropLines.Hold(kind, f);
+                sHeldPropLinesHeld++;
+            }
+        }
+
+        // A server object this client has a copy of: its alias, or an object of the same id (a prop is never a Sim). No
+        // scan of the town's Sims.
+        private static bool PropResolvable(string serverObjectId)
+        {
+            ulong id;
+            if (!ulong.TryParse(serverObjectId, NumberStyles.Integer, CultureInfo.InvariantCulture, out id) || id == 0uL)
+            {
+                return false;
+            }
+
+            return sObjectAliases.ContainsKey(id) || new ObjectGuid(id).ObjectFromId<GameObject>() != null;
+        }
+
+        // Every replay batch: a held line whose object (and Pl's parent) now resolves applies, once.
+        private static void ApplyHeldPropLines()
+        {
+            if (sHeldPropLines.Count == 0)
+            {
+                return;
+            }
+
+            List<string[]> held = sHeldPropLines.Lines();
+            for (int i = 0; i < held.Count; i++)
+            {
+                string[] f = held[i];
+                string kind = f[1];
+                if (!PropResolvable(f[2]) || (kind == "Pl" && f[3] != "0" && !PropResolvable(f[3])))
+                {
+                    continue;
+                }
+
+                sHeldPropLines.Supersede(kind, f[2]);
+                try
+                {
+                    if (kind == "H" ? ReplayProp(f, kind) : ReplayPlacement(f))
+                    {
+                        sHeldPropLinesApplied++;
+                    }
+                }
+                catch (Exception)
+                {
+                    SwallowedErrors.Note();
+                }
+            }
+        }
 
         private static bool ReplayPlacement(string[] f)
         {
@@ -7577,7 +8087,7 @@ namespace SimsOnlineServerHost
         // When the server's Sim sits down or lies down, its game stops the standing animation (a streamed Z). The client
         // used to restart its copy's standing idle right after (RepairOwnMachines), and that idle played over the
         // replayed seated animation: the copy stood at the chair while the replay was in the server's sit state.
-        private static readonly Dictionary<ulong, string> sStreamPostures = new Dictionary<ulong, string>();
+        private static readonly StreamPostureCache sStreamPostures = new StreamPostureCache();
         private static int sPositionResendCounter;
         private const float PositionStep = 0.05f;
         // Facing (2026-10-14): Pz|sim|x|y|z|fx|fy|fz, also when the Sim turned more than about 8 degrees. Copies used to
@@ -7625,12 +8135,14 @@ namespace SimsOnlineServerHost
                     RouteMotionRecorder.Arm(id); // its walks are recorded where the native follower reports them (Rm)
 
                     bool vehicleReleased = VehicleRecorder.Observe(sim);
-                    string posture = sim.Posture == null ? "-" : sim.Posture.GetType().Name;
+                    Posture observedPosture = sim.Posture;
+                    bool completePosture = observedPosture != null;
+                    string posture = completePosture ? observedPosture.GetType().Name : null;
                     ulong container = 0uL;
                     int sacsPosture = 0;
-                    if (sim.Posture != null)
+                    if (observedPosture != null)
                     {
-                        IGameObject holder = sim.Posture.Container;
+                        IGameObject holder = observedPosture.Container;
                         if (holder != null && holder.ObjectId != sim.ObjectId)
                         {
                             container = holder.ObjectId.Value;
@@ -7638,10 +8150,11 @@ namespace SimsOnlineServerHost
 
                         try
                         {
-                            sacsPosture = (int)sim.Posture.GetSacsPostureParameter();
+                            sacsPosture = (int)observedPosture.GetSacsPostureParameter();
                         }
                         catch (Exception)
                         {
+                            completePosture = false;
                             SwallowedErrors.Note();
                         }
                     }
@@ -7653,13 +8166,14 @@ namespace SimsOnlineServerHost
                     }
                     catch (Exception)
                     {
+                        completePosture = false;
                         SwallowedErrors.Note();
                     }
 
                     uint containmentSlot = 0u;
                     try
                     {
-                        ISeatPosture seatPosture = sim.Posture as ISeatPosture;
+                        ISeatPosture seatPosture = observedPosture as ISeatPosture;
                         if (seatPosture != null && seatPosture.Seat != null)
                         {
                             containmentSlot = (uint)(int)seatPosture.Seat.ContainmentSlot;
@@ -7667,6 +8181,7 @@ namespace SimsOnlineServerHost
                     }
                     catch (Exception)
                     {
+                        completePosture = false;
                         SwallowedErrors.Note();
                     }
 
@@ -7674,7 +8189,7 @@ namespace SimsOnlineServerHost
                     string machineName = "-";
                     try
                     {
-                        StateMachineClient machine = sim.Posture == null ? null : sim.Posture.CurrentStateMachine;
+                        StateMachineClient machine = observedPosture == null ? null : observedPosture.CurrentStateMachine;
                         if (machine != null)
                         {
                             machineDriver = DriverHandleOf(machine);
@@ -7683,6 +8198,7 @@ namespace SimsOnlineServerHost
                     }
                     catch (Exception)
                     {
+                        completePosture = false;
                         SwallowedErrors.Note();
                     }
 
@@ -7691,14 +8207,15 @@ namespace SimsOnlineServerHost
                     bool implicitPosture = true;
                     try
                     {
-                        if (sim.Posture != null)
+                        if (observedPosture != null)
                         {
-                            displayName = sim.Posture.Name ?? string.Empty;
-                            implicitPosture = sim.Posture.Implicit;
+                            displayName = observedPosture.Name ?? string.Empty;
+                            implicitPosture = observedPosture.Implicit;
                         }
                     }
                     catch (Exception)
                     {
+                        completePosture = false;
                         SwallowedErrors.Note();
                     }
 
@@ -7706,13 +8223,14 @@ namespace SimsOnlineServerHost
                     int socials = -1;
                     try
                     {
-                        if (sim.Posture != null)
+                        if (observedPosture != null)
                         {
-                            socials = (sim.Posture.AllowsNormalSocials() ? 1 : 0) | (sim.Posture is ISeatedSocialPosture ? 2 : 0);
+                            socials = (observedPosture.AllowsNormalSocials() ? 1 : 0) | (observedPosture is ISeatedSocialPosture ? 2 : 0);
                         }
                     }
                     catch (Exception)
                     {
+                        completePosture = false;
                         SwallowedErrors.Note();
                     }
 
@@ -7723,7 +8241,7 @@ namespace SimsOnlineServerHost
                     try
                     {
                         InteractionInstance current = sim.CurrentInteraction ?? (sim.InteractionQueue == null ? null : sim.InteractionQueue.GetNextInteraction());
-                        postureSocializing = sim.Posture is Sim.SocializingPosture || current is SeatedSocialInteractionA || current is Sim.GroupChatB;
+                        postureSocializing = observedPosture is Sim.SocializingPosture || current is SeatedSocialInteractionA || current is Sim.GroupChatB;
                         if (sim.SocialComponent != null && sim.IsSocializing)
                         {
                             Sim talkingTo = sim.SocialComponent.LastTalkingTo;
@@ -7735,17 +8253,30 @@ namespace SimsOnlineServerHost
                     }
                     catch (Exception)
                     {
+                        completePosture = false;
                         SwallowedErrors.Note();
                     }
 
                     posture = posture + "|" + container.ToString(c) + "|" + sacsPosture.ToString(c) + "|" + censor.ToString(c) + "|" + containmentSlot.ToString(c)
                         + "|" + machineDriver.ToString(c) + "|" + machineName + "|" + BridgeCodec.EncodeText(displayName) + "|" + (implicitPosture ? "1" : "0")
                         + "|" + (postureSocializing ? "1" : "0") + "|" + partner.ToString(c) + "|" + socials.ToString(c);
-                    string lastPosture;
-                    if (resend || !sStreamPostures.TryGetValue(id, out lastPosture) || lastPosture != posture)
+                    SimDescription description = completePosture && SacsRecorder.RingEnabled ? sim.SimDescription : null;
+                    if (description != null
+                        && sStreamPostures.ShouldPublish(id, description.SimDescriptionId, posture, resend,
+                            SacsRecorder.Sequence, SacsRecorder.RingCapacity))
                     {
-                        sStreamPostures[id] = posture;
-                        SacsRecorder.RingLine("Po|" + id.ToString(c) + "|" + posture);
+                        try
+                        {
+                            long before = SacsRecorder.Sequence;
+                            SacsRecorder.RingLine("Po|" + id.ToString(c) + "|" + posture);
+                            if (SacsRecorder.Sequence > before) sStreamPostures.PublishedAt(id, SacsRecorder.Sequence);
+                            else sStreamPostures.Forget(id);
+                        }
+                        catch (Exception)
+                        {
+                            sStreamPostures.Forget(id);
+                            throw;
+                        }
                     }
 
                     Vector3 position = sim.Position;
@@ -8450,11 +8981,18 @@ namespace SimsOnlineServerHost
         // by several paths (script ParentToSlot / UnParent, native carry parenting from the animation,
         // nested food containers, copies made and dropped), and a client copy could stay in a hand
         // (cold-test-043: a bowl). Every second the server writes what a streamed Sim holds in its four
-        // hand slots when it changes, and all of them every 10 seconds:
+        // hand slots when it changes, and all of them in a join's resend:
         //   Hd|sim|rightHand|rightCarry|leftHand|leftCarry   (object ids, 0 = empty)
         // and the client makes its copy of the Sim hold the same.
         private static readonly Dictionary<ulong, string> sHandStates = new Dictionary<ulong, string>();
-        private static int sHandResendCounter;
+        // The full state resend's join request and first poll, and the server scans' own clock (PollPropVisibility).
+        private const int ScanMs = 10000;
+        private static int sLastFullResendMs;
+        private static int sLastScanMs;
+        private static long sStateScans;
+        private static bool sStateResendWanted;
+        private static long sStateResends;
+        private static long sStateResendsByJoin;
         private static readonly uint[] sHandSlots = new uint[]
         {
             (uint)(int)Sim.ContainmentSlots.RightHand,
@@ -8488,7 +9026,7 @@ namespace SimsOnlineServerHost
         }
 
         // queue mirror (docs/engine/input-forwarding.md). Server: a streamed Sim's interaction queue,
-        // on change and every 10 seconds: Qu|sim|id:running:target:hexName:group,... ("-" when empty; hidden
+        // on change and in a join's resend: Qu|sim|id:running:target:hexName:group,... ("-" when empty; hidden
         // interactions left out, as the HUD hides them). group = the item's GroupId: a continuation keeps its chain's
         // group (Prepare Mac and Cheese -> Continue Cooking), and the HUD shows a run of items sharing a group as one
         // connected item. Older clients read the first four fields.
@@ -8825,6 +9363,11 @@ namespace SimsOnlineServerHost
         // Client tick: follow the active Sim, and send the HUD's cancels to the server.
         private static void UpdateQueueMirror()
         {
+            if (sCurrentRole == "client")
+            {
+                WatchSelection();
+            }
+
             if (sCurrentRole != "client" || sMirroredQueues.Count == 0)
             {
                 return;
@@ -8993,7 +9536,7 @@ namespace SimsOnlineServerHost
         // item 5: outfits. A Sim's visible outfit is its current category and index; changing it is
         // script (Sim.SwitchToOutfitWithoutSpin -> CASUtils.SetOutfitInGameObject), the spin around it is
         // animation and already streams. Every second the server writes a streamed Sim's outfit when it
-        // changes, and every 10 seconds anyway: Ou|sim|category|index. The client switches its copy.
+        // changes, and in a join's resend: Ou|sim|category|index. The client switches its copy.
         private static readonly Dictionary<ulong, string> sOutfitStates = new Dictionary<ulong, string>();
         private static long sOutfitChanges;
         private static long sOutfitMissing;
@@ -9598,7 +10141,7 @@ namespace SimsOnlineServerHost
         // Route_AppendSegment, which extends an existing path: the client plans to the first waypoint, then appends the
         // rest). "-" when the route has a path that isn't plain walking (portals, stairs, water, vehicles: those keep
         // the client's own plan to the goal) or more than RouteMaxWaypoints segments.
-        private const int RouteMaxWaypoints = 64;
+        private const int RouteMaxWaypoints = FootRouteGeometry.MaxPoints;
 
         internal static bool RouteStreamOn
         {
@@ -9608,6 +10151,11 @@ namespace SimsOnlineServerHost
         internal static string RouteWaypointsForStream(Route route)
         {
             return RouteWaypoints(route, CultureInfo.InvariantCulture);
+        }
+
+        internal static string FootWaypointsForStream(Route route, ulong sim, Vector3 start, Vector3 goal)
+        {
+            return RouteWaypoints(route, CultureInfo.InvariantCulture, sim, start, goal);
         }
 
         // A walk's paths in order for a client to rebuild with no search (2026-11-16, stage 1 for doors): sent only when
@@ -9621,6 +10169,8 @@ namespace SimsOnlineServerHost
         private static long sTypedSent;
         private static long sTypedUnmatched;
         private static long sTypedOtherTypes;
+        private static long sTypedToCar; // sent cut at the first vehicle path: the walk to the car
+        private static long sTypedSampled; // path 0 sampled by distance: its segment ends stopped short of its end
 
         // Piece 6 (internal documentation, part 1): route.stream-legs 1 widens this field to every route whose paths
         // are walking, doors and stairs (Portal, PortalTraversal) and vehicles, encoded by RouteLegs (the codec the copy's
@@ -9773,14 +10323,26 @@ namespace SimsOnlineServerHost
             CultureInfo c = CultureInfo.InvariantCulture;
             try
             {
+                // A trip by car is one route: the walk to the car, its vehicle paths, then the walk on. While the Sim
+                // walks to the car the route's goal is the car (suite 8 stairs-sit: four Rs lines to 1137.78,1001.88 with
+                // paths=22..19), so the paths before the first vehicle path are the whole walk: they are sent, cut there,
+                // even with no door (field 9 is "-" for any route that is not plain walking). A route that starts in the
+                // car sends "-" as before; the car leg is the attachment's and the playout's.
                 uint paths = route.GetNumPaths();
                 bool door = false;
+                bool toCar = false;
                 for (uint p = 0; p < paths; p++)
                 {
                     PathType type = route.GetPathData(p).PathType;
                     if (type == PathType.PortalPath || type == PathType.PortalTraversalPath)
                     {
                         door = true;
+                    }
+                    else if (type == PathType.VehiclePath && p > 0)
+                    {
+                        paths = p;
+                        toCar = true;
+                        break;
                     }
                     else if (type != PathType.SimPath)
                     {
@@ -9789,7 +10351,7 @@ namespace SimsOnlineServerHost
                     }
                 }
 
-                if (!door)
+                if (!door && !toCar)
                 {
                     return "-";
                 }
@@ -9815,14 +10377,17 @@ namespace SimsOnlineServerHost
                     text.Append('/');
                     AppendPoint(text, start, c);
                     points++;
+                    int pathStart = text.Length;
+                    int pathPoints = points;
                     bool reached = false;
+                    bool readable = true;
                     while (p == 0 && next < segments && !reached)
                     {
                         Vector3 point;
                         if (!route.GetSegmentEndPoint(route.GetSegmentIdAtIndex(next), out point))
                         {
-                            sTypedUnmatched++;
-                            return "-";
+                            readable = false;
+                            break;
                         }
 
                         next++;
@@ -9838,10 +10403,21 @@ namespace SimsOnlineServerHost
                         AppendPoint(text, end, c);
                         points++;
                     }
-                    else if (!reached)
+                    else if (!reached || !readable)
                     {
-                        sTypedUnmatched++;
-                        return "-";
+                        // The segment ends stop short of path 0's end (or cannot be read): the path itself, read by
+                        // distance from the route's start, as field 9 does for a foot walk (FootRouteGeometry).
+                        string sampled = SampledFirstPath(route, start, end);
+                        if (sampled == null)
+                        {
+                            sTypedUnmatched++;
+                            return "-";
+                        }
+
+                        text.Length = pathStart;
+                        text.Append(',').Append(sampled);
+                        points = pathPoints + sampled.Split(',').Length;
+                        sTypedSampled++;
                     }
 
                     if (points > RouteMaxTypedPoints)
@@ -9852,11 +10428,40 @@ namespace SimsOnlineServerHost
                 }
 
                 sTypedSent++;
+                if (toCar)
+                {
+                    sTypedToCar++;
+                }
+
                 return text.ToString();
             }
             catch (Exception)
             {
                 return "-";
+            }
+        }
+
+        // Path 0 of a typed route read by distance (path 0 is the route's first, so its distances are the route's own),
+        // ending on its end point; null when the read is refused (FootRouteGeometry.Sample's outcome).
+        private static string SampledFirstPath(Route route, Vector3 start, Vector3 end)
+        {
+            try
+            {
+                int node = 0;
+                Vector3 tangent = Vector3.Zero;
+                string outcome;
+                return FootRouteGeometry.SamplePathToEnd(route.GetPathLength(0u),
+                    new FootRouteGeometry.Point(start.x, start.y, start.z), new FootRouteGeometry.Point(end.x, end.y, end.z),
+                    delegate(float distance)
+                    {
+                        Vector3 at = route.GetPointAtDistanceOnRoute(distance, ref tangent, ref node);
+                        return new FootRouteGeometry.Point(at.x, at.y, at.z);
+                    }, out outcome);
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return null;
             }
         }
 
@@ -9907,7 +10512,8 @@ namespace SimsOnlineServerHost
             StringBuilder text = new StringBuilder();
             text.Append("sent:").Append(sWaypointsSent.ToString(c));
             text.Append("/typed:").Append(sTypedSent.ToString(c)).Append("/typedUnmatched:").Append(sTypedUnmatched.ToString(c))
-                .Append("/typedOtherTypes:").Append(sTypedOtherTypes.ToString(c));
+                .Append("/typedOtherTypes:").Append(sTypedOtherTypes.ToString(c)).Append("/typedToCar:").Append(sTypedToCar.ToString(c))
+                .Append("/typedSampled:").Append(sTypedSampled.ToString(c));
             // Piece 6: route.stream-legs, the widened field 17's sends, its vehicle markers and its refusals by reason.
             text.Append("/legsOn:").Append(StreamLegsOn ? "1" : "0").Append("/legs:").Append(sLegsSent.ToString(c))
                 .Append("/legsVehicles:").Append(sLegsVehicles.ToString(c));
@@ -9929,21 +10535,10 @@ namespace SimsOnlineServerHost
         // FollowTrace (the follower trace card 55's E3/E4 read), both registered with the presentation session: a reset
         // forgets the walks and the trace, and the authority totals never move backwards. The module reaches them through
         // PresentationApi (Authority*, Trace*) from a guarded Shell class only.
-        private static readonly CachedTunable sOwnSearch = new CachedTunable("walk.own-search", 1f);
-        private static readonly CachedTunable sAuthorityLayPath = new CachedTunable("walk.lay-path", 0f);
-        // The bound written before the arm runs (user answer 3, 2026-11-19): the share of walks that may end on a
-        // fallback (-1: unset) and the copy searches allowed beyond one per slot walk.
-        private static readonly CachedTunable sAuthorityFallbackPct = new CachedTunable("walk.authority-fallback-pct", -1f);
-        private static readonly CachedTunable sAuthoritySearchesOverSlots = new CachedTunable("walk.authority-searches-over-slots", 0f);
         private static CopyAuthority sAuthority;
         private static FollowTrace sFollowTrace;
 
-        internal static bool AuthorityArm()
-        {
-            return sOwnSearch.Value < 0.5f;
-        }
-
-        // The client's CopyAuthority, its arm, lay level and bound read from the tunables at each use.
+        // The client's CopyAuthority.
         private static CopyAuthority Authority()
         {
             if (sAuthority == null)
@@ -9953,10 +10548,6 @@ namespace SimsOnlineServerHost
                 PresentationSession.Current.Register(sAuthority);
             }
 
-            sAuthority.Arm = AuthorityArm();
-            sAuthority.LayLevel = (int)sAuthorityLayPath.Value;
-            sAuthority.Limits.FallbackPct = (int)sAuthorityFallbackPct.Value;
-            sAuthority.Limits.SearchesOverSlots = (int)sAuthoritySearchesOverSlots.Value;
             return sAuthority;
         }
 
@@ -9971,49 +10562,51 @@ namespace SimsOnlineServerHost
             return sFollowTrace;
         }
 
-        internal static int AuthorityChoose(ulong localSim, ulong handle, bool turnOnly, bool mirror, bool hasWaypoints, bool waypointsOnGoal,
-            bool hasTypedPaths, bool slotTarget, string noPathWhy)
+        // A copy walk's route: the server's path laid at the RouteCtor seam with no search (CopyRoutePath,
+        // RouteRecorder.CopyLayer). make is asked for the route only when there is a path to lay. Null when laid (route
+        // set), else the why (route null: no route, the copy stands and the walk track places it). Counted by
+        // CopyAuthority either way. Never a search.
+        internal static string LayCopyRoute(ulong localSim, Vector3 start, Vector3 goal, string waypointField, string legsField,
+            float goalTolerance, float gapMetres, CopyRouteSource make, out Route route)
         {
-            CopyWalk walk = new CopyWalk();
-            walk.Handle = handle;
-            walk.TurnOnly = turnOnly;
-            walk.Mirror = mirror;
-            walk.HasWaypoints = hasWaypoints;
-            walk.WaypointsOnGoal = waypointsOnGoal;
-            walk.HasTypedPaths = hasTypedPaths;
-            walk.SlotTarget = slotTarget;
-            walk.NoPathWhy = noPathWhy;
-            return (int)Authority().Choose(localSim, walk);
-        }
+            Route made = null;
+            string why;
+            bool typed;
+            bool laid;
+            try
+            {
+                laid = CopyRoutePath.Build(new double[] { start.x, start.y, start.z }, new double[] { goal.x, goal.y, goal.z },
+                    waypointField, legsField, goalTolerance, gapMetres,
+                    delegate
+                    {
+                        made = make == null ? null : make();
+                        RouteRecorder recorder = made as RouteRecorder;
+                        return recorder == null ? null : recorder.CopyLayer(new RouteRecorder.CopyObjectMap(ReplayObjectForModules));
+                    }, out why, out typed);
+            }
+            catch (Exception e)
+            {
+                if (RustRoutePlan.MustRethrow(e))
+                {
+                    throw;
+                }
 
-        internal static int AuthorityRefused(ulong localSim, string why)
-        {
-            return (int)Authority().Refused(localSim, why);
-        }
+                SwallowedErrors.Note();
+                laid = false;
+                typed = false;
+                why = "error";
+            }
 
-        internal static void AuthorityTook(ulong localSim)
-        {
-            Authority().Took(localSim);
-        }
+            if (laid)
+            {
+                Authority().Laid(localSim, typed);
+                route = made;
+                return null;
+            }
 
-        internal static int AuthorityCurrent(ulong localSim)
-        {
-            return (int)Authority().Current(localSim);
-        }
-
-        internal static bool AuthorityFastFail(ulong localSim, string exit)
-        {
-            return Authority().FastFail(localSim, exit);
-        }
-
-        internal static bool AuthorityOnRails(ulong localSim)
-        {
-            return Authority().OnRails(localSim);
-        }
-
-        internal static bool AuthorityEnded(ulong localSim, ulong handle, float endOffM)
-        {
-            return Authority().Ended(localSim, handle, endOffM);
+            Authority().NotLaid(localSim, why);
+            route = null;
+            return why;
         }
 
         internal static void AuthorityReaction(ulong localSim)
@@ -10027,7 +10620,7 @@ namespace SimsOnlineServerHost
         {
             CopyReconcile reconcile = sCopyReconcile.Reconcile;
             return "authority=" + Authority().Report(PlanCensus.CopySearches(), PlanCensus.CopyReplans(), reconcile.Tails,
-                reconcile.MovesPortal, reconcile.SnapTally());
+                reconcile.MovesPortal, reconcile.SnapTally()) + "/laidSearches:" + RouteRecorder.LaidSearches.ToString(CultureInfo.InvariantCulture);
         }
 
         internal static void TraceWalk(ulong localSim, ulong serverHandle, string pathField, bool typedField, string fallback)
@@ -10040,11 +10633,6 @@ namespace SimsOnlineServerHost
             }
 
             Trace().Begin(localSim, serverHandle, pathField, legs, fallback);
-        }
-
-        internal static void TraceFallback(ulong localSim, string fallback)
-        {
-            Trace().Fallback(localSim, fallback);
         }
 
         internal static void TraceStep(ulong localSim, long tick, float x, float z, int leg, float serverX, float serverZ)
@@ -10073,11 +10661,15 @@ namespace SimsOnlineServerHost
 
             bool positions = parts.Length > 4 && parts[4] == "positions";
             string text = TraceRead(sim, positions);
-            return "walkTrace=" + sim.ToString(CultureInfo.InvariantCulture) + ";arm=" + (AuthorityArm() ? "1" : "0")
-                + ";walks=" + (text == null || text.Length == 0 ? "-" : text);
+            return "walkTrace=" + sim.ToString(CultureInfo.InvariantCulture) + ";walks=" + (text == null || text.Length == 0 ? "-" : text);
         }
 
         private static string RouteWaypoints(Route route, CultureInfo c)
+        {
+            return RouteWaypoints(route, c, 0uL, Vector3.Zero, Vector3.Zero);
+        }
+
+        private static string RouteWaypoints(Route route, CultureInfo c, ulong footSim, Vector3 start, Vector3 goal)
         {
             try
             {
@@ -10103,6 +10695,7 @@ namespace SimsOnlineServerHost
                 }
 
                 StringBuilder text = new StringBuilder();
+                Vector3 last = Vector3.Zero;
                 for (uint i = 0; i < segments; i++)
                 {
                     Vector3 point;
@@ -10117,6 +10710,41 @@ namespace SimsOnlineServerHost
                     }
 
                     text.Append(point.x.ToString("F2", c)).Append(':').Append(point.y.ToString("F2", c)).Append(':').Append(point.z.ToString("F2", c));
+                    last = point;
+                }
+
+                // The recorded segment endpoints can end short of this walk's actual goal (a point, an object or a slot).
+                // Query the planned route by distance, as the game does before DoRoute.
+                if (footSim != 0uL && paths == 1 && (last - goal).Length() > 0.5f)
+                {
+                    try
+                    {
+                        int node = 0;
+                        Vector3 tangent = Vector3.Zero;
+                        float length = route.GetRouteLength();
+                        string outcome;
+                        string sampled = FootRouteGeometry.Sample(length,
+                            new FootRouteGeometry.Point(start.x, start.y, start.z),
+                            new FootRouteGeometry.Point(goal.x, goal.y, goal.z),
+                            delegate(float distance)
+                            {
+                                Vector3 at = route.GetPointAtDistanceOnRoute(distance, ref tangent, ref node);
+                                return new FootRouteGeometry.Point(at.x, at.y, at.z);
+                            }, out outcome);
+                        if (MotionWatch.Watching(footSim))
+                            MotionWatch.Note(footSim, "route arc sample " + outcome + " length=" + length.ToString("F2", c)
+                                + " segmentEndGap=" + (last - goal).Length().ToString("F2", c));
+                        if (sampled != null)
+                        {
+                            sWaypointsSent++;
+                            return sampled;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        SwallowedErrors.Note();
+                        MotionWatch.Note(footSim, "route arc sample unavailable");
+                    }
                 }
 
                 sWaypointsSent++;
@@ -10157,7 +10785,36 @@ namespace SimsOnlineServerHost
 
         private static bool IsClientRouting(ulong clientObjectId)
         {
-            return (PresentationModules.WalkState(clientObjectId) & PresentationModules.WalkRunning) != 0;
+            return (PresentationModules.WalkState(clientObjectId) & PresentationModules.WalkRunning) != 0
+                || (sRouteReleaseGate.Count > 0 && sRouteReleaseGate.Waiting(clientObjectId));
+        }
+
+        // Held lines are released only once the engine's route body on the copy has ended (RouteReleaseGate).
+        private static readonly RouteReleaseGate sRouteReleaseGate = new RouteReleaseGate();
+
+        // The engine's own answer, not the walk module's bookkeeping: the copy has a route body running.
+        private static bool RouteBodyAlive(ulong localSim)
+        {
+            Sim sim = new ObjectGuid(localSim).ObjectFromId<Sim>();
+            return sim != null && !sim.HasBeenDestroyed && sim.IsRouting;
+        }
+
+        // Each tick: the copies whose release waited for their route body, released once it has ended.
+        private static void ReleaseWaitingRouteHolds()
+        {
+            if (sRouteReleaseGate.Count == 0)
+            {
+                return;
+            }
+
+            List<ulong> waiting = sRouteReleaseGate.WaitingCopies();
+            for (int i = 0; i < waiting.Count; i++)
+            {
+                if (sRouteReleaseGate.Due(waiting[i], RouteBodyAlive(waiting[i])))
+                {
+                    ReleaseHeldLines(waiting[i]);
+                }
+            }
         }
 
         // Drivers the server acquired at an overlay priority (AnimationPriority kAPHigh..kAPHighPlus, 20000 to 29999): the
@@ -10322,6 +10979,16 @@ namespace SimsOnlineServerHost
 
         internal static void ReleaseHeldLines(ulong sim)
         {
+            if (!sRouteReleaseGate.Ask(sim, RouteBodyAlive(sim)))
+            {
+                if (MotionWatch.Watching(sim))
+                {
+                    MotionWatch.Note(sim, "held lines release waits: the copy's route body is still running, by " + MotionWatch.Callers(5));
+                }
+
+                return;
+            }
+
             List<string> held;
             if (sRouteHeldLines.TryGetValue(sim, out held))
             {
@@ -10463,7 +11130,8 @@ namespace SimsOnlineServerHost
         internal static string RecoveryReport()
         {
             return sCopyRecovery.Recovery.Report(RecoveryNowMs(), new CopyStairWaiter(StairWaiterUnread)).Replace(";faulted=", ",faulted=")
-                + ",unknownKinds=" + sCopyRecovery.Recovery.UnknownKinds();
+                + ",unknownKinds=" + sCopyRecovery.Recovery.UnknownKinds()
+                + ",resetRuns=" + sCopyRecovery.Recovery.ResetRunsList(RecoveryNowMs());
         }
 
         private static string StairWaiterUnread(ulong sim)
@@ -10486,6 +11154,39 @@ namespace SimsOnlineServerHost
         private static readonly CachedTunable sReconcileHitchMs = new CachedTunable("reconcile.hitch-ms", 500f);
         private const int ReconcileResyncDriversMax = 8;
         private static long sReconcileResyncLines;
+        private static long sReconcileResyncInFlight;
+        private static long sReconcileResyncLive; // rung 2 drivers left alone: their handle is live
+
+        // Rung 2's resync rebuilds a driver: acquire again (the old handle released), its settings, an E at its last
+        // streamed state. For a copy still carrying out the server's last request that E cuts the transition and
+        // restarts the clip: suite 7 shower (run 20261206-021809, motion 024755), the resync at 15:48:09.149 entered
+        // the shower's Loop on a copy still in its Enter clip, so its exit ended 3.3 s after the server's and the late
+        // clip slid Pablo under the standing idle. The engine says when a request is in flight (HasNoPendingWork = 0 on
+        // the copy's own driver, native 16+): that driver is following the stream and is left to it.
+        // Rung 2 rebuilds a copy's driver whose native handle expired while its server lifetime goes on
+        // (ReplayDriverRecovery). A driver whose handle is live has had every line the stream sent applied, and no
+        // reconcile field compares a driver's state, so rebuilding it fixes nothing and costs a visible restart: the
+        // rebuild releases the handle, acquires it again and enters its last state, which restarts the clip. Suite 8
+        // stairs-sit (motion 043021, both clients): two resyncs, 2.9 s apart, each restarted Jennifer's walk state
+        // (driver 551895020, unchanged on the server since 17:30:25.5) and the scorer saw it entered again. Such a
+        // driver is left to the stream; the resync still sends the newest posture.
+        private static bool DriverHandleLive(uint serverDriver)
+        {
+            uint local;
+            return sReplayDrivers.TryGetValue(serverDriver, out local) && local != 0u && SacsRecorder.IsDriverQueueValid(local);
+        }
+
+        private static bool DriverMidRequest(uint serverDriver)
+        {
+            uint local;
+            if (SimLinkShadow.NativeVersion < 16 || !sReplayDrivers.TryGetValue(serverDriver, out local) || local == 0u
+                || !SacsRecorder.IsDriverQueueValid(local))
+            {
+                return false;
+            }
+
+            return SimLinkShadow.HasNoPendingWork(local) == 0;
+        }
 
         internal static int ReconcileBudget()
         {
@@ -10640,8 +11341,21 @@ namespace SimsOnlineServerHost
                     foreach (KeyValuePair<uint, List<ulong>> pair in sReplayDriverObjects)
                     {
                         string acquire;
-                        if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(localSim) || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
+                        if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(localSim) || sReplayStates.IsExited(pair.Key) /* not current on the server (Xe) */
+                    || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
                         {
+                            continue;
+                        }
+
+                        if (DriverMidRequest(pair.Key))
+                        {
+                            sReconcileResyncInFlight++; // the copy is mid-request: a rebuild would cut its transition
+                            continue;
+                        }
+
+                        if (DriverHandleLive(pair.Key))
+                        {
+                            sReconcileResyncLive++; // the copy's driver holds every line the stream sent: a rebuild only restarts it
                             continue;
                         }
 
@@ -10748,7 +11462,7 @@ namespace SimsOnlineServerHost
             LedgerLinesClass = txn.Owner == "resync" ? FrameLedger.ReconcileRepair : "rebuild.baseline";
             try
             {
-                ApplyReplayBatch(step.Lines);
+                ApplyStreamBatch(step.Lines);
             }
             finally
             {
@@ -10811,8 +11525,21 @@ namespace SimsOnlineServerHost
             foreach (KeyValuePair<uint, List<ulong>> pair in sReplayDriverObjects)
             {
                 string acquire;
-                if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(localSim) || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
+                if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(localSim) || sReplayStates.IsExited(pair.Key) /* not current on the server (Xe) */
+                    || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
                 {
+                    continue;
+                }
+
+                if (DriverMidRequest(pair.Key))
+                {
+                    sReconcileResyncInFlight++; // the copy is mid-request: a rebuild would cut its transition
+                    continue;
+                }
+
+                if (DriverHandleLive(pair.Key))
+                {
+                    sReconcileResyncLive++; // the copy's driver holds every line the stream sent: a rebuild only restarts it
                     continue;
                 }
 
@@ -10858,7 +11585,8 @@ namespace SimsOnlineServerHost
             foreach (KeyValuePair<uint, List<ulong>> pair in sReplayDriverObjects)
             {
                 string acquire;
-                if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(work.OldLocal) || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
+                if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(work.OldLocal) || sReplayStates.IsExited(pair.Key) /* not current on the server (Xe) */
+                    || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
                 {
                     continue;
                 }
@@ -10955,6 +11683,8 @@ namespace SimsOnlineServerHost
             }
 
             return sCopyReconcile.Report(RecoveryNowMs()) + "/resyncLines:" + sReconcileResyncLines.ToString(CultureInfo.InvariantCulture)
+                + "/resyncInFlight:" + sReconcileResyncInFlight.ToString(CultureInfo.InvariantCulture)
+                + "/resyncLive:" + sReconcileResyncLive.ToString(CultureInfo.InvariantCulture)
                 + "/unparentScene:" + sUnparentSceneAdds.ToString(CultureInfo.InvariantCulture) + ";rebuildShell=" + RebuildShellReport();
         }
 
@@ -11061,7 +11791,8 @@ namespace SimsOnlineServerHost
 
         internal static bool RebuildRetiredForModules(ulong localSim)
         {
-            return sRebuildOldLocal.Count > 0 && sRebuildOldLocal.ContainsKey(localSim);
+            return (sRebuildOldLocal.Count > 0 && sRebuildOldLocal.ContainsKey(localSim))
+                || (sCopyLeaving.Count > 0 && sCopyLeaving.Waiting(localSim));
         }
 
         // ---- Piece 5 part 2: the faulted-copy rebuild's executor ---------------------------------------------------
@@ -11196,6 +11927,7 @@ namespace SimsOnlineServerHost
 
         private static void RebuildTick()
         {
+            ReleaseWaitingRouteHolds();
             CopyRebuild rebuild = sCopyReconcile.Rebuild;
             long nowMs = RecoveryNowMs();
             rebuild.Gate = sRebuildOn.Value > 0f;
@@ -11203,6 +11935,7 @@ namespace SimsOnlineServerHost
             rebuild.Limits.Limit = (int)sRebuildLimit.Value;
             try
             {
+                SweepLeavingCopies();
                 SweepRebuildOld(rebuild);
                 if (sReconcileOn.Value <= 0f)
                 {
@@ -11589,7 +12322,7 @@ namespace SimsOnlineServerHost
             {
                 if (copy.CreatedSim != null)
                 {
-                    copy.CreatedSim.Destroy();
+                    DestroyCopy(copy.CreatedSim);
                 }
             }
             catch (Exception)
@@ -11647,7 +12380,8 @@ namespace SimsOnlineServerHost
             foreach (KeyValuePair<uint, List<ulong>> pair in sReplayDriverObjects)
             {
                 string acquire;
-                if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(work.OldLocal) || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
+                if (drivers >= ReconcileResyncDriversMax || !pair.Value.Contains(work.OldLocal) || sReplayStates.IsExited(pair.Key) /* not current on the server (Xe) */
+                    || !sReplayAcquireLines.TryGetValue(pair.Key, out acquire))
                 {
                     continue;
                 }
@@ -11731,6 +12465,58 @@ namespace SimsOnlineServerHost
                 sRebuildOldLocal.Remove(returned[i]);
                 rebuild.OldReturned(returned[i]);
                 DestroyOldInstance(returned[i]);
+            }
+        }
+
+        // Copies the server despawned while a walk run of theirs was out (CopyLeaving).
+        private static readonly CopyLeaving sCopyLeaving = new CopyLeaving();
+
+        // The one place this client destroys a Sim that stands for a server Sim. A Sim destroyed in the middle of its
+        // route leaves the route's task asleep for good, so a copy with a walk run still out is hidden where it stands
+        // (its record retired, its task untouched, as a rebuild's old instance) and destroyed by SweepLeavingCopies when
+        // the run has returned. True: destroyed now.
+        private static bool DestroyCopy(Sim copy)
+        {
+            ulong id = copy.ObjectId.Value;
+            sCopyRecovery.RetireOne(id);
+            if (sCopyLeaving.Leave(id, sCopyRecovery.RetiredRunsFor(id)))
+            {
+                copy.Destroy();
+                return true;
+            }
+
+            World.ObjectSetHiddenFlags(copy.ObjectId, uint.MaxValue);
+            return false;
+        }
+
+        // The server spawned the Sim again while its copy waited to be destroyed: the same copy is shown again.
+        private static void ShowCopyThatCameBack(Sim copy)
+        {
+            if (sCopyLeaving.Count > 0 && sCopyLeaving.CameBack(copy.ObjectId.Value))
+            {
+                World.ObjectSetHiddenFlags(copy.ObjectId, 0u);
+            }
+        }
+
+        private static void SweepLeavingCopies()
+        {
+            if (sCopyLeaving.Count == 0)
+            {
+                return;
+            }
+
+            List<ulong> waiting = sCopyLeaving.WaitingCopies();
+            for (int i = 0; i < waiting.Count; i++)
+            {
+                Sim copy = new ObjectGuid(waiting[i]).ObjectFromId<Sim>();
+                if (copy == null || copy.HasBeenDestroyed)
+                {
+                    sCopyLeaving.Gone(waiting[i]);
+                }
+                else if (sCopyLeaving.Returned(waiting[i], sCopyRecovery.RetiredRunsFor(waiting[i])))
+                {
+                    copy.Destroy(); // no walk run is left on it
+                }
             }
         }
 
@@ -11818,7 +12604,7 @@ namespace SimsOnlineServerHost
             }
 
             return "on:" + (sRebuildOn.Value > 0f ? "1" : "0") + "/why:" + why + "/overrides:" + sRebuildOverride.Count.ToString(c)
-                + "/oldHidden:" + sRebuildOldLocal.Count.ToString(c);
+                + "/oldHidden:" + sRebuildOldLocal.Count.ToString(c) + "/leaving:" + sCopyLeaving.Describe();
         }
         // This client's copy (local id) is walking on the server's path (the module's Walks): placements wait for the walk.
         internal static bool IsClientWalking(ulong localSim)
@@ -12764,7 +13550,7 @@ namespace SimsOnlineServerHost
         }
 
         // Moodlets (2026-10-14): a client's copies kept their save's buffs, so the HUD's moodlets (and mood) were the
-        // client's. Server, every prop poll, when a streamed Sim's set changes and every 10 s (with time left):
+        // client's. Server, every prop poll, when a streamed Sim's set changes and in a join's resend:
         //   Bf|sim|guid:origin:minutesLeft:uiMinutes,...   ("-" = none)
         // and the client gives its copy the same set and times. uiMinutes is what the HUD shows as the time left
         // (BuffInstance.UITimeoutCount) worked out for the buff's owner: a need moodlet (-1 timeout) takes it from the
@@ -12870,7 +13656,6 @@ namespace SimsOnlineServerHost
 
         private const int InventoryWatchCapacity = 96;
         private static readonly InventorySet.SnapshotCache sInventorySnapshots = new InventorySet.SnapshotCache(InventoryWatchCapacity);
-        private const int InventoryResendPerPass = 8;
         private static readonly Dictionary<ulong, InventoryWatch> sInventoryWatches = new Dictionary<ulong, InventoryWatch>();
         private static readonly List<ulong> sInventoryOrder = new List<ulong>();
         private static int sInventoryPass;
@@ -12889,7 +13674,7 @@ namespace SimsOnlineServerHost
         private static long sInventoryFindTicks;
         private static long sInventoryFindMaxTicks;
 
-        private static void PublishInventories(Dictionary<ulong, bool> targets, bool resend)
+        private static void PublishInventories(Dictionary<ulong, bool> targets, bool resend, bool scan)
         {
             if (Tunables.Get("stream.inventories", 1f) <= 0f)
             {
@@ -12899,7 +13684,7 @@ namespace SimsOnlineServerHost
             long started = DateTime.UtcNow.Ticks;
             try
             {
-                if (resend)
+                if (scan)
                 {
                     SpanEnter(FrameLedger.Scan);
                     try
@@ -12973,7 +13758,8 @@ namespace SimsOnlineServerHost
                 return;
             }
 
-            for (int i = 0; i < InventoryResendPerPass && i < sInventoryOrder.Count; i++)
+            // A join's resend sends every watched inventory: the joiner has none (a slice per pass relied on the 10 s resend).
+            for (int i = 0; i < sInventoryOrder.Count; i++)
             {
                 if (sInventoryResendAt >= sInventoryOrder.Count)
                 {
@@ -13336,7 +14122,6 @@ namespace SimsOnlineServerHost
         }
 
         private const int UseWatchCapacity = 64;
-        private const int UseResendPerPass = 8;
         private static readonly Dictionary<ulong, UseWatch> sUseWatches = new Dictionary<ulong, UseWatch>();
         private static readonly List<ulong> sUseOrder = new List<ulong>();
         private static int sUsePass;
@@ -13350,7 +14135,7 @@ namespace SimsOnlineServerHost
         private static long sUsePollMaxTicks;
         private static string sUseLast = "-"; // object type:users,parts of the last line sent
 
-        private static void PublishUses(Dictionary<ulong, bool> targets, bool resend)
+        private static void PublishUses(Dictionary<ulong, bool> targets, bool resend, bool scan)
         {
             if (Tunables.Get("stream.use", 1f) <= 0f)
             {
@@ -13380,7 +14165,7 @@ namespace SimsOnlineServerHost
                     }
                 }
 
-                if (resend)
+                if (scan)
                 {
                     SpanEnter(FrameLedger.Scan);
                     try
@@ -13414,7 +14199,8 @@ namespace SimsOnlineServerHost
                     ForgetUse(gone[i]);
                 }
 
-                for (int i = 0; resend && i < UseResendPerPass && i < sUseOrder.Count; i++)
+                // A join's resend sends every watched use (a slice per pass relied on the 10 s resend).
+                for (int i = 0; resend && i < sUseOrder.Count; i++)
                 {
                     if (sUseResendAt >= sUseOrder.Count)
                     {
@@ -13627,7 +14413,7 @@ namespace SimsOnlineServerHost
 
         // Relationships (2026-10-14): the HUD's relationship item reads the client's own: its bar (liking) and its line
         // ("Pablo thinks Jennifer is being flirty", the conversation's short-term context). Server, every prop poll, for
-        // each pair of streamed Sims with a relationship, on change and every 10 s:
+        // each pair of streamed Sims with a relationship, on change and in a join's resend:
         //   Rl|simA|simB|liking|stc|commodity|commodityValue|perceivedSim|ltr|bits|stateStartedTicks|highestLiking|lastGreetedTicks|lastTalkedTicks
         // (2026-10-22) added the long-term fields (RelationshipState.cs): the pie menu reads the long-term state,
         // which the engine derives from liking and the interaction bits, and when the pair last greeted and talked. The
@@ -14929,6 +15715,7 @@ namespace SimsOnlineServerHost
                 sReplayBorrowed.Clear();
                 sReplayAcquiredOn.Clear();
                 sReplayAcquireLines.Clear();
+                sReplayWalkersCopied.Clear();
                 sReplaySetup.Clear();
                 sReplayStates.Clear();
                 ClientBoundaryRoute.Receipts.Clear();
@@ -14940,6 +15727,7 @@ namespace SimsOnlineServerHost
                 sStreamAnimatedUtc.Clear();
                 sJoinResetUtc.Clear();
                 sRouteHeldLines.Clear();
+                sRouteReleaseGate.Clear();
                 sRouteReleasedLines.Clear();
                 sClientPlacements.Clear();
                 sPlacementSince.Clear();
@@ -14992,13 +15780,13 @@ namespace SimsOnlineServerHost
                     return true;
                 }
 
-                if (sSimAliases.Remove(id))
+                if (RemoveSimAlias(id))
                 {
                     PresentationSession.Current.Rebound(id);
                 }
 
                 sim.UnParent();
-                sim.Destroy();
+                DestroyCopy(sim);
                 sSaveSimsDropped++;
                 sObjectsDropped++;
                 return true;
@@ -15085,10 +15873,15 @@ namespace SimsOnlineServerHost
                 return;
             }
 
-            // Experiment C, client ring path: ring lines published before this command go first.
-            DrainClientRing();
-
             string[] batchLines = BridgeCodec.DecodeText(command.Parts[2]).Split('\n');
+            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", ApplyBridgeReplayBatch(batchLines)));
+        }
+
+        private static string ApplyBridgeReplayBatch(string[] batchLines)
+        {
+            // Ring lines published before the bridge frame go first on both replay transports.
+            DrainClientRing();
+            LineDelay.ObserveBridgeFrame(batchLines);
             if (SimLinkShadow.ClientEnabled)
             {
                 try
@@ -15101,7 +15894,38 @@ namespace SimsOnlineServerHost
                 }
             }
 
-            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", ApplyReplayBatch(batchLines)));
+            return ApplyReplayBatch(batchLines);
+        }
+
+        private static PendingBulkReplay sPendingBulkReplay;
+
+        private static void PumpBulkReplay()
+        {
+            PendingBulkReplay group = sPendingBulkReplay;
+            long startedAt = TaskClockMs;
+            string reply;
+            BeginServerApply();
+            try
+            {
+                // Each frame is an ordinary, indivisible SACS_REPLAY. Yield between
+                // frames so a history burst cannot occupy the entire simulator update.
+                do
+                {
+                    group.ApplyNext(ApplyBridgeReplayBatch);
+                    if (sPendingBulkReplay != group) return; // world load already aborted this request
+                }
+                while (!group.Complete && TaskClockMs - startedAt < 4);
+                if (!group.Complete) return;
+                reply = group.FirstFailure == null
+                    ? BridgeCodec.AutonomyProbe(group.CorrelationId, "ok", group.Report)
+                    : BridgeCodec.Error(group.CorrelationId, "SACS replay partially failed: " + group.FirstFailure);
+            }
+            finally
+            {
+                EndServerApply();
+            }
+            sPendingBulkReplay = null;
+            SendLine(reply);
         }
 
         // Server ring path (internal documentation): instead of answering the controller's SACS_RECORDER dump
@@ -15264,6 +16088,7 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            SacsRecorder.RingHeartbeat();
             DateTime now = DateTime.UtcNow;
             if (now >= sPushNextObserve)
             {
@@ -15328,6 +16153,14 @@ namespace SimsOnlineServerHost
         // batches. A failure turns the ring path off (the client controller notices the ring stop moving and falls back
         // to the bridge).
         private const int RingBatchesPerDrain = 64;
+        // The position mirror's pass: once per simulator update, not once per batch (UpdatePass.cs).
+        private static readonly UpdatePass sMirrorPass = new UpdatePass();
+        private static bool sInRingDrain;
+
+        internal static bool MirrorPassDue(int targets)
+        {
+            return sMirrorPass.Due(targets);
+        }
         private static readonly List<string> sRingTakenOnArrival = new List<string>();
         private static bool sRingTaskScheduled;
 
@@ -15358,12 +16191,15 @@ namespace SimsOnlineServerHost
             sRingStage = "drain";
             long drainBegan = TaskClockMs;
             SpanEnter("drain.arrive"); // the ring reads and the arrival work; the applies are their own classes
+            sMirrorPass.NextUpdate();
+            sInRingDrain = true;
             try
             {
                 DrainClientRing();
             }
             finally
             {
+                sInRingDrain = false;
                 SpanLeave();
                 LedgerEnd(EveryUpdateTask.ClientRing);
             }
@@ -15388,7 +16224,7 @@ namespace SimsOnlineServerHost
             try
             {
                 // Lines wait the line delay (LineDelay.cs) so a client shows everything the same time behind the server.
-                LineDelay.ApplyDue(new Converter<string[], string>(ApplyReplayBatch));
+                LineDelay.ApplyDue(new Converter<string[], string>(ApplyStreamBatch));
                 for (int reads = 0; reads < RingBatchesPerDrain; reads++)
                 {
                     string[] lines = SimLinkShadow.ReadInboundLines();
@@ -15406,7 +16242,7 @@ namespace SimsOnlineServerHost
 
                     if (lines != null)
                     {
-                        ApplyReplayBatch(lines);
+                        ApplyStreamBatch(lines);
                     }
                 }
             }
@@ -15441,8 +16277,28 @@ namespace SimsOnlineServerHost
         // line the playout released) counts as the line that released it.
         private static string ApplyReplayBatch(string[] batchLines)
         {
+            return ApplyReplayBatch(batchLines, true);
+        }
+
+        // A batch whose report nobody reads: the ring drain, the line delay, the transform playout and a baseline step
+        // discard it. The report reads dozens of whole sets (the apply ledger's gaps, the streamed set, every recorder's
+        // counts) into one long string. It was built on every ring batch, in the span drain.batch-end.handover (where
+        // suite 5's slow frames showed 54-166 ms), and left its garbage. Only the bridge replies (SACS_REPLAY, a bulk
+        // replay group) carry it.
+        private static string ApplyStreamBatch(string[] batchLines)
+        {
+            return ApplyReplayBatch(batchLines, false);
+        }
+
+        private static string ApplyReplayBatch(string[] batchLines, bool report)
+        {
             bool outer = sLedgerOn && sLedgerBatchDepth == 0;
             int depth = sSpanStack.Count;
+            if (sLedgerBatchDepth == 0 && !sInRingDrain)
+            {
+                sMirrorPass.NextUpdate(); // a batch over the bridge, outside an update's drain: its own update
+            }
+
             sLedgerBatchDepth++;
             if (outer)
             {
@@ -15455,7 +16311,7 @@ namespace SimsOnlineServerHost
 
             try
             {
-                return ApplyReplayBatchBody(batchLines);
+                return ApplyReplayBatchBody(batchLines, report);
             }
             finally
             {
@@ -15471,7 +16327,7 @@ namespace SimsOnlineServerHost
             }
         }
 
-        private static string ApplyReplayBatchBody(string[] batchLines)
+        private static string ApplyReplayBatchBody(string[] batchLines, bool report)
         {
             LineKindCounts.AddLines(sReplayReceivedByKind, batchLines); // as they arrive, before pending or held lines join
             ISacsProxy proxy = SacsRecorder.Current;
@@ -15577,7 +16433,7 @@ namespace SimsOnlineServerHost
                     // A position of a Sim riding in an object the playout buffer is moving waits for that object.
                     // Deferred, not applied: the playout buffer hands the line back to this drain when its carrier gets there,
                     // and it is counted then (piece 3; it used to count here and again at its apply).
-                    if (kind == "Pz" && TransformPlayout.Defer(line, f, new Converter<ulong, ObjectGuid>(ReplayObject), new Converter<string[], string>(ApplyReplayBatch)))
+                    if (kind == "Pz" && TransformPlayout.Defer(line, f, new Converter<ulong, ObjectGuid>(ReplayObject), new Converter<string[], string>(ApplyStreamBatch)))
                     {
                         NoteApplyResult(kind, f, ApplyResult.Deferred(ApplyWhy.Playout));
                         continue;
@@ -15685,7 +16541,7 @@ namespace SimsOnlineServerHost
                         continue;
                     }
 
-                    if (kind == "Ne" || kind == "Rt" || kind == "Vp" || kind == "Rs" || kind == "Rte" || kind == "Rx" || kind == "Rh" || kind == "Ru" || kind == "Rn" || kind == "Pz")
+                    if (kind == "Ne" || kind == "Rt" || kind == "Vp" || kind == "Rs" || kind == "Rte" || kind == "Rx" || kind == "Rh" || kind == "Ru" || kind == "Pz")
                     {
                         skipped++; RecordReplaySkip(6772, line); // walks and positions are the presentation module's (none loaded)
                         continue;
@@ -15813,6 +16669,7 @@ namespace SimsOnlineServerHost
                             if (kind == "Ob")
                             {
                                 TransformGuard.AfterLine(f, new Converter<ulong, ObjectGuid>(ReplayObject)); // a facing the game left invalid
+                                TransformPlayout.AfterDirectPlacement(f, new Converter<ulong, ObjectGuid>(ReplayObject)); // the object's track starts from it
                                 PresentationModules.Placed(f); // the module's position mirror follows the server's placement
                             }
                         }
@@ -15888,12 +16745,18 @@ namespace SimsOnlineServerHost
                             skipped++; RecordReplaySkip(kind == "Pl" ? 7103 : (kind == "Rl" ? 7107 : 7108), line);
                         }
 
+                        if (kind == "Pl")
+                        {
+                            NotePropLine(kind, f, done);
+                        }
+
                         continue;
                     }
 
                     if (kind == "T" || kind == "Tx" || kind == "B" || kind == "U" || kind == "H")
                     {
-                        if (ReplayProp(f, kind))
+                        bool done = ReplayProp(f, kind);
+                        if (done)
                         {
                             applied++;
                         }
@@ -15901,6 +16764,11 @@ namespace SimsOnlineServerHost
                         {
                             skipped++; RecordReplaySkip(6851, line);
                             sReplayPropsUnresolved++;
+                        }
+
+                        if (kind == "H")
+                        {
+                            NotePropLine(kind, f, done);
                         }
 
                         continue;
@@ -16011,7 +16879,18 @@ namespace SimsOnlineServerHost
                         int priority = int.Parse(f[7], c);
                         if (known)
                         {
-                            ReleaseReplayDriver(proxy, serverDriver, driver); // a resync of a driver this client already plays
+                            // A resync of a driver this client already plays. The same server driver on the same machine
+                            // keeps its seed line for the new mapping (ReplaySetupCache.SameDriver): an acquire that came
+                            // with the copy off carries none, and the server's resend may not reach it again.
+                            string previousAcquire;
+                            sReplayAcquireLines.TryGetValue(serverDriver, out previousAcquire);
+                            string keptSeeds = ReplaySetupCache.SameDriver(previousAcquire, line) ? sReplaySetup.Seeds(serverDriver) : null;
+                            ReleaseReplayDriver(proxy, serverDriver, driver);
+                            if (keptSeeds != null)
+                            {
+                                sReplaySetup.Keep(serverDriver, "AS", keptSeeds.Split('|'), keptSeeds);
+                                sReplaySeedsKept++;
+                            }
                         }
 
                         Sim hostSim = host.ObjectFromId<Sim>();
@@ -16260,6 +17139,26 @@ namespace SimsOnlineServerHost
                             sRepairEntries.NoteLine(driver, kind);
                             proxy.Interrupt(driver, uint.Parse(f[3], c));
                             break;
+                        case 'X' | ('e' << 16):
+                            {
+                                // seq|Xe|driver|state: the server's engine says its machine is finished (SacsRecorder
+                                // DriverFinished: by any state, no name list), with the last state it entered (0: none).
+                                // The copy's machine goes there too, unless it is there already, and the driver stops
+                                // counting as current (the resync and rebuild skip it).
+                                uint exitState = uint.Parse(f[3], c);
+                                uint exitActor;
+                                uint lastState = sReplayStates.Exit(serverDriver, out exitActor);
+                                sReplayExits++;
+                                SacsSeedCopy.NoteFinished(serverDriver);
+                                if (exitActor != 0u && exitState != 0u && lastState != exitState)
+                                {
+                                    sRepairEntries.NoteLine(driver, kind);
+                                    proxy.EnterState(driver, exitActor, exitState);
+                                    sReplayExitsEntered++;
+                                }
+                            }
+
+                            break;
                         case 'S' | ('e' << 16):
                             // seq|Se|driver|state: the server's machine entered a state (StateCatchUp, sacs.catchup on).
                             StateCatchUp.ServerEntered(serverDriver, uint.Parse(f[3], c), sReplayDrivers);
@@ -16277,9 +17176,14 @@ namespace SimsOnlineServerHost
                             break;
                         case 'A' | ('W' << 16):
                             // seq|AW|driver|spare|g:d:b:e|... ( option C, sacs.walker-copy): the server driver's walker
-                            // counters, borrowed driver or not (SimLink's, not the game's). Not kept for a re-resolve
+                            // counters (SimLink's, not the game's), for a copy that met the driver mid-life: acquired from
+                            // the join history or borrowed (WalkerCopyLine.TakesCopy). Not kept for a re-resolve
                             // (ReplaySetupCache leaves it out): SacsSeedCopy.Apply carries the old copy's counts instead.
-                            SacsWalkerCopy.Apply(serverDriver, driver, f);
+                            string walkerAcquire;
+                            sReplayAcquireLines.TryGetValue(serverDriver, out walkerAcquire);
+                            SacsWalkerCopy.Apply(serverDriver, driver, walkerAcquire, sReplayBorrowed.ContainsKey(serverDriver),
+                                sReplayWalkersCopied.ContainsKey(serverDriver), f);
+                            sReplayWalkersCopied[serverDriver] = true;
                             break;
                         case 'X':
                             sRepairEntries.NoteLine(driver, kind);
@@ -16320,6 +17224,7 @@ namespace SimsOnlineServerHost
             sReplayStage = "settle-placements";
             NextStep(ref stepBegan, ref stepStage, ref stepLine, ref stepPumpTicks, ref stepRingRuns, "settle-placements", "");
             SettlePlacements();
+            ApplyHeldPropLines();
             sReplayStage = "repair";
             NextStep(ref stepBegan, ref stepStage, ref stepLine, ref stepPumpTicks, ref stepRingRuns, "repair", "");
 
@@ -16350,12 +17255,17 @@ namespace SimsOnlineServerHost
             NextStep(ref stepBegan, ref stepStage, ref stepLine, ref stepPumpTicks, ref stepRingRuns, "", "");
             sReplayApplied += applied;
             sReplaySkipped += skipped;
+            if (!report)
+            {
+                return null; // ApplyStreamBatch: nobody reads it
+            }
+
             // End of managed replay application, NOT necessarily the visible
             // frame boundary. Available without a native sidecar at ~1 ms.
             long applyUtcTicks = DateTime.UtcNow.Ticks;
             return (
                 "applied=" + applied.ToString(c) + ";skipped=" + skipped.ToString(c) + ";drivers=" + sReplayDrivers.Count.ToString(c)
-                + ";pending=" + sReplayPending.Count.ToString(c) + ";requestFailures=" + DescribeCounts(sReplayResults) + ";acquireFailures=" + DescribeCounts(sReplayAcquireFailures) + ";borrowed=" + sReplayBorrowCount.ToString(c) + ";reresolved=" + sReplayReresolved.ToString(c) + "/setup:" + sReplaySetupResent.ToString(c) + ";" + SacsRecorder.Authority.Describe() + ";bridges=" + sReplayBridges.ToString(c) + "/parked:" + sReplayBridgesParked.ToString(c) + ";propsUnresolved=" + sReplayPropsUnresolved.ToString(c)
+                + ";pending=" + sReplayPending.Count.ToString(c) + ";requestFailures=" + DescribeCounts(sReplayResults) + ";acquireFailures=" + DescribeCounts(sReplayAcquireFailures) + ";borrowed=" + sReplayBorrowCount.ToString(c) + ";reresolved=" + sReplayReresolved.ToString(c) + "/setup:" + sReplaySetupResent.ToString(c) + "/seedsKept:" + sReplaySeedsKept.ToString(c) + ";" + SacsRecorder.Authority.Describe() + ";" + sParkedSimStates.Describe() + ";exits=" + sReplayExits.ToString(c) + "/entered:" + sReplayExitsEntered.ToString(c) + ";bridges=" + sReplayBridges.ToString(c) + "/parked:" + sReplayBridgesParked.ToString(c) + ";propsUnresolved=" + sReplayPropsUnresolved.ToString(c) + ";propsHeld=" + sHeldPropLines.Count.ToString(c) + "/" + sHeldPropLinesHeld.ToString(c) + "/applied:" + sHeldPropLinesApplied.ToString(c)
                 + ";objects=shared:" + sObjectsShared.ToString(c) + ",matched:" + sObjectsMatched.ToString(c) + ",items:" + sItemsMatched.ToString(c) + ",created:" + sObjectsCreated.ToString(c)
                 + ",failed:" + sObjectsFailed.ToString(c) + ",dropped:" + sObjectsDropped.ToString(c) + ",saveSims:" + sSaveSimsDropped.ToString(c) + "/" + sSaveSimsKept.ToString(c) + ";handFixes=" + sHandFixes.ToString(c) + ";snapshotMirror=skips:" + sStreamMirrorSkips.ToString(c) + ";extras=" + ExtrasReport() + ";vfx=" + VfxReport() + ";animation=" + AnimationReport() + ";world=installed:" + (WorldRecorder.Installed ? "1" : "0")
                 + ",lines:" + WorldRecorder.Lines.ToString(c) + ",client:" + BoundaryReplay.Report(BoundaryReplay.World)
@@ -16558,6 +17468,7 @@ namespace SimsOnlineServerHost
         // dispatch window above). Stock gameplay: hook=absent, no-op.
         private static Type sAuthorityHookType;
         private static bool sAuthorityHookResolved;
+        private static bool sAuthorityHookIsSwap; // the mod's own gate behind the insert-gate swap, not the fork's
         private static MethodInfo sAuthorityBegin;
         private static MethodInfo sAuthorityEnd;
 
@@ -16606,12 +17517,24 @@ namespace SimsOnlineServerHost
             if (!sAuthorityHookResolved)
             {
                 sAuthorityHookType = FindGameplayType("SimsOnline.Hooks.AuthorityHook");
+                if (sAuthorityHookType == null && MethodSwap.InsertGateOn)
+                {
+                    // No gameplay fork, and the insert-gate swap took: the mod's own copy of the gate stands in. Every
+                    // read below is by member name, so it finds what it finds on the fork's type.
+                    sAuthorityHookType = typeof(NoForkAuthorityHook);
+                    sAuthorityHookIsSwap = true;
+                }
+
                 if (sAuthorityHookType != null)
                 {
                     sAuthorityBegin = sAuthorityHookType.GetMethod("BeginServerApply");
                     sAuthorityEnd = sAuthorityHookType.GetMethod("EndServerApply");
                 }
-                sAuthorityHookResolved = true;
+
+                // Settled only once the startup swap was decided: the startup commands are dispatched (BeginServerApply)
+                // before MethodSwap.Install, and a "no gate" cached then hid the swap's gate for the whole game
+                // (no-fork suite 20261205-201927: insertSwap=on but hook=absent, the gate's mode never set, insertCalls 0).
+                sAuthorityHookResolved = sAuthorityHookType != null || MethodSwap.InstallRan;
             }
 
             return sAuthorityHookType;
@@ -16664,6 +17587,7 @@ namespace SimsOnlineServerHost
             }
 
             sAuthorityOwned = owned;
+            if (sCurrentRole == "client") DropOwnedSnapshotGuards();
             Type hook = AuthorityHook();
             if (hook == null)
             {
@@ -16674,7 +17598,8 @@ namespace SimsOnlineServerHost
             hook.GetMethod("SetOwnedSims").Invoke(null, new object[] { owned });
             hook.GetMethod("SetMode").Invoke(null, new object[] { mode });
             string state = (string)hook.GetMethod("Describe").Invoke(null, null);
-            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", "hook=present; " + state));
+            // hook=swap: the insert gate only (MethodSwap's insert-gate swap); the fork's other gates are not there.
+            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", (sAuthorityHookIsSwap ? "hook=swap; " : "hook=present; ") + state));
         }
 
         // W2 part B (internal documentation): mirror the visible state of Sims a client does
@@ -16773,12 +17698,67 @@ namespace SimsOnlineServerHost
             }
 
             Sim sim = FindSim(simId);
-            if (sim == null || sim.Motives == null)
+            if (sim == null)
+            {
+                // Not here yet: its state waits for its spawn (ParkedSimStates), in either order of state and spawn.
+                bool replaced = sParkedSimStates.Park(simId, command.Parts[2]);
+                SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", replaced ? "result=parked; replaced=1" : "result=parked"));
+                return;
+            }
+
+            if (sim.Motives == null)
             {
                 SendLine(BridgeCodec.Error(command.CorrelationId, "Sim not found: " + simId.ToString(CultureInfo.InvariantCulture)));
                 return;
             }
 
+            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok", ApplySimStateTo(sim, motives, guids, origins)));
+        }
+
+        // A parked state for this server Sim, applied now that its spawn landed (or the Sim was already here).
+        private static void ReleaseParkedSimState(ulong serverSim)
+        {
+            string entry = sParkedSimStates.Release(serverSim);
+            if (entry == null)
+            {
+                return;
+            }
+
+            try
+            {
+                ulong simId;
+                float[] motives;
+                ulong[] guids;
+                ulong[] origins;
+                Sim sim = FindSim(serverSim);
+                if (sim != null && sim.Motives != null && SimStateWire.TryParseEntry(entry, out simId, out motives, out guids, out origins))
+                {
+                    ApplySimStateTo(sim, motives, guids, origins);
+                }
+            }
+            catch (System.Exception)
+            {
+                SwallowedErrors.Note();
+            }
+        }
+
+        private static readonly ParkedSimStates sParkedSimStates = NewParkedSimStates();
+
+        private static ParkedSimStates NewParkedSimStates()
+        {
+            ParkedSimStates parked = new ParkedSimStates();
+            PresentationSession.Current.Register(parked);
+            return parked;
+        }
+
+        // The server Sim left the stream (Sl): a state parked for it is never applied.
+        internal static void SimLeftStream(ulong serverSim)
+        {
+            sParkedSimStates.Drop(serverSim);
+        }
+
+        private static string ApplySimStateTo(Sim sim, float[] motives, ulong[] guids, ulong[] origins)
+        {
             CommodityKind[] kinds = MirroredMotives();
             int set = 0;
             for (int k = 0; k < kinds.Length && k < motives.Length; k++)
@@ -16825,9 +17805,8 @@ namespace SimsOnlineServerHost
                 }
             }
 
-            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok",
-                "sim=" + simId.ToString(CultureInfo.InvariantCulture) + "; motivesSet=" + set.ToString(CultureInfo.InvariantCulture)
-                + "; buffsAdded=" + added.ToString(CultureInfo.InvariantCulture) + "; buffsRemoved=" + removed.ToString(CultureInfo.InvariantCulture)));
+            return "sim=" + sim.ObjectId.Value.ToString(CultureInfo.InvariantCulture) + "; motivesSet=" + set.ToString(CultureInfo.InvariantCulture)
+                + "; buffsAdded=" + added.ToString(CultureInfo.InvariantCulture) + "; buffsRemoved=" + removed.ToString(CultureInfo.InvariantCulture);
         }
 
         // The forked gameplay assembly keeps the stock identity (Sims3GameplaySystems), so a hook
@@ -16890,2212 +17869,6 @@ namespace SimsOnlineServerHost
             catch (Exception ex)
             {
                 return "!" + ex.GetType().Name;
-            }
-        }
-
-        // (DIAG_QUEUE): full interaction-queue dump with exit reasons. Read-only,
-        // accepted in any role. First customer: "why did this interaction die"
-        // becomes observable instead of inferred from a one-line InteractionFailed event.
-        private static void HandleDiagQueue(BridgeCommand command)
-        {
-            if (command.Parts.Length < 3)
-            {
-                throw new InvalidOperationException("DIAG_QUEUE requires a Sim object id.");
-            }
-
-            ulong simObjectId = ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture);
-            Sim sim = FindSim(simObjectId);
-            if (sim == null)
-            {
-                SendLine(BridgeCodec.DiagQueueReport(command.CorrelationId, "err", "sim=" + simObjectId.ToString(CultureInfo.InvariantCulture) + ";error=not-found"));
-                return;
-            }
-
-            StringBuilder report = new StringBuilder();
-            report.Append("sim=").Append(simObjectId.ToString(CultureInfo.InvariantCulture));
-            report.Append(";name=").Append(SafeDiag(delegate { return sim.FullName; }));
-            // Sim.mExitReason is the actor-level exit-reason flags ReactionInteractions and
-            // cancellations write into (the suspect channel).
-            report.Append(";simExitReason=").Append(ReadFieldAsString(sim, "mExitReason"));
-            // a SocializingPosture here with nothing running/transitioning is the
-            // orphaned-posture freeze signature (see RepairOrphanedSocializingPosture).
-            report.Append(";posture=").Append(SafeDiag(delegate { return sim.Posture == null ? "null" : sim.Posture.GetType().Name; }));
-
-            InteractionQueue queue = sim.InteractionQueue;
-            if (queue == null)
-            {
-                report.Append(";queue=null");
-            }
-            else
-            {
-                report.Append(";count=").Append(SafeDiag(delegate { return queue.Count.ToString(CultureInfo.InvariantCulture); }));
-
-                InteractionInstance running = null;
-                try
-                {
-                    running = queue.RunningInteraction;
-                }
-                catch (Exception)
-                {
-                    // DIAG_QUEUE: an unreadable running interaction reads as none.
-                }
-
-                InteractionInstance transition = null;
-                try
-                {
-                    transition = queue.TransitionInteraction;
-                }
-                catch (Exception)
-                {
-                    // DIAG_QUEUE: an unreadable transition reads as none.
-                }
-
-                if (transition != null)
-                {
-                    report.Append("\ntransition:");
-                    AppendInteractionDetail(report, transition, running);
-                }
-
-                int index = 0;
-                foreach (InteractionInstance instance in queue.InteractionList)
-                {
-                    if (index >= 32)
-                    {
-                        report.Append("\n[truncated at 32]");
-                        break;
-                    }
-
-                    report.Append("\n[").Append(index.ToString(CultureInfo.InvariantCulture)).Append("]");
-                    AppendInteractionDetail(report, instance, running);
-                    index++;
-                }
-
-                if (index == 0)
-                {
-                    report.Append("\n(queue empty)");
-                }
-            }
-
-            SendChunkedSnapshot(command.CorrelationId, BridgeCodec.DiagQueueReport(command.CorrelationId, "ok", report.ToString()));
-        }
-
-        private static void AppendInteractionDetail(StringBuilder report, InteractionInstance instance, InteractionInstance running)
-        {
-            if (instance == null)
-            {
-                report.Append(" null");
-                return;
-            }
-
-            report.Append(" type=").Append(SafeDiag(delegate { return instance.GetType().FullName; }));
-            report.Append(";def=").Append(SafeDiag(delegate { return instance.InteractionDefinition == null ? "-" : instance.InteractionDefinition.GetType().FullName; }));
-            report.Append(";id=").Append(SafeDiag(delegate { return instance.Id.ToString(); }));
-            report.Append(";priority=").Append(SafeDiag(delegate { InteractionPriority priority = instance.GetPriority(); return priority.Level.ToString() + "/" + Float(priority.Value); }));
-            report.Append(";state=").Append(ReadFieldAsString(instance, "mInteractionState"));
-            report.Append(";cancelled=").Append(SafeDiag(delegate { return instance.Cancelled.ToString(); }));
-            report.Append(";cancelReason=").Append(SafeDiag(delegate { return instance.CancelledReason.ToString(); }));
-            report.Append(";mustRun=").Append(SafeDiag(delegate { return instance.MustRun.ToString(); }));
-            report.Append(";autonomous=").Append(SafeDiag(delegate { return instance.Autonomous.ToString(); }));
-            report.Append(";target=").Append(SafeDiag(delegate { return instance.Target == null ? "-" : instance.Target.GetType().Name; }));
-            if (object.ReferenceEquals(instance, running))
-            {
-                report.Append(";RUNNING");
-            }
-        }
-
-        // (DIAG_RESOLVE): try every known Sim/object resolution path and report which
-        // succeed — settles the Bebe Hart class of "Sim not found" failures (off-lot Sims
-        // unresolvable via ObjectFromId). Read-only, any role.
-        private static void HandleDiagResolve(BridgeCommand command)
-        {
-            if (command.Parts.Length < 3)
-            {
-                throw new InvalidOperationException("DIAG_RESOLVE requires an object id.");
-            }
-
-            ulong objectId = ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture);
-            StringBuilder report = new StringBuilder();
-            report.Append("object=").Append(objectId.ToString(CultureInfo.InvariantCulture));
-
-            Sim lotManagerHit = null;
-            int actorsEnumerated = 0;
-            try
-            {
-                foreach (Sim candidate in LotManager.Actors)
-                {
-                    actorsEnumerated++;
-                    if (candidate != null && candidate.ObjectId.Value == objectId)
-                    {
-                        lotManagerHit = candidate;
-                    }
-                }
-
-                report.Append(";lotManagerActors=").Append(lotManagerHit != null ? "HIT" : "miss");
-                report.Append(";actorsEnumerated=").Append(actorsEnumerated.ToString(CultureInfo.InvariantCulture));
-            }
-            catch (Exception ex)
-            {
-                report.Append(";lotManagerActors=!").Append(ex.GetType().Name);
-            }
-
-            ObjectGuid guid = new ObjectGuid(objectId);
-            Sim proxySim = null;
-            try
-            {
-                proxySim = guid.ObjectFromId<Sim>();
-                report.Append(";objectFromIdSim=").Append(proxySim != null ? "HIT" : "miss");
-            }
-            catch (Exception ex)
-            {
-                report.Append(";objectFromIdSim=!").Append(ex.GetType().Name);
-            }
-
-            try
-            {
-                Sims3.Gameplay.Abstracts.GameObject proxyObject = guid.ObjectFromId<Sims3.Gameplay.Abstracts.GameObject>();
-                report.Append(";objectFromIdGameObject=").Append(proxyObject != null ? "HIT (" + proxyObject.GetType().Name + ")" : "miss");
-            }
-            catch (Exception ex)
-            {
-                report.Append(";objectFromIdGameObject=!").Append(ex.GetType().Name);
-            }
-
-            Sim resolved = lotManagerHit != null ? lotManagerHit : proxySim;
-            if (resolved != null)
-            {
-                report.Append(";name=").Append(SafeDiag(delegate { return resolved.FullName; }));
-                report.Append(";pos=").Append(SafeDiag(delegate { return Vector(resolved.Position); }));
-                report.Append(";onLot=").Append(SafeDiag(delegate { return (resolved.LotCurrent != null).ToString(); }));
-            }
-
-            SendLine(BridgeCodec.DiagResolveReport(command.CorrelationId, "ok", report.ToString()));
-        }
-
-        // (DIAG_WALK): bounded reflection field walk of a live object — the engine's
-        // own ScriptError.GetObjectFieldData proves recursive field reflection is supported by
-        // this runtime. FIELDS ONLY during recursion (property getters can run arbitrary code
-        // mid-simulation); explicit path segments may use a property getter because the
-        // operator asked for it by name. Depth/node bounded so the pump tick never stalls.
-        private static void HandleDiagWalk(BridgeCommand command)
-        {
-            if (command.Parts.Length < 5)
-            {
-                throw new InvalidOperationException("DIAG_WALK requires object id, hex path (empty ok), and depth.");
-            }
-
-            ulong objectId = ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture);
-            // "-" = walk from the root (REPL-friendly alias for an empty hex path).
-            string path = command.Parts[3] == "-" || command.Parts[3].Length == 0
-                ? ""
-                : BridgeCodec.DecodeText(command.Parts[3]);
-            int depth = int.Parse(command.Parts[4], CultureInfo.InvariantCulture);
-            if (depth < 1)
-            {
-                depth = 1;
-            }
-
-            if (depth > 6)
-            {
-                depth = 6;
-            }
-
-            int maxNodes = 400;
-            if (command.Parts.Length >= 6)
-            {
-                maxNodes = int.Parse(command.Parts[5], CultureInfo.InvariantCulture);
-                if (maxNodes < 1)
-                {
-                    maxNodes = 1;
-                }
-
-                if (maxNodes > 2000)
-                {
-                    maxNodes = 2000;
-                }
-            }
-
-            object root = FindSim(objectId);
-            if (root == null)
-            {
-                try
-                {
-                    root = new ObjectGuid(objectId).ObjectFromId<Sims3.Gameplay.Abstracts.GameObject>();
-                }
-                catch (Exception)
-                {
-                    // DIAG_WALK: an id that does not resolve is reported as not-resolvable below.
-                }
-            }
-
-            if (root == null)
-            {
-                SendLine(BridgeCodec.DiagWalkReport(command.CorrelationId, "err", "object=" + objectId.ToString(CultureInfo.InvariantCulture) + ";error=not-resolvable"));
-                return;
-            }
-
-            if (path.Length > 0)
-            {
-                string[] segments = path.Split('.');
-                for (int i = 0; i < segments.Length; i++)
-                {
-                    object next = GetMemberValue(root, segments[i]);
-                    if (next == null)
-                    {
-                        SendLine(BridgeCodec.DiagWalkReport(command.CorrelationId, "err", "error=path-null-or-missing;segment=" + segments[i]));
-                        return;
-                    }
-
-                    root = next;
-                }
-            }
-
-            StringBuilder report = new StringBuilder();
-            report.Append("root=").Append(root.GetType().FullName).Append(";path=").Append(path.Length > 0 ? path : "(root)");
-            int nodes = 0;
-            List<object> visited = new List<object>();
-            WalkFields(report, "", root, depth, ref nodes, maxNodes, visited);
-            if (nodes >= maxNodes)
-            {
-                report.Append("\n[truncated at ").Append(maxNodes.ToString(CultureInfo.InvariantCulture)).Append(" nodes]");
-            }
-
-            SendChunkedSnapshot(command.CorrelationId, BridgeCodec.DiagWalkReport(command.CorrelationId, "ok", report.ToString()));
-        }
-
-        // ---------------------------------------------------------------------------------
-        // (T5): scratch-probe hot-injection. Inbound blob reassembly + Assembly.Load.
-        // All of this runs on the simulator pump (ProcessCommandLine is driven by
-        // BridgeAlarmTick / OneShotFunctionTask on Simulator), so loaded probe code executes
-        // on the game thread with no Thread.Start. NO assembly unload in .NET 2 — every load
-        // is resident; uploaders MUST stamp a unique assembly name per upload.
-        // ---------------------------------------------------------------------------------
-        private static string sBlobId;
-        private static int sBlobCount;
-        private static int sBlobReceived;
-        private static StringBuilder sBlobHex;
-        private static byte[] sLastBlobBytes;
-        private static string sLastBlobId;
-        private static readonly RustPrivateNavigation.BlobStore sNavBlobs = new RustPrivateNavigation.BlobStore();
-
-        internal static void NavigationReply(string correlation, string body)
-        {
-            SendLine(BridgeCodec.AutonomyProbe(correlation, "ok", body));
-        }
-
-        // part 2: DIAG_RERUN caches the LAST resolved probe Run() so it can be re-invoked
-        // without a fresh Assembly.Load + GetType + GetMethod. The cheap inner step of the
-        // observe -> mutate -> re-observe loop; set by LoadAndRun, consumed by HandleDiagRerun.
-        private static System.Reflection.MethodInfo sLastRunMethod;
-
-        // cached reflection for internal TS3 methods used by travel-merge.
-        private static System.Reflection.MethodInfo sHouseholdMergeTravelDataMethod;
-        private static System.Reflection.MethodInfo sBinImportSimMethod;
-        private static string sLastRunTypeName;
-        private static string sLastRunLabel;
-        private static string sLastRunAsmName;
-
-        // T5a: one wire command -> one handler. The dispatch table maps command.Name to
-        // a BridgeHandler; it is the seam the hot-reload design ( part 2) swaps to replace
-        // the hot-swappable handler set live. Lazily built in ProcessCommandLine (retryable, not
-        // readonly/Lazy) so a future null after a swap rebuilds rather than fossilizing.
-        private delegate void BridgeHandler(BridgeCommand command);
-        private static Dictionary<string, BridgeHandler> sDispatch;
-
-        // Phase 2a inbound: controller writes payload into a ctl bulk slot, then sends
-        // BULK_REF|corr|probe-upload|slot|totalLength|crc|hexBlobId on the control ring.
-        // Falls back to DIAG_BLOB chunk upload when v11 bulk is unavailable.
-        private static void HandleBulkRef(BridgeCommand command)
-        {
-            if (command.Parts.Length < 6)
-            {
-                SendLine(BridgeCodec.Error(command.CorrelationId, "BULK_REF needs kind|slot|totalLength|crc"));
-                return;
-            }
-
-            string kind = command.Parts[2];
-            if (kind != "probe-upload")
-            {
-                SendLine(BridgeCodec.Error(command.CorrelationId, "unsupported BULK_REF kind: " + kind));
-                return;
-            }
-
-            int slotIndex;
-            int totalLength;
-            uint crc32;
-            try
-            {
-                slotIndex = int.Parse(command.Parts[3], CultureInfo.InvariantCulture);
-                totalLength = int.Parse(command.Parts[4], CultureInfo.InvariantCulture);
-                crc32 = uint.Parse(command.Parts[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-            }
-            catch
-            {
-                SendLine(BridgeCodec.Error(command.CorrelationId, "BULK_REF parse failed"));
-                return;
-            }
-
-            string blobId = command.CorrelationId;
-            if (command.Parts.Length >= 7 && command.Parts[6] != null && command.Parts[6].Length > 0)
-            {
-                try
-                {
-                    blobId = BridgeCodec.DecodeText(command.Parts[6]);
-                }
-                catch
-                {
-                    SendLine(BridgeCodec.Error(command.CorrelationId, "BULK_REF blobId decode failed"));
-                    return;
-                }
-            }
-
-            byte[] payload;
-            if (!BridgeBulkBuffer.TryConsumeCtlBulk(slotIndex, totalLength, crc32, out payload) || payload == null)
-            {
-                SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "err", "ctl bulk read failed slot=" + slotIndex.ToString(CultureInfo.InvariantCulture)));
-                return;
-            }
-
-            sLastBlobBytes = payload;
-            sLastBlobId = blobId;
-            long checksum = 0;
-            for (int i = 0; i < payload.Length; i++)
-            {
-                checksum = (checksum + payload[i]) & 0xFFFFFFFF;
-            }
-
-            string report = "blobId=" + blobId + ";bytes=" + payload.Length.ToString(CultureInfo.InvariantCulture)
-                + ";checksum=" + checksum.ToString(CultureInfo.InvariantCulture) + ";state=complete;transport=bulk";
-            SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "ok", report));
-        }
-
-        // DIAG_BLOB|corrId|blobId|index|count|hexPayload — inbound chunk reassembly (net-new;
-        // outbound SNAPSHOT_CHUNK existed, inbound did not). Each chunk is an independent
-        // command with its own corrId and its own reply, so the controller's single-reader
-        // correlation is satisfied per frame.
-        private static void HandleDiagBlob(BridgeCommand command)
-        {
-            if (command.Parts.Length < 6)
-            {
-                SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "err", "DIAG_BLOB needs blobId|index|count|hexPayload"));
-                return;
-            }
-
-            string blobId = command.Parts[2];
-            if (blobId.StartsWith("nav-", StringComparison.Ordinal))
-            {
-                int navIndex, navCount;
-                byte[] complete;
-                bool accepted = int.TryParse(command.Parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out navIndex)
-                    && int.TryParse(command.Parts[4], NumberStyles.None, CultureInfo.InvariantCulture, out navCount)
-                    && sNavBlobs.Add(blobId, navIndex, navCount, command.Parts[5], out complete);
-                // Never touch sBlob* or sLastBlob*: a probe upload may be in flight concurrently.
-                SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, accepted ? "ok" : "err",
-                    accepted ? "navigation chunk accepted" : "navigation chunk refused"));
-                return;
-            }
-            int index = int.Parse(command.Parts[3], CultureInfo.InvariantCulture);
-            int count = int.Parse(command.Parts[4], CultureInfo.InvariantCulture);
-            string hexPayload = command.Parts[5];
-
-            if (index == 0)
-            {
-                sBlobId = blobId;
-                sBlobCount = count;
-                sBlobReceived = 0;
-                sBlobHex = new StringBuilder();
-            }
-            else if (sBlobHex == null || sBlobId != blobId)
-            {
-                SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "err", "no upload in progress for blobId=" + blobId + " (send index 0 first)"));
-                return;
-            }
-            else if (index != sBlobReceived)
-            {
-                SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "err", "out-of-order chunk: got index=" + index.ToString(CultureInfo.InvariantCulture) + " expected " + sBlobReceived.ToString(CultureInfo.InvariantCulture)));
-                return;
-            }
-
-            sBlobHex.Append(hexPayload);
-            sBlobReceived++;
-
-            if (sBlobReceived >= sBlobCount)
-            {
-                try
-                {
-                    sLastBlobBytes = BridgeCodec.DecodeHexBytes(sBlobHex.ToString());
-                    sLastBlobId = blobId;
-                    long checksum = 0;
-                    for (int i = 0; i < sLastBlobBytes.Length; i++)
-                    {
-                        checksum = (checksum + sLastBlobBytes[i]) & 0xFFFFFFFF;
-                    }
-                    string report = "blobId=" + blobId + ";chunks=" + sBlobCount.ToString(CultureInfo.InvariantCulture)
-                        + ";bytes=" + sLastBlobBytes.Length.ToString(CultureInfo.InvariantCulture)
-                        + ";checksum=" + checksum.ToString(CultureInfo.InvariantCulture) + ";state=complete";
-                    sBlobHex = null;
-                    SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "ok", report));
-                }
-                catch (Exception ex)
-                {
-                    sBlobHex = null;
-                    SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "err", "decode failed: " + ex.GetType().Name + ": " + ex.Message));
-                }
-            }
-            else
-            {
-                SendLine(BridgeCodec.DiagBlobReport(command.CorrelationId, "ok", "blobId=" + blobId + ";received=" + sBlobReceived.ToString(CultureInfo.InvariantCulture) + "/" + sBlobCount.ToString(CultureInfo.InvariantCulture) + ";state=partial"));
-            }
-        }
-
-        // DIAG_LOADTEST|corrId — phase-1 gate: Assembly.Load(byte[]) the embedded test
-        // assembly and invoke its public static string Run(). Green here = the mono boundary
-        // is open and phase-2 (uploaded probes) is worth building. Self-contained: needs no
-        // prior DIAG_BLOB upload, so it can run the instant the mod boots.
-        private static void HandleDiagLoadTest(BridgeCommand command)
-        {
-            byte[] bytes;
-            try
-            {
-                bytes = BridgeCodec.DecodeHexBytes(EmbeddedLoadTestAssembly.Hex);
-            }
-            catch (Exception ex)
-            {
-                SendLine(BridgeCodec.DiagLoadTestReport(command.CorrelationId, "err", "embedded hex decode failed: " + ex.GetType().Name + ": " + ex.Message));
-                return;
-            }
-
-            string report = LoadAndRun(bytes, "SimsOnline.HotProbe.EmbeddedLoadTest", "embedded");
-            string kind = report.StartsWith("!") ? "err" : "ok";
-            SendLine(BridgeCodec.DiagLoadTestReport(command.CorrelationId, kind, report));
-        }
-
-        // DIAG_RUN|corrId|typeName — phase-2: load the last uploaded blob and invoke
-        // typeName.Run() (public static string). The probe convention is intentionally a bare
-        // static method, not a shared interface, so probe .cs files need zero extra references.
-        private static void HandleDiagRun(BridgeCommand command)
-        {
-            if (command.Parts.Length < 3)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "DIAG_RUN needs a type name"));
-                return;
-            }
-
-            string typeName = BridgeCodec.DecodeText(command.Parts[2]);
-            if (sLastBlobBytes == null)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "no blob uploaded (DIAG_BLOB first)"));
-                return;
-            }
-
-            string report = LoadAndRun(sLastBlobBytes, typeName, sLastBlobId == null ? "uploaded" : sLastBlobId);
-            string kind = report.StartsWith("!") ? "err" : "ok";
-            SendChunkedSnapshot(command.CorrelationId, BridgeCodec.DiagRunReport(command.CorrelationId, kind, report));
-        }
-
-        // DIAG_RERUN|corrId — part 2: re-invoke the LAST resolved probe Run() with no
-        // re-Assembly.Load / GetType / GetMethod. The cheap inner step of the observe -> mutate ->
-        // re-observe loop (mutate live state via APPLY_*, then re-read with a single DIAG_RERUN).
-        // Errors if no probe has been loaded this session (DIAG_RUN must come first).
-        private static void HandleDiagRerun(BridgeCommand command)
-        {
-            if (sLastRunMethod == null)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "no probe loaded yet (DIAG_RUN first)"));
-                return;
-            }
-
-            string report = InvokeRun(sLastRunMethod, sLastRunLabel, sLastRunAsmName, sLastRunTypeName);
-            string kind = report.StartsWith("!") ? "err" : "ok";
-            SendChunkedSnapshot(command.CorrelationId, BridgeCodec.DiagRunReport(command.CorrelationId, kind, report));
-        }
-
-        // DIAG_HANDLERTEST|corrId — / T5b FEASIBILITY SPIKE. Loads the last uploaded blob
-        // (a SpikeHandlerSet built with engine-only refs, no shell reference) and invokes
-        // RunCtx(object), passing a System.Converter<object[],object> wrapping HandlerBridge.Service.
-        // Proves the single load-bearing unknown for the whole shell/handler split: does an
-        // mscorlib-generic carrier survive Assembly.Load(byte[]) in TS3 mono and cast cleanly inside
-        // the separately-loaded handler, with engine types (Sim) round-tripping back boxed.
-        // GREEN: "cast=ok;invoke=ok;role=server;findSim=Sim:<name>". RED (cast=FAILED / !RunCtx threw)
-        // => carrier does not unify; fall back to a boxed System.Delegate + DynamicInvoke (same
-        // no-shared-types family). Reuses the proven DIAG_BLOB upload path (sLastBlobBytes).
-        private static void HandleDiagHandlerTest(BridgeCommand command)
-        {
-            if (sLastBlobBytes == null)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "no blob uploaded (DIAG_BLOB the SpikeHandlerSet first)"));
-                return;
-            }
-
-            System.Reflection.Assembly assembly;
-            try
-            {
-                assembly = System.Reflection.Assembly.Load(sLastBlobBytes);
-            }
-            catch (Exception ex)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "!Assembly.Load threw: " + ex.GetType().FullName + ": " + ex.Message));
-                return;
-            }
-
-            Type type = assembly.GetType("SimsOnline.Handlers.SpikeHandlerSet");
-            if (type == null)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "!type not found: SimsOnline.Handlers.SpikeHandlerSet [asm=" + assembly.FullName + "]"));
-                return;
-            }
-
-            System.Reflection.MethodInfo runCtx = type.GetMethod(
-                "RunCtx",
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-            if (runCtx == null)
-            {
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "!no public static RunCtx(object) on SpikeHandlerSet"));
-                return;
-            }
-
-            // The carrier: an mscorlib generic delegate over the shell-side service switch. Boxed to
-            // object through Invoke; the handler casts it back to Converter<object[],object>.
-            System.Converter<object[], object> svc = new System.Converter<object[], object>(HandlerBridge.Service);
-
-            object result;
-            try
-            {
-                result = runCtx.Invoke(null, new object[] { svc });
-            }
-            catch (Exception ex)
-            {
-                Exception inner = ex.InnerException != null ? ex.InnerException : ex;
-                SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "err", "!RunCtx threw: " + inner.GetType().FullName + ": " + inner.Message));
-                return;
-            }
-
-            string report = result == null ? "null" : result.ToString();
-            string kind = report.StartsWith("!") || report.IndexOf("FAILED") >= 0 ? "err" : "ok";
-            SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, kind, "asm=" + assembly.FullName + ";runCtx=" + report));
-        }
-
-        // / T5b: the cross-boundary service. Realizes "IBridgeContext" as a verb switch
-        // reached through a System.Converter<object[],object> carrier rather than a shared interface
-        // (interfaces are the unproven cross-assembly-identity trap). Only mscorlib + engine types
-        // cross the boundary; BridgeCommand (shell-internal) never does. Phase B-1 surface; T5c ports
-        // the full ~30-verb set. HAZARD: stringly-typed — always pass (ulong)id never bare int.
-        // T5c: canonical verb names for the carrier. Shell-side only — the handler can't
-        // reference this (no shared types across Assembly.Load), so it passes string literals; these
-        // constants make the switch self-documenting and are the contract HandlerSet must match. A
-        // handler-side typo falls through to the `default` case below with a clear "unknown verb".
-        internal static class HandlerVerbs
-        {
-            public const string GetRole = "GetRole";
-            public const string GetSpeed = "GetSpeed";
-            public const string FindSim = "FindSim";
-            public const string FindHousehold = "FindHousehold";
-            public const string EncodeText = "EncodeText";
-            public const string DecodeText = "DecodeText";
-            public const string EnqueuePendingPositionApply = "EnqueuePendingPositionApply";
-            public const string RepairOrphanedSocializingPosture = "RepairOrphanedSocializingPosture";
-            public const string RouteHeld = "RouteHeld";
-            public const string WriteMotive = "WriteMotive";
-            public const string SendOk = "SendOk";
-            public const string SendError = "SendError";
-            public const string SendReply = "SendReply";
-        }
-
-        internal static class HandlerBridge
-        {
-            // T5c: typed + arity-checked arg extraction. The carrier is stringly-typed, so without
-            // this a wrong arg count is an IndexOutOfRange and a wrong type an opaque InvalidCast.
-            // Arg<T> turns both into a precise message naming the verb, arg index, expected vs actual
-            // type — the failure surfaces through ProcessCommandLine's outer try/catch as a clean
-            // error reply instead of a mystery. (C#2 generics: `is T` / `(T)v` unbox boxed value
-            // types fine on .NET 2.)
-            private static T Arg<T>(object[] a, string verb, int i)
-            {
-                if (i >= a.Length)
-                {
-                    throw new ArgumentException("service verb '" + verb + "' missing arg at index " + i.ToString(CultureInfo.InvariantCulture) +
-                        " (call had " + a.Length.ToString(CultureInfo.InvariantCulture) + " element(s) incl. verb)");
-                }
-                object v = a[i];
-                if (!(v is T))
-                {
-                    throw new ArgumentException("service verb '" + verb + "' arg " + i.ToString(CultureInfo.InvariantCulture) +
-                        " expected " + typeof(T).Name + ", got " + (v == null ? "null" : v.GetType().Name));
-                }
-                return (T)v;
-            }
-
-            private delegate object VerbHandler(object[] a, string verb);
-
-            // Explicit table instead of `switch (verb)` so .NET 2 csc never emits a
-            // <PrivateImplementationDetails> Dictionary<string, int> static field inside TS3 Mono.
-            private static readonly Dictionary<string, VerbHandler> sVerbs = BuildVerbs();
-
-            private static Dictionary<string, VerbHandler> BuildVerbs()
-            {
-                Dictionary<string, VerbHandler> map = new Dictionary<string, VerbHandler>();
-                // authority / state (read-only to handler)
-                map.Add(HandlerVerbs.GetRole, delegate(object[] a, string verb) { return sCurrentRole; });
-                map.Add(HandlerVerbs.GetSpeed, delegate(object[] a, string verb) { return sCurrentSpeed; });
-                // resolution (engine types — shared by ref DLL, castable handler-side)
-                map.Add(HandlerVerbs.FindSim, delegate(object[] a, string verb) { return FindSim(Arg<ulong>(a, verb, 1)); });
-                map.Add(HandlerVerbs.FindHousehold, delegate(object[] a, string verb) { return FindHousehold(Arg<ulong>(a, verb, 1)); });
-                // codec free-text (hex wire encoding stays shell-side; BridgeCodec is internal)
-                map.Add(HandlerVerbs.EncodeText, delegate(object[] a, string verb) { return BridgeCodec.EncodeText(Arg<string>(a, verb, 1)); });
-                map.Add(HandlerVerbs.DecodeText, delegate(object[] a, string verb) { return BridgeCodec.DecodeText(Arg<string>(a, verb, 1)); });
-                // deferred state write (handler can't reach the shell's pending-apply queue)
-                map.Add(HandlerVerbs.EnqueuePendingPositionApply, delegate(object[] a, string verb)
-                {
-                    EnqueuePendingPositionApply(Arg<ulong>(a, verb, 1), Arg<Vector3>(a, verb, 2));
-                    return null;
-                });
-                map.Add(HandlerVerbs.RepairOrphanedSocializingPosture, delegate(object[] a, string verb) { return RepairOrphanedSocializingPosture(Arg<Sim>(a, verb, 1)); });
-                // a client route walks this Sim; the position mirror leaves it alone
-                map.Add(HandlerVerbs.RouteHeld, delegate(object[] a, string verb) { return IsRouteHeld(Arg<ulong>(a, verb, 1), Arg<Vector3>(a, verb, 2)); });
-                map.Add(HandlerVerbs.WriteMotive, delegate(object[] a, string verb)
-                {
-                    MotiveStateMirror.Write(Arg<Motive>(a, verb, 1), Arg<float>(a, verb, 2));
-                    return null;
-                });
-                // replies: built shell-side so the handler never names BridgeCodec (internal)
-                map.Add(HandlerVerbs.SendOk, delegate(object[] a, string verb)
-                {
-                    SendLine(BridgeCodec.Ok(Arg<string>(a, verb, 1)));
-                    return null;
-                });
-                map.Add(HandlerVerbs.SendError, delegate(object[] a, string verb)
-                {
-                    SendLine(BridgeCodec.Error(Arg<string>(a, verb, 1), Arg<string>(a, verb, 2)));
-                    return null;
-                });
-                map.Add(HandlerVerbs.SendReply, delegate(object[] a, string verb)
-                {
-                    SendHandlerReply(Arg<string>(a, verb, 1), Arg<string>(a, verb, 2), Arg<string>(a, verb, 3), Arg<string>(a, verb, 4));
-                    return null;
-                });
-                return map;
-            }
-
-            public static object Service(object[] a)
-            {
-                if (a == null || a.Length < 1 || !(a[0] is string))
-                {
-                    throw new ArgumentException("service call requires a string verb as arg 0");
-                }
-                string verb = (string)a[0];
-                VerbHandler handler;
-                if (sVerbs.TryGetValue(verb, out handler))
-                {
-                    return handler(a, verb);
-                }
-                throw new NotSupportedException("unknown service verb: " + verb);
-            }
-        }
-
-        private delegate string ProbeReplyEncoder(string corrId, string kind, string report);
-
-        private static readonly Dictionary<string, ProbeReplyEncoder> sHandlerReplyEncoders = BuildHandlerReplyEncoders();
-
-        private static Dictionary<string, ProbeReplyEncoder> BuildHandlerReplyEncoders()
-        {
-            Dictionary<string, ProbeReplyEncoder> map = new Dictionary<string, ProbeReplyEncoder>();
-            map.Add("SimStatusProbe", BridgeCodec.SimStatusProbe);
-            map.Add("SimMotiveProbe", BridgeCodec.SimMotiveProbe);
-            map.Add("SimInteractionQueueProbe", BridgeCodec.SimInteractionQueueProbe);
-            map.Add("HouseholdCashProbe", BridgeCodec.HouseholdCashProbe);
-            map.Add("SimSkillProbe", BridgeCodec.SimSkillProbe);
-            map.Add("SimAutonomyProbe", BridgeCodec.SimAutonomyProbe);
-            return map;
-        }
-
-        // T5b: kind-switched reply builder so the handler never names BridgeCodec (shell-internal).
-        // probeKind selects the wire report shape; corrId/kind/report are the usual triplet.
-        private static void SendHandlerReply(string probeKind, string corrId, string kind, string report)
-        {
-            ProbeReplyEncoder encoder;
-            if (probeKind != null && sHandlerReplyEncoders.TryGetValue(probeKind, out encoder))
-            {
-                SendLine(encoder(corrId, kind, report));
-                return;
-            }
-            SendLine(BridgeCodec.Error(corrId, "unknown reply kind: " + probeKind));
-        }
-
-        // T5b: the loaded swappable handler set. Resolved by reflection (by NAME — no shared type):
-        // HandlerSet.Names() -> string[]; HandlerSet.Dispatch(name, parts, ctx) -> string. Loaded
-        // LAZILY on first hot-command use (NOT at boot) so Assembly.Load + any diagnostic frames
-        // never run during the CONNECT/HELLO/SESSION_READY handshake.
-        private static System.Reflection.MethodInfo sHandlerDispatch;
-        private static System.Converter<object[], object> sHandlerSvc;
-        private static bool sHandlerLoadAttempted;
-        private static string sHandlerLoadError;
-        // T5d: how many handler assemblies have been loaded this session (1 = embedded cold-boot,
-        // +1 per RELOAD_HANDLERS). .NET 2 has NO unload, so every reload stays resident; warn past a
-        // soft threshold so a long hot-reload session knows to restart TS3 before it bloats.
-        private static int sHandlerResidentCount;
-        private const int kHandlerResidentWarnAt = 20;
-
-        // Core load: Assembly.Load(bytes) -> find the entry type -> resolve Dispatch -> on success,
-        // SWAP the cached dispatch + carrier and register any NEW swappable names the set declares.
-        // Shared by the lazy embedded cold-boot load (EnsureHandlerLoaded) and the live RELOAD_HANDLERS
-        // path. Runs on the pump (single-threaded); command processing is synchronous within
-        // BridgeAlarmTick, so reassigning sHandlerDispatch here is atomic w.r.t. dispatch — no other
-        // command can be mid-Invoke. Returns true on success; on failure leaves the prior handler (if
-        // any) intact and sets `error`. entryTypeName lets a reloaded build override the type name.
-        private static bool LoadHandlerAssembly(byte[] bytes, string entryTypeName, out string error)
-        {
-            error = null;
-            try
-            {
-                System.Reflection.Assembly asm = System.Reflection.Assembly.Load(bytes);
-                Type type = asm.GetType(entryTypeName);
-                if (type == null)
-                {
-                    error = "type not found " + entryTypeName;
-                    return false;
-                }
-
-                System.Reflection.MethodInfo dispatchM = type.GetMethod(
-                    "Dispatch", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-                if (dispatchM == null)
-                {
-                    error = "Dispatch() not found on " + entryTypeName;
-                    return false;
-                }
-
-                // Resolve Names() too (optional) so a reload can ADD swappable commands. A name that
-                // collides with a shell-permanent command is skipped (never shadow the shell).
-                System.Reflection.MethodInfo namesM = type.GetMethod(
-                    "Names", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-
-                // Swap is the last step, after every resolve succeeded — a half-loaded set never
-                // becomes live. sHandlerSvc points at the shell's own Service, so it is build-stable;
-                // reassign anyway for clarity.
-                sHandlerSvc = new System.Converter<object[], object>(HandlerBridge.Service);
-                sHandlerDispatch = dispatchM;
-                sHandlerResidentCount++;
-
-                if (namesM != null && sDispatch != null)
-                {
-                    string[] names = (string[])namesM.Invoke(null, null);
-                    if (names != null)
-                    {
-                        for (int i = 0; i < names.Length; i++)
-                        {
-                            string name = names[i];
-                            if (name == null || name.Length == 0)
-                            {
-                                continue;
-                            }
-                            BridgeHandler existing;
-                            if (sDispatch.TryGetValue(name, out existing) && existing != DispatchToHandler)
-                            {
-                                continue;   // shell-permanent command — never let a handler shadow it
-                            }
-                            sDispatch[name] = DispatchToHandler;
-                        }
-                    }
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = ex.GetType().Name + ": " + ex.Message;
-                return false;
-            }
-        }
-
-        // Lazy-load the embedded handler assembly on the pump, on FIRST hot-command use. Attempted at
-        // most once (sHandlerLoadAttempted); a failure is recorded in sHandlerLoadError and reported
-        // against the triggering command's corrId — never as an unsolicited frame. Returns true when
-        // the handler dispatch is ready. NO sends on the success path (the handler sends its own
-        // reply); this keeps the handshake stream clean.
-        private static bool EnsureHandlerLoaded()
-        {
-            if (sHandlerDispatch != null)
-            {
-                return true;
-            }
-            if (sHandlerLoadAttempted)
-            {
-                return false;   // already failed once; sHandlerLoadError holds the reason
-            }
-            sHandlerLoadAttempted = true;
-
-            byte[] bytes;
-            try
-            {
-                bytes = BridgeCodec.DecodeHexBytes(EmbeddedHandlerAssembly.Hex);
-            }
-            catch (Exception ex)
-            {
-                sHandlerLoadError = "embedded hex decode failed: " + ex.GetType().Name + ": " + ex.Message;
-                return false;
-            }
-
-            string error;
-            if (!LoadHandlerAssembly(bytes, EmbeddedHandlerAssembly.EntryTypeName, out error))
-            {
-                sHandlerLoadError = error;
-                return false;
-            }
-            return true;
-        }
-
-        // Shell-side BridgeHandler for every swappable command (registered by name in BuildDispatch).
-        // Lazy-loads the handler assembly on first use, then forwards the command into it via the
-        // reflection-resolved Dispatch + the Converter carrier. All errors carry the command's corrId.
-        private static void DispatchToHandler(BridgeCommand command)
-        {
-            if (!EnsureHandlerLoaded())
-            {
-                SendLine(BridgeCodec.Error(command.CorrelationId, "handler-load-failed: " + (sHandlerLoadError != null ? sHandlerLoadError : "unknown")));
-                return;
-            }
-
-            try
-            {
-                sHandlerDispatch.Invoke(null, new object[] { command.Name, command.Parts, sHandlerSvc });
-                // The handler sent its own wire reply via the SendReply verb. The returned dispatch
-                // breadcrumb ("ok"/"err:...") is informational only; the err reply already went out.
-            }
-            catch (Exception ex)
-            {
-                Exception inner = ex.InnerException != null ? ex.InnerException : ex;
-                SendLine(BridgeCodec.Error(command.CorrelationId, "handler threw: " + inner.GetType().FullName + ": " + inner.Message));
-            }
-        }
-
-        // RELOAD_HANDLERS|corrId[|hexEntryTypeName] — / T5d, the live hot-swap payoff. Loads
-        // the LAST DIAG_BLOB-uploaded bytes as a NEW handler assembly and atomically swaps the cached
-        // dispatch, so editing a Handlers/*.cs and reloading changes live behavior with NO TS3 restart.
-        // Runs on the pump (synchronous, single-threaded) so the swap can't race an in-flight dispatch.
-        // Dev-gated by posture (same as the rest of the DIAG_* / hot surface). NO unload in .NET 2 —
-        // each reload is a fresh uniquely-named resident assembly; we warn past a soft count threshold.
-        private static void HandleReloadHandlers(BridgeCommand command)
-        {
-            if (sLastBlobBytes == null)
-            {
-                SendLine(BridgeCodec.Error(command.CorrelationId, "RELOAD_HANDLERS: no blob uploaded (DIAG_BLOB the handler DLL first)"));
-                return;
-            }
-
-            // Optional hex-encoded entry type name (default: the standard HandlerSet). Lets a renamed
-            // entry type be reloaded without a shell change.
-            string entryTypeName = "SimsOnline.Handlers.HandlerSet";
-            if (command.Parts.Length >= 3 && command.Parts[2].Length > 0)
-            {
-                entryTypeName = BridgeCodec.DecodeText(command.Parts[2]);
-            }
-
-            string error;
-            if (!LoadHandlerAssembly(sLastBlobBytes, entryTypeName, out error))
-            {
-                // Prior handler (if any) is left intact — a failed reload does not break live dispatch.
-                SendLine(BridgeCodec.Error(command.CorrelationId, "RELOAD_HANDLERS failed: " + error));
-                return;
-            }
-
-            // Success: clear the one-shot lazy-load latch so EnsureHandlerLoaded reflects the new state,
-            // and report the new resident count (+ a soft warning when it climbs).
-            sHandlerLoadAttempted = true;
-            sHandlerLoadError = null;
-            string report = "reloaded ok; entryType=" + entryTypeName + "; bytes=" +
-                sLastBlobBytes.Length.ToString(CultureInfo.InvariantCulture) + "; resident=" +
-                sHandlerResidentCount.ToString(CultureInfo.InvariantCulture);
-            if (sHandlerResidentCount >= kHandlerResidentWarnAt)
-            {
-                report += "; WARNING: " + sHandlerResidentCount.ToString(CultureInfo.InvariantCulture) +
-                    " handler assemblies resident (no .NET2 unload) — restart TS3 to reclaim";
-            }
-            SendLine(BridgeCodec.DiagRunReport(command.CorrelationId, "ok", report));
-        }
-
-        // Shared load+invoke. Returns the probe's Run() output prefixed with assembly info, or
-        // a "!"-prefixed diagnostic (the caller maps "!" to err). Everything is try/caught: a
-        // probe must never crash the pump silently — but note a hard native crash inside probe
-        // code WILL take the TS3 session down (documented, dev-only, acceptable).
-        // Probes by content: the same bytes (bridgectl stamps a probe with its source's hash and reuses the build) are
-        // loaded once and rerun. Every Assembly.Load stays in the domain for good (.NET 2 cannot unload), and the server's
-        // interpreter crashed twice after long runs of probes (2026-10-14/15, AV at TS3W RVA 0xa5101f); DIAG_STATE's
-        // probeLoads/probeReuses say whether a crash tracks the count.
-        private static readonly Dictionary<string, System.Reflection.Assembly> sProbeAssemblies = new Dictionary<string, System.Reflection.Assembly>();
-        private static long sProbeLoads;
-        private static long sProbeReuses;
-
-        private static string ProbeKey(byte[] bytes)
-        {
-            ulong hash = 14695981039346656037UL; // FNV-1a 64
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                hash ^= bytes[i];
-                hash *= 1099511628211UL;
-            }
-
-            return bytes.Length.ToString(CultureInfo.InvariantCulture) + ":" + hash.ToString("x16", CultureInfo.InvariantCulture);
-        }
-
-        private static string LoadAndRun(byte[] bytes, string typeName, string label)
-        {
-            System.Reflection.Assembly assembly;
-            string key = ProbeKey(bytes);
-            if (sProbeAssemblies.TryGetValue(key, out assembly))
-            {
-                sProbeReuses++;
-            }
-            else
-            {
-                try
-                {
-                    assembly = System.Reflection.Assembly.Load(bytes);
-                }
-                catch (Exception ex)
-                {
-                    return "!Assembly.Load threw: " + ex.GetType().FullName + ": " + ex.Message;
-                }
-
-                sProbeAssemblies[key] = assembly;
-                sProbeLoads++;
-            }
-
-            string asmName;
-            try
-            {
-                asmName = assembly.FullName;
-            }
-            catch (Exception ex)
-            {
-                asmName = "(FullName threw " + ex.GetType().Name + ")";
-            }
-
-            Type type;
-            try
-            {
-                type = assembly.GetType(typeName);
-            }
-            catch (Exception ex)
-            {
-                return "!GetType(" + typeName + ") threw: " + ex.GetType().Name + ": " + ex.Message + " [asm=" + asmName + "]";
-            }
-            if (type == null)
-            {
-                return "!type not found: " + typeName + " [asm=" + asmName + "]";
-            }
-
-            System.Reflection.MethodInfo run = type.GetMethod(
-                "Run",
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-            if (run == null)
-            {
-                return "!no public static Run() on " + typeName + " [asm=" + asmName + "]";
-            }
-
-            // part 2: cache the resolved method so DIAG_RERUN can re-invoke it without
-            // re-loading. Set BEFORE invoke so even a throwing probe is re-runnable after a fix
-            // to the live state it reads.
-            sLastRunMethod = run;
-            sLastRunTypeName = typeName;
-            sLastRunLabel = label;
-            sLastRunAsmName = asmName;
-
-            return InvokeRun(run, label, asmName, typeName);
-        }
-
-        // invoke a resolved probe Run() and format the report line. Shared by the
-        // initial DIAG_RUN (via LoadAndRun) and DIAG_RERUN. Same try/catch contract: a "!"-prefixed
-        // string maps to err; a hard native crash still takes the session down (documented).
-        private static string InvokeRun(System.Reflection.MethodInfo run, string label, string asmName, string typeName)
-        {
-            object result;
-            try
-            {
-                result = run.Invoke(null, null);
-            }
-            catch (Exception ex)
-            {
-                Exception inner = ex.InnerException != null ? ex.InnerException : ex;
-                return "!Run() threw: " + inner.GetType().FullName + ": " + inner.Message + " [asm=" + asmName + "]";
-            }
-
-            return "loaded=" + label + ";asm=" + asmName + ";type=" + typeName
-                + ";run=" + (result == null ? "null" : result.ToString());
-        }
-
-        // Path navigation: field first (base-chain), then property getter — the operator named
-        // the member explicitly, so a getter call is an informed choice here (NOT in recursion).
-        private static object GetMemberValue(object target, string memberName)
-        {
-            if (target == null)
-            {
-                return null;
-            }
-
-            try
-            {
-                for (Type type = target.GetType(); type != null; type = type.BaseType)
-                {
-                    System.Reflection.FieldInfo field = type.GetField(
-                        memberName,
-                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-                    if (field != null)
-                    {
-                        return field.GetValue(target);
-                    }
-                }
-
-                for (Type type = target.GetType(); type != null; type = type.BaseType)
-                {
-                    System.Reflection.PropertyInfo property = type.GetProperty(
-                        memberName,
-                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-                    if (property != null && property.CanRead)
-                    {
-                        return property.GetValue(target, null);
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // DIAG_WALK: a member that cannot be read walks as null, and the report shows that.
-            }
-
-            return null;
-        }
-
-        private static bool IsWalkLeaf(object value)
-        {
-            if (value == null)
-            {
-                return true;
-            }
-
-            Type type = value.GetType();
-            return type.IsPrimitive || type.IsEnum || value is string || value is ObjectGuid || value is Vector3 || value is DateTime;
-        }
-
-        private static void WalkFields(StringBuilder report, string prefix, object target, int depthLeft, ref int nodes, int maxNodes, List<object> visited)
-        {
-            if (target == null || depthLeft <= 0 || nodes >= maxNodes)
-            {
-                return;
-            }
-
-            Type targetType = target.GetType();
-            if (!targetType.IsValueType)
-            {
-                for (int i = 0; i < visited.Count; i++)
-                {
-                    if (object.ReferenceEquals(visited[i], target))
-                    {
-                        report.Append("\n").Append(prefix).Append(" = [cycle]");
-                        return;
-                    }
-                }
-
-                visited.Add(target);
-            }
-
-            for (Type type = targetType; type != null; type = type.BaseType)
-            {
-                System.Reflection.FieldInfo[] fields = type.GetFields(
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
-                    | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
-                for (int i = 0; i < fields.Length; i++)
-                {
-                    if (nodes >= maxNodes)
-                    {
-                        return;
-                    }
-
-                    nodes++;
-                    System.Reflection.FieldInfo field = fields[i];
-                    string label = prefix.Length > 0 ? prefix + "." + field.Name : field.Name;
-                    object value;
-                    try
-                    {
-                        value = field.GetValue(target);
-                    }
-                    catch (Exception ex)
-                    {
-                        report.Append("\n").Append(label).Append(" = !").Append(ex.GetType().Name);
-                        continue;
-                    }
-
-                    if (IsWalkLeaf(value))
-                    {
-                        report.Append("\n").Append(label).Append(" = ").Append(value == null ? "null" : value.ToString());
-                    }
-                    else
-                    {
-                        report.Append("\n").Append(label).Append(" : ").Append(value.GetType().Name);
-                        if (depthLeft > 1)
-                        {
-                            WalkFields(report, label, value, depthLeft - 1, ref nodes, maxNodes, visited);
-                        }
-                    }
-                }
-            }
-        }
-
-        private static void HandleDiagCaptureInteraction(BridgeCommand command)
-        {
-            if (command.Parts.Length < 3)
-            {
-                throw new InvalidOperationException("DIAG_CAPTURE_INTERACTION requires a Sim object id.");
-            }
-
-            ulong simObjectId = ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture);
-            Sim sim = FindSim(simObjectId);
-            if (sim == null)
-            {
-                SendLine(BridgeCodec.DiagInteractionBundleReport(command.CorrelationId, "err", "sim=" + simObjectId.ToString(CultureInfo.InvariantCulture) + ";error=not-found"));
-                return;
-            }
-
-            string queueRole;
-            bool transition;
-            InteractionInstance interaction = TrySelectDiagInteraction(sim, out queueRole, out transition);
-
-            if (interaction == null)
-            {
-                SendLine(BridgeCodec.DiagInteractionBundleReport(command.CorrelationId, "err", "sim=" + simObjectId.ToString(CultureInfo.InvariantCulture) + ";error=no-interaction"));
-                return;
-            }
-
-            string report = CaptureInteractionBundle(sim, simObjectId, interaction, queueRole, transition);
-            SendChunkedSnapshot(command.CorrelationId, BridgeCodec.DiagInteractionBundleReport(command.CorrelationId, "ok", report));
-        }
-
-        private static void HandleDiagInteractionState(BridgeCommand command)
-        {
-            if (command.Parts.Length < 3)
-            {
-                throw new InvalidOperationException("DIAG_INTERACTION_STATE requires a Sim object id.");
-            }
-
-            ulong simObjectId = ulong.Parse(command.Parts[2], CultureInfo.InvariantCulture);
-            string watchedBookId = string.Empty;
-            if (command.Parts.Length >= 4 && command.Parts[3] != null && command.Parts[3].Length > 0 && command.Parts[3] != "-")
-            {
-                watchedBookId = BridgeCodec.DecodeText(command.Parts[3]);
-            }
-
-            Sim sim = FindSim(simObjectId);
-            if (sim == null)
-            {
-                SendLine(BridgeCodec.DiagInteractionStateReport(command.CorrelationId, "err", "sim=" + simObjectId.ToString(CultureInfo.InvariantCulture) + ";error=not-found"));
-                return;
-            }
-
-            string report = BuildDiagInteractionStateReport(sim, simObjectId, watchedBookId);
-            SendChunkedSnapshot(command.CorrelationId, BridgeCodec.DiagInteractionStateReport(command.CorrelationId, "ok", report));
-        }
-
-        private static InteractionInstance TrySelectDiagInteraction(Sim sim, out string queueRole, out bool transition)
-        {
-            queueRole = "none";
-            transition = false;
-            if (sim == null || sim.InteractionQueue == null)
-            {
-                return null;
-            }
-
-            InteractionQueue queue = sim.InteractionQueue;
-            InteractionInstance interaction = null;
-            try
-            {
-                interaction = sim.CurrentInteraction;
-                if (interaction != null)
-                {
-                    queueRole = "current";
-                }
-            }
-            catch
-            {
-                // Diagnostic read: an unreadable slot falls through to the next one.
-            }
-
-            if (interaction == null)
-            {
-                try
-                {
-                    interaction = queue.RunningInteraction;
-                    if (interaction != null)
-                    {
-                        queueRole = "running";
-                    }
-                }
-                catch
-                {
-                    // Diagnostic read: an unreadable slot falls through to the next one.
-                }
-            }
-
-            if (interaction == null)
-            {
-                try
-                {
-                    interaction = queue.TransitionInteraction;
-                    if (interaction != null)
-                    {
-                        queueRole = "transition";
-                        transition = true;
-                    }
-                }
-                catch
-                {
-                    // Diagnostic read: an unreadable slot falls through to the next one.
-                }
-            }
-
-            if (interaction == null)
-            {
-                try
-                {
-                    interaction = queue.GetHeadInteraction();
-                    if (interaction != null)
-                    {
-                        queueRole = "head";
-                    }
-                }
-                catch
-                {
-                    // Diagnostic read: an unreadable head leaves queueRole none, which the report shows.
-                }
-            }
-
-            return interaction;
-        }
-
-        private static string BuildDiagInteractionStateReport(Sim sim, ulong simObjectId, string watchedBookId)
-        {
-            StringBuilder report = new StringBuilder();
-            AppendBundleRaw(report, "sim", simObjectId.ToString(CultureInfo.InvariantCulture));
-            AppendBundleText(report, "name", SafeDiag(delegate { return sim.FullName; }));
-            AppendBundleRaw(report, "role", sCurrentRole);
-            AppendBundleRaw(report, "inWorld", SafeIsInWorld().ToString());
-            AppendBundleRaw(report, "tick", SafeTick().ToString(CultureInfo.InvariantCulture));
-            AppendBundleText(report, "postureType", SafeDiag(delegate { return sim.Posture == null ? string.Empty : sim.Posture.GetType().FullName; }));
-            AppendBundleRaw(report, "postureContainerObjectId", TryGetPostureContainerObjectId(sim));
-            AppendBundleRaw(report, "queueCount", SafeDiag(delegate { return sim.InteractionQueue == null ? "null" : sim.InteractionQueue.Count.ToString(CultureInfo.InvariantCulture); }));
-
-            string queueRole;
-            bool transition;
-            InteractionInstance interaction = TrySelectDiagInteraction(sim, out queueRole, out transition);
-            AppendDiagInteractionFields(report, sim, interaction, queueRole, transition);
-
-            Book activeBook = interaction == null ? null : interaction.Target as Book;
-            Book watchBook = null;
-            if (watchedBookId != null && watchedBookId.Length > 0)
-            {
-                if (IsBookDataId(activeBook, watchedBookId))
-                {
-                    watchBook = activeBook;
-                }
-                else
-                {
-                    watchBook = TryFindInventoryBookByDataId(sim, watchedBookId);
-                }
-            }
-            else if (activeBook != null)
-            {
-                watchBook = activeBook;
-            }
-
-            AppendBundleRaw(report, "watchBookFound", watchBook == null ? "0" : "1");
-            if (watchBook == null)
-            {
-                AppendBundleRaw(report, "watchBookId", watchedBookId == null ? string.Empty : watchedBookId);
-                AppendBundleRaw(report, "watchBookObjectId", string.Empty);
-                AppendBundleRaw(report, "watchBookProgressNormalized", string.Empty);
-                AppendBundleRaw(report, "watchBookLength", string.Empty);
-            }
-            else
-            {
-                AppendBookProgressFields(report, "watchBook", sim, watchBook);
-            }
-
-            return report.ToString();
-        }
-
-        private static void AppendDiagInteractionFields(StringBuilder report, Sim sim, InteractionInstance interaction, string queueRole, bool transition)
-        {
-            AppendBundleRaw(report, "activeQueueRole", queueRole);
-            AppendBundleRaw(report, "activeIsTransition", transition.ToString());
-            if (interaction == null)
-            {
-                AppendBundleRaw(report, "activeInteractionId", string.Empty);
-                AppendBundleText(report, "activeInteractionKey", string.Empty);
-                AppendBundleText(report, "activeInteractionType", string.Empty);
-                AppendBundleRaw(report, "activeTargetObjectId", string.Empty);
-                AppendBundleText(report, "activeTargetType", string.Empty);
-                AppendBundleRaw(report, "activeBookId", string.Empty);
-                AppendBundleRaw(report, "activeProgressNormalized", string.Empty);
-                return;
-            }
-
-            AppendBundleRaw(report, "activeInteractionId", SafeDiag(delegate { return interaction.Id.ToString(CultureInfo.InvariantCulture); }));
-            AppendBundleText(report, "activeInteractionKey", SafeDiag(delegate { return interaction.InteractionDefinition == null ? string.Empty : interaction.InteractionDefinition.GetType().FullName; }));
-            AppendBundleText(report, "activeInteractionType", SafeDiag(delegate { return interaction.GetType().FullName; }));
-            AppendBundleRaw(report, "activeTargetObjectId", SafeDiag(delegate { return interaction.Target == null ? string.Empty : interaction.Target.ObjectId.Value.ToString(CultureInfo.InvariantCulture); }));
-            AppendBundleText(report, "activeTargetType", SafeDiag(delegate { return interaction.Target == null ? string.Empty : interaction.Target.GetType().FullName; }));
-
-            Book activeBook = interaction.Target as Book;
-            if (activeBook == null)
-            {
-                AppendBundleRaw(report, "activeBookId", string.Empty);
-                AppendBundleRaw(report, "activeProgressNormalized", string.Empty);
-            }
-            else
-            {
-                AppendBundleRaw(report, "activeBookId", activeBook.Data == null ? string.Empty : activeBook.Data.ID);
-                AppendBundleRaw(report, "activeProgressNormalized", TryReadBookProgress(sim, activeBook));
-            }
-        }
-
-        private static void AppendBookProgressFields(StringBuilder report, string prefix, Sim sim, Book book)
-        {
-            AppendBundleRaw(report, prefix + "Id", book.Data == null ? string.Empty : book.Data.ID);
-            AppendBundleRaw(report, prefix + "ObjectId", SafeDiag(delegate { return book.ObjectId.Value.ToString(CultureInfo.InvariantCulture); }));
-            AppendBundleRaw(report, prefix + "ProgressNormalized", TryReadBookProgress(sim, book));
-            AppendBundleRaw(report, prefix + "Length", book.Data == null ? string.Empty : book.Data.Length.ToString(CultureInfo.InvariantCulture));
-        }
-
-        private static string TryReadBookProgress(Sim sim, Book book)
-        {
-            if (sim == null || book == null || book.Data == null)
-            {
-                return string.Empty;
-            }
-
-            try
-            {
-                ReadBookData readData;
-                if (sim.ReadBookDataList == null || !sim.ReadBookDataList.TryGetValue(book.Data.ID, out readData) || readData == null)
-                {
-                    return string.Empty;
-                }
-
-                if (book.Data.Length <= 0)
-                {
-                    return string.Empty;
-                }
-
-                float progress = readData.CurrentPage / (float)book.Data.Length;
-                if (float.IsNaN(progress) || float.IsInfinity(progress))
-                {
-                    return string.Empty;
-                }
-
-                if (progress < 0f)
-                {
-                    progress = 0f;
-                }
-                else if (progress > 1f)
-                {
-                    progress = 1f;
-                }
-
-                return Float(progress);
-            }
-            catch (Exception ex)
-            {
-                return "!" + ex.GetType().Name;
-            }
-        }
-
-        private static Book TryFindInventoryBookByDataId(Sim sim, string bookId)
-        {
-            if (sim == null || sim.Inventory == null || bookId == null || bookId.Length == 0)
-            {
-                return null;
-            }
-
-            foreach (Book book in Sims3.Gameplay.Queries.GetObjects<Book>())
-            {
-                if (book == null || book.Data == null || book.Data.ID != bookId)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    if (sim.Inventory.Contains(book))
-                    {
-                        return book;
-                    }
-                }
-                catch
-                {
-                    // Diagnostic read: a book that cannot be checked is skipped.
-                }
-            }
-
-            return null;
-        }
-
-        private static bool IsBookDataId(Book book, string bookId)
-        {
-            return book != null && book.Data != null && book.Data.ID == bookId;
-        }
-
-        private static void ResolveCaptureContextForInstance(Sim sim, InteractionInstance interaction, out string queueRole, out bool transition)
-        {
-            queueRole = "none";
-            transition = false;
-            if (sim == null || interaction == null || sim.InteractionQueue == null)
-            {
-                return;
-            }
-
-            InteractionQueue queue = sim.InteractionQueue;
-            try
-            {
-                if (object.ReferenceEquals(interaction, sim.CurrentInteraction))
-                {
-                    queueRole = "current";
-                }
-                else if (object.ReferenceEquals(interaction, queue.RunningInteraction))
-                {
-                    queueRole = "running";
-                }
-                else if (object.ReferenceEquals(interaction, queue.TransitionInteraction))
-                {
-                    queueRole = "transition";
-                    transition = true;
-                }
-                else if (object.ReferenceEquals(interaction, queue.GetHeadInteraction()))
-                {
-                    queueRole = "head";
-                }
-            }
-            catch
-            {
-                SwallowedErrors.Note();
-            }
-
-            if (!transition)
-            {
-                try
-                {
-                    transition = object.ReferenceEquals(interaction, queue.TransitionInteraction);
-                }
-                catch
-                {
-                    SwallowedErrors.Note();
-                }
-            }
-        }
-
-        // emit a full InteractionReplayBundle on the bridge for production mirroring.
-        private static void SendInteractionReplayQueuedEvent(Sim sim, ulong simObjectId, InteractionInstance interaction)
-        {
-            if (interaction == null)
-            {
-                return;
-            }
-
-            string queueRole;
-            bool transition;
-            ResolveCaptureContextForInstance(sim, interaction, out queueRole, out transition);
-            string report = CaptureInteractionBundle(sim, simObjectId, interaction, queueRole, transition);
-            SendLine(BridgeCodec.EventInteractionReplayQueued(report));
-        }
-
-        private static string CaptureInteractionBundle(Sim sim, ulong simObjectId, InteractionInstance interaction, string queueRole, bool transition)
-        {
-            StringBuilder report = new StringBuilder();
-            string interactionKey = SafeDiag(delegate { return interaction.InteractionDefinition == null ? string.Empty : interaction.InteractionDefinition.GetType().FullName; });
-            string instanceType = SafeDiag(delegate { return interaction.GetType().FullName; });
-            string targetObjectId = "0";
-            string targetObjectType = string.Empty;
-            Vector3 targetPosition = Vector3.Zero;
-            bool hasTargetPosition = false;
-
-            try
-            {
-                Vector3 destination = interaction.GetTargetPosition();
-                if (IsFiniteInWorldPosition(destination))
-                {
-                    targetPosition = destination;
-                    hasTargetPosition = true;
-                }
-            }
-            catch
-            {
-                SwallowedErrors.Note();
-            }
-
-            try
-            {
-                if (interaction.Target != null)
-                {
-                    targetObjectId = interaction.Target.ObjectId.Value.ToString(CultureInfo.InvariantCulture);
-                    targetObjectType = interaction.Target.GetType().FullName;
-                    if (!hasTargetPosition)
-                    {
-                        Vector3 targetPos = interaction.Target.Position;
-                        if (IsFiniteInWorldPosition(targetPos))
-                        {
-                            targetPosition = targetPos;
-                            hasTargetPosition = true;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                SwallowedErrors.Note();
-            }
-
-            string priorityLevel = string.Empty;
-            string priorityValue = "0";
-            try
-            {
-                InteractionPriority priority = interaction.GetPriority();
-                priorityLevel = priority.Level.ToString();
-                priorityValue = Float(priority.Value);
-            }
-            catch (Exception ex)
-            {
-                priorityLevel = "!" + ex.GetType().Name;
-            }
-
-            AppendBundleRaw(report, "version", "1");
-            AppendBundleRaw(report, "actorObjectId", simObjectId.ToString(CultureInfo.InvariantCulture));
-            AppendBundleRaw(report, "interactionId", SafeDiag(delegate { return interaction.Id.ToString(CultureInfo.InvariantCulture); }));
-            AppendBundleText(report, "interactionKey", interactionKey);
-            AppendBundleText(report, "interactionInstanceType", instanceType);
-            AppendBundleText(report, "interactionDefinitionType", interactionKey);
-            AppendBundleRaw(report, "targetObjectId", targetObjectId);
-            AppendBundleText(report, "targetObjectType", targetObjectType);
-            AppendBundleRaw(report, "hasTargetPosition", hasTargetPosition ? "1" : "0");
-            AppendBundleRaw(report, "x", Float(targetPosition.x));
-            AppendBundleRaw(report, "y", Float(targetPosition.y));
-            AppendBundleRaw(report, "z", Float(targetPosition.z));
-            AppendBundleText(report, "priorityLevel", priorityLevel);
-            AppendBundleRaw(report, "priorityValue", priorityValue);
-            AppendBundleRaw(report, "isUserDirected", IsInteractionUserDirected(interaction).ToString());
-            AppendBundleRaw(report, "isAutonomous", SafeDiag(delegate { return interaction.Autonomous.ToString(); }));
-            AppendBundleRaw(report, "isTransitionInteraction", transition.ToString());
-            AppendBundleRaw(report, "queueRole", queueRole);
-            AppendBundleText(report, "postureType", SafeDiag(delegate { return sim.Posture == null ? string.Empty : sim.Posture.GetType().FullName; }));
-            AppendBundleRaw(report, "postureContainerObjectId", TryGetPostureContainerObjectId(sim));
-            AppendBundleRaw(report, "hostTick", SafeTick().ToString(CultureInfo.InvariantCulture));
-            AppendBundleText(report, "parameters", FormatInteractionParameters(sim, interaction));
-            AppendBundleText(report, "policyHint", ResolveCapturePolicyHint(interactionKey, queueRole, transition));
-            return report.ToString();
-        }
-
-        private static string TryGetPostureContainerObjectId(Sim sim)
-        {
-            return SafeDiag(delegate { return ReadPostureContainerObjectId(sim); });
-        }
-
-        private static string ReadPostureContainerObjectId(Sim sim)
-        {
-            if (sim == null || sim.Posture == null)
-            {
-                return string.Empty;
-            }
-
-            IGameObject container = sim.Posture.Container;
-            if (container == null)
-            {
-                return string.Empty;
-            }
-
-            return container.ObjectId.Value.ToString(CultureInfo.InvariantCulture);
-        }
-
-        private static string ReadDefinitionActionKey(InteractionInstance interaction)
-        {
-            if (interaction == null || interaction.InteractionDefinition == null)
-            {
-                return string.Empty;
-            }
-
-            InteractionDefinition definition = interaction.InteractionDefinition;
-            System.Reflection.FieldInfo field = definition.GetType().GetField(
-                "ActionKey",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-            if (field == null)
-            {
-                return string.Empty;
-            }
-
-            object value = field.GetValue(definition);
-            return value == null ? string.Empty : value.ToString();
-        }
-
-        private static string FormatInteractionParameters(Sim sim, InteractionInstance interaction)
-        {
-            return SafeDiag(delegate { return BuildInteractionParameters(sim, interaction); });
-        }
-
-        private static string BuildInteractionParameters(Sim sim, InteractionInstance interaction)
-        {
-            if (interaction == null)
-            {
-                return string.Empty;
-            }
-
-            StringBuilder parts = new StringBuilder();
-            AppendParameterPair(parts, "pushedAsContinuation", interaction.PushedAsContinuation.ToString());
-
-            InteractionInstanceParameters parameters = interaction.GetInteractionParameters();
-            AppendParameterPair(parts, "autonomous", parameters.Autonomous.ToString());
-            AppendParameterPair(parts, "userDirected", parameters.UserDirected.ToString());
-            AppendParameterPair(parts, "effectivelyAutonomous", parameters.EffectivelyAutonomous.ToString());
-            AppendParameterPair(parts, "continuation", parameters.Continuation.ToString());
-            AppendParameterPair(parts, "postureTransition", parameters.PostureTransition.ToString());
-
-            string actionKey = ReadDefinitionActionKey(interaction);
-            if (actionKey != null && actionKey.Length > 0)
-            {
-                AppendParameterPair(parts, "actionKey", actionKey);
-            }
-
-            try
-            {
-                GameObjectHit hit = parameters.Hit;
-                Vector3 point = hit.mPoint;
-                if (IsFiniteInWorldPosition(point))
-                {
-                    AppendParameterPair(parts, "hitX", Float(point.x));
-                    AppendParameterPair(parts, "hitY", Float(point.y));
-                    AppendParameterPair(parts, "hitZ", Float(point.z));
-                }
-            }
-            catch
-            {
-                SwallowedErrors.Note();
-            }
-
-            AppendSeatHintParameters(parts, sim, interaction, parameters);
-            AppendBookHintParameter(parts, interaction);
-            AppendReadBookProgressParameter(parts, sim, interaction);
-            return parts.ToString();
-        }
-
-        private static void AppendBookHintParameter(StringBuilder parts, InteractionInstance interaction)
-        {
-            if (interaction == null)
-            {
-                return;
-            }
-
-            Book book = interaction.Target as Book;
-            if (book == null || book.Data == null || book.Data.ID == null || book.Data.ID.Length == 0)
-            {
-                return;
-            }
-
-            AppendParameterPair(parts, "bookId", book.Data.ID);
-        }
-
-        private static void AppendReadBookProgressParameter(StringBuilder parts, Sim sim, InteractionInstance interaction)
-        {
-            if (interaction == null || interaction.InteractionDefinition == null)
-            {
-                return;
-            }
-
-            string interactionKey = interaction.InteractionDefinition.GetType().FullName;
-            if (!InteractionReplayApplySorter.IsReadBookTerminalHead(interactionKey))
-            {
-                return;
-            }
-
-            Book book = interaction.Target as Book;
-            if (book == null || book.Data == null)
-            {
-                return;
-            }
-
-            try
-            {
-                float progress = ReadBookData.GetBookProgress(sim, book);
-                if (float.IsNaN(progress) || float.IsInfinity(progress))
-                {
-                    return;
-                }
-
-                if (progress < 0f)
-                {
-                    progress = 0f;
-                }
-                else if (progress > 1f)
-                {
-                    progress = 1f;
-                }
-
-                AppendParameterPair(parts, "progressNormalized", Float(progress));
-            }
-            catch
-            {
-                SwallowedErrors.Note();
-            }
-        }
-
-        private static void AppendSeatHintParameters(StringBuilder parts, Sim sim, InteractionInstance interaction, InteractionInstanceParameters parameters)
-        {
-            if (interaction == null || interaction.Target == null)
-            {
-                return;
-            }
-
-            GameObject target = interaction.Target as GameObject;
-            if (target == null)
-            {
-                return;
-            }
-
-            SitData seat = TryGetCurrentSeatData(sim, target);
-            if (seat == null)
-            {
-                Vector3 point = Vector3.Zero;
-                bool hasPoint = false;
-                try
-                {
-                    point = parameters.Hit.mPoint;
-                    hasPoint = IsFiniteInWorldPosition(point) && point != Vector3.Zero;
-                }
-                catch
-                {
-                    SwallowedErrors.Note();
-                }
-
-                if (!hasPoint && sim != null)
-                {
-                    point = sim.Position;
-                    hasPoint = IsFiniteInWorldPosition(point);
-                }
-
-                if (hasPoint)
-                {
-                    seat = FindSeatClosestToPoint(target, point, true);
-                }
-            }
-
-            if (seat == null)
-            {
-                return;
-            }
-
-            Slot routingSlot = ResolveDefaultRoutingSlotForSeat(seat);
-            AppendParameterPair(parts, "seatArea", seat.Area.ToString());
-            AppendParameterPair(parts, "seatContainmentSlot", ((int)seat.ContainmentSlot).ToString(CultureInfo.InvariantCulture));
-            AppendParameterPair(parts, "seatRoutingSlot", ((int)routingSlot).ToString(CultureInfo.InvariantCulture));
-            AppendParameterPair(parts, "seatIkSuffix", seat.IKSuffix);
-        }
-
-        private static SitData TryGetCurrentSeatData(Sim sim, GameObject target)
-        {
-            if (sim == null || sim.Posture == null)
-            {
-                return null;
-            }
-
-            ISeatPosture seatPosture = sim.Posture as ISeatPosture;
-            if (seatPosture == null || seatPosture.Seat == null)
-            {
-                return null;
-            }
-
-            if (seatPosture.Seat.Container == target)
-            {
-                return seatPosture.Seat;
-            }
-
-            return null;
-        }
-
-        private static SitData[] GetSitDataArray(GameObject target)
-        {
-            IHasSeatingGroup seatingGroupHost = target as IHasSeatingGroup;
-            if (seatingGroupHost != null && seatingGroupHost.SeatingGroup != null)
-            {
-                return seatingGroupHost.SeatingGroup.SitDataArray;
-            }
-
-            if (target.PartComponent == null)
-            {
-                return new SitData[0];
-            }
-
-            List<PartData> parts = target.PartComponent.GetParts();
-            List<SitData> seats = new List<SitData>();
-            for (int i = 0; i < parts.Count; i++)
-            {
-                SitData seat = parts[i] as SitData;
-                if (seat != null)
-                {
-                    seats.Add(seat);
-                }
-            }
-
-            return seats.ToArray();
-        }
-
-        private static SitData FindSeatClosestToPoint(GameObject target, Vector3 point, bool requireEmptyContainment)
-        {
-            SitData[] seats = GetSitDataArray(target);
-            SitData best = null;
-            float bestDistance = float.MaxValue;
-            ObjectGuid objectId = target.ObjectId;
-
-            for (int i = 0; i < seats.Length; i++)
-            {
-                SitData seat = seats[i];
-                if (seat == null || seat.Container != target)
-                {
-                    continue;
-                }
-
-                if (requireEmptyContainment && Slots.GetContainedObject(objectId, (uint)(int)seat.ContainmentSlot) != ObjectGuid.InvalidObjectGuid)
-                {
-                    continue;
-                }
-
-                Vector3 slotPosition = Slots.GetPositionOfSlot(objectId, (uint)(int)seat.ContainmentSlot);
-                float dx = slotPosition.x - point.x;
-                float dy = slotPosition.y - point.y;
-                float dz = slotPosition.z - point.z;
-                float distance = (dx * dx) + (dy * dy) + (dz * dz);
-                if (distance < bestDistance)
-                {
-                    bestDistance = distance;
-                    best = seat;
-                }
-            }
-
-            return best;
-        }
-
-        private static Slot ResolveDefaultRoutingSlotForSeat(SitData seat)
-        {
-            if (seat == null || seat.RoutingSlot == null || seat.RoutingSlot.Length == 0)
-            {
-                return (Slot)0;
-            }
-
-            return seat.RoutingSlot[0];
-        }
-
-        private static void AppendParameterPair(StringBuilder parts, string key, string value)
-        {
-            if (value == null || value.Length == 0)
-            {
-                return;
-            }
-
-            if (parts.Length > 0)
-            {
-                parts.Append(",");
-            }
-
-            parts.Append(key);
-            parts.Append("=");
-            parts.Append(value);
-        }
-
-        private static bool TryGetInteractionParameterValue(string interactionParameters, string key, out string value)
-        {
-            value = string.Empty;
-            if (interactionParameters == null || interactionParameters.Length == 0 || key == null || key.Length == 0)
-            {
-                return false;
-            }
-
-            int index = 0;
-            while (index < interactionParameters.Length)
-            {
-                int comma = interactionParameters.IndexOf(',', index);
-                if (comma < 0)
-                {
-                    comma = interactionParameters.Length;
-                }
-
-                string pair = interactionParameters.Substring(index, comma - index);
-                int equals = pair.IndexOf('=');
-                if (equals > 0)
-                {
-                    string pairKey = pair.Substring(0, equals);
-                    if (pairKey == key)
-                    {
-                        value = pair.Substring(equals + 1);
-                        return value.Length > 0;
-                    }
-                }
-
-                index = comma + 1;
-            }
-
-            return false;
-        }
-
-        private static void TrySeedReadBookProgress(Sim actor, Book book, string interactionParameters)
-        {
-            if (actor == null || book == null || book.Data == null)
-            {
-                return;
-            }
-
-            string progressText;
-            if (!TryGetInteractionParameterValue(interactionParameters, "progressNormalized", out progressText))
-            {
-                return;
-            }
-
-            float progress;
-            try
-            {
-                progress = float.Parse(progressText, CultureInfo.InvariantCulture);
-            }
-            catch
-            {
-                return;
-            }
-
-            if (float.IsNaN(progress) || float.IsInfinity(progress))
-            {
-                return;
-            }
-
-            if (progress < 0f)
-            {
-                progress = 0f;
-            }
-            else if (progress > 1f)
-            {
-                progress = 1f;
-            }
-
-            BookData data = book.Data;
-            if (data.Length <= 0)
-            {
-                return;
-            }
-
-            ReadBookData readData;
-            if (!actor.ReadBookDataList.TryGetValue(data.ID, out readData))
-            {
-                readData = new ReadBookData();
-                actor.ReadBookDataList.Add(data.ID, readData);
-                readData.BookID = data.ID;
-            }
-
-            readData.CurrentPage = progress * (float)data.Length;
-        }
-
-        private static string ResolveCapturePolicyHint(string interactionKey, string queueRole, bool transition)
-        {
-            if (TerminalInteractionFilter.IsNeverReplay(interactionKey))
-            {
-                return "NeverReplay";
-            }
-
-            if (transition || queueRole == "transition")
-            {
-                return "ForceAlign";
-            }
-
-            if (RoutingInteractionFilter.IsRoutingInteraction(interactionKey))
-            {
-                return "ReplayAsRoute";
-            }
-
-            if (TerminalInteractionFilter.IsTerminalReplay(interactionKey))
-            {
-                return "ReplayExact";
-            }
-
-            return string.Empty;
-        }
-
-        private static void AppendBundleRaw(StringBuilder report, string key, string value)
-        {
-            if (report.Length > 0)
-            {
-                report.Append(";");
-            }
-
-            report.Append(key);
-            report.Append("=");
-            report.Append(value == null ? string.Empty : value);
-        }
-
-        private static void AppendBundleText(StringBuilder report, string key, string value)
-        {
-            AppendBundleRaw(report, key, BridgeCodec.EncodeText(value));
-        }
-
-        // read-only re-attach diagnostic — what session-relevant state does the mod
-        // hold right now? A re-attached controller starts with empty claim/role maps; this
-        // report is how it (or the operator) sees what the previous session left behind.
-        // Accepted in any role, like PROBE_SIM_STATUS.
-        private static void HandleDiagState(BridgeCommand command)
-        {
-            string watched = "";
-            foreach (ulong simObjectId in sAutonomyWatchLastInteractionIds.Keys)
-            {
-                if (watched.Length > 0)
-                {
-                    watched += ",";
-                }
-
-                watched += simObjectId.ToString(CultureInfo.InvariantCulture);
-            }
-
-            // T5a: dispatch = registered command count, so command-table parity with the
-            // controller's BridgeLineCodec.KnownCommands can be checked live (both expected 40
-            // after added APPLY_POSITIONS to both; added GATE_AUTONOMY/UNGATE_AUTONOMY).
-            int dispatchCount = sDispatch == null ? 0 : sDispatch.Count;
-
-            // command-lifecycle gate registry, each Sim tagged with its engage state, so a
-            // live session can confirm "claimed but free until directed" and watch the gate
-            // engage/disengage across a command. Format: "<simId>:<gated|free>,...".
-            string commandGate = "";
-            List<ulong> gatedKeys = sCommandGate.TrackedSims();
-            for (int gi = 0; gi < gatedKeys.Count; gi++)
-            {
-                if (commandGate.Length > 0)
-                {
-                    commandGate += ",";
-                }
-
-                ulong gateSim = gatedKeys[gi];
-                commandGate += gateSim.ToString(CultureInfo.InvariantCulture) + ":" + (sCommandGate.IsGated(gateSim) ? "gated" : "free");
-            }
-
-            // pumpTicks (bridge pump iterations) alongside the sim tick lets the
-            // headless probe distinguish "sim clock paused" from "pump dead" per window state.
-            string report = "role=" + sCurrentRole
-                + ";inWorld=" + SafeIsInWorld().ToString()
-                + ";tick=" + SafeTick().ToString(CultureInfo.InvariantCulture)
-                + ";autonomyWatch=" + (watched.Length > 0 ? watched : "(none)")
-                + ";commandGate=" + (commandGate.Length > 0 ? commandGate : "(none)")
-                + ";pendingOutbound=" + sPendingOutboundLines.Count.ToString(CultureInfo.InvariantCulture)
-                + ";pumpTicks=" + sBridgeProbeTicks.ToString(CultureInfo.InvariantCulture)
-                + ";pumpRestarts=" + sPumpRestarts.ToString(CultureInfo.InvariantCulture) + ";pumpDead=" + sPumpDead
-                + ";ringRestarts=" + sRingRestarts.ToString(CultureInfo.InvariantCulture) + ";ringDead=" + sRingDead
-                + ";slowSteps=" + sSlowSteps.ToString(CultureInfo.InvariantCulture) + ";slowMax=" + sSlowMax + ";slowLast=" + sSlowLast + ";slowPart=" + sSlowPart
-                + ";slowModule=" + sSlowModule
-                + ";pumpTickMaxMs=" + sPumpTickMaxMs.ToString(CultureInfo.InvariantCulture)
-                + ";tileQueries=" + WorldRecorder.TileQueryReport()
-                + ";routePlans=" + PlanCensus.Status()
-                + ";ringDrainMaxMs=" + sRingDrainMaxMs.ToString(CultureInfo.InvariantCulture)
-                + ";frames=" + LedgerReport()
-                + ";budget=" + LineDelay.Budget.Report()
-                + ";playout=" + TransformPlayout.Report()
-                + ";baselineTxn=" + BaselineTxnReport()
-                + ";ringError=" + SimLinkShadow.RingErrors.ToString(CultureInfo.InvariantCulture) + "/" + (SimLinkShadow.RingLastError ?? "-")
-                + ";probeLoads=" + sProbeLoads.ToString(CultureInfo.InvariantCulture) + ";probeReuses=" + sProbeReuses.ToString(CultureInfo.InvariantCulture)
-                + ";dispatch=" + dispatchCount.ToString(CultureInfo.InvariantCulture)
-                + ";commandedSpeed=" + sCurrentSpeed
-                + ";observedSpeed=" + SpeedEnumToWire(Sims3.Gameplay.Gameflow.CurrentGameSpeed);
-            if (SafeIsInWorld())
-            {
-                try
-                {
-                    DateAndTime clockNow = SimClock.CurrentTime();
-                    report += ";clockDay=" + SimClock.DayToInt(clockNow.DayOfWeek).ToString(CultureInfo.InvariantCulture)
-                        + ";clockHours=" + SimClock.Hours24.ToString(CultureInfo.InvariantCulture)
-                        + ";clockMinutes=" + SimClock.Minutes60.ToString(CultureInfo.InvariantCulture)
-                        + ";clockTicks=" + SimClock.CurrentTicks.ToString(CultureInfo.InvariantCulture)
-                        + ";clockSets=" + sWorldClockSets.ToString(CultureInfo.InvariantCulture) + "/" + sWorldClockSetsSkipped.ToString(CultureInfo.InvariantCulture)
-                        + ";clockLastSetMin=" + (sWorldClockLastDeltaTicks / 37.5f).ToString("0.##", CultureInfo.InvariantCulture)
-                        + ";hudClockDueMin=" + HudClockDueMinutes().ToString("0.##", CultureInfo.InvariantCulture)
-                        + ";inventories=" + InventoryReport()
-                        + ";uses=" + UseReport()
-                        + ";refusals=" + RefusalReport();
-                }
-                catch
-                {
-                    SwallowedErrors.Note();
-                }
-            }
-
-            // Last, so the fields before it keep their place: errors the mod swallowed since the game started.
-            report += ";" + SwallowedErrors.DiagStateField();
-            SendLine(BridgeCodec.DiagStateReport(command.CorrelationId, "ok", report));
-        }
-
-        // PROBE_SIM_STATUS (and the rest of the APPLY_*/PROBE_* state family) moved to the swappable
-        // handler assembly (T5b Phase B): SimsOnlineServerHostMod/Handlers/HandlerSet.cs. Names are
-        // registered from sSwappableCommandNames -> DispatchToHandler, which lazy-loads the embedded
-        // handler on first use (EnsureHandlerLoaded). Replies are built shell-side through the
-        // SendReply("SimStatusProbe", ...) service verb.
-
-        // Dev tooling: controller-driven in-game toast. Accepted in any role.
-        private static void HandleNotify(BridgeCommand command)
-        {
-            if (command.Parts.Length < 3)
-            {
-                throw new InvalidOperationException("NOTIFY requires a hex-encoded message.");
-            }
-
-            string text = BridgeCodec.DecodeText(command.Parts[2]);
-            ShowToast(text);
-            SendLine(BridgeCodec.Ok(command.CorrelationId));
-        }
-
-        // the last notices this game showed, so a scenario can assert what a player saw.
-        // NOTICES|corr|sinceSeq (any role) replies AUTONOMY_PROBE ok with "seq=<last>;lost=<n>;count=<k>"
-        // and then one "seq|ms|text" line per notice after sinceSeq (ms = Environment.TickCount when
-        // shown; the text's line breaks become spaces). lost counts the notices after sinceSeq that the
-        // ring no longer holds.
-        private const int NoticeRingSize = 32;
-        private static readonly List<string> sNoticeRing = new List<string>();
-        private static long sNoticeSeq;
-
-        private static void RecordNotice(string text)
-        {
-            string flat = (text ?? string.Empty).Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
-            sNoticeSeq++;
-            sNoticeRing.Add(sNoticeSeq.ToString(CultureInfo.InvariantCulture) + "|"
-                + System.Environment.TickCount.ToString(CultureInfo.InvariantCulture) + "|" + flat);
-            if (sNoticeRing.Count > NoticeRingSize)
-            {
-                sNoticeRing.RemoveAt(0);
-            }
-        }
-
-        private static void HandleNotices(BridgeCommand command)
-        {
-            CultureInfo c = CultureInfo.InvariantCulture;
-            long since = command.Parts.Length > 2 && command.Parts[2].Length > 0 ? long.Parse(command.Parts[2], c) : 0L;
-            long first = sNoticeSeq - sNoticeRing.Count + 1;
-            long lost = Math.Max(0L, first - since - 1);
-            StringBuilder rows = new StringBuilder();
-            int count = 0;
-            for (int i = 0; i < sNoticeRing.Count; i++)
-            {
-                if (first + i > since)
-                {
-                    rows.Append('\n').Append(sNoticeRing[i]);
-                    count++;
-                }
-            }
-
-            SendLine(BridgeCodec.AutonomyProbe(command.CorrelationId, "ok",
-                "seq=" + sNoticeSeq.ToString(c) + ";lost=" + lost.ToString(c) + ";count=" + count.ToString(c) + rows.ToString()));
-        }
-
-        // Toasts are best-effort UI sugar; they must never break the bridge pump, so every
-        // exception is swallowed. NotificationStyle 1 = kGameMessagePositive (decompile uses
-        // the numeric cast; the enum member name is not part of our verified surface).
-        private static void ShowToast(string text)
-        {
-            RecordNotice(text);
-            try
-            {
-                Sims3.UI.StyledNotification.Format format = new Sims3.UI.StyledNotification.Format(text, (Sims3.UI.StyledNotification.NotificationStyle)1);
-                Sims3.UI.StyledNotification.Show(format);
-            }
-            catch (Exception)
-            {
-                SwallowedErrors.Note();
             }
         }
 
@@ -19406,6 +18179,11 @@ namespace SimsOnlineServerHost
                 return;
             }
 
+            if (role != sCurrentRole)
+            {
+                sStreamPostures.Clear();
+                DropSnapshotGuards();
+            }
             sCurrentRole = role;
             if (role == "server")
             {
@@ -19439,6 +18217,38 @@ namespace SimsOnlineServerHost
 
             string id = line.Substring(first + 1, 32);
             return id == "00000000000000000000000000000000" ? null : id;
+        }
+
+        // One snapshot-driver reply: a page of the driver's history at this size, and the lines it holds.
+        private static string SnapshotDriverLine(string correlationId, uint handle, int offset, string snapshotKey, string boundaryScope,
+            int maxChars, out List<string> lines)
+        {
+            CultureInfo c = CultureInfo.InvariantCulture;
+            int next;
+            long cursor = -1;
+            if (handle == BoundaryState.Handle && snapshotKey != null && boundaryScope != null)
+                lines = SacsRecorder.SnapshotBoundaryFrozen(offset, maxChars, snapshotKey, boundaryScope, out next, out cursor);
+            else if (snapshotKey == null || handle == BoundaryState.Handle)
+                lines = SacsRecorder.SnapshotDriver(handle, offset, maxChars, out next);
+            else
+                lines = SacsRecorder.SnapshotDriverFrozen(handle, offset, maxChars, snapshotKey, out next, out cursor);
+            return BridgeCodec.AutonomyProbe(correlationId, "ok",
+                "lines=" + lines.Count.ToString(c) + ";next=" + next.ToString(c)
+                + ";dropped=" + SacsRecorder.SnapshotDropped(handle).ToString(c)
+                + (cursor < 0 ? "" : ";snapshot=" + snapshotKey + ";cursor=" + cursor.ToString(c))
+                + "\n" + string.Join("\n", lines.ToArray()));
+        }
+
+        // The lines of the snapshot-drivers reply being built, for the sent counts.
+        private static readonly List<string> sBatchHistoryLines = new List<string>();
+
+        // DriverHistoryBatch.PageSource: one page of a driver's frozen history.
+        private static List<string> FrozenDriverPage(uint handle, int offset, int maxChars, string token, out int next, out long cursor, out int dropped)
+        {
+            List<string> lines = SacsRecorder.SnapshotDriverFrozen(handle, offset, maxChars, token, out next, out cursor);
+            dropped = SacsRecorder.SnapshotDropped(handle);
+            sBatchHistoryLines.AddRange(lines);
+            return lines;
         }
 
         private static string WatchDumpLine(string correlationId, List<string> samples, int next)

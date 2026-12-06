@@ -57,6 +57,64 @@ namespace SimsOnline.Presentation
             }
         }
 
+        // Leak B's question, answered by the status itself: for each owner with a live run whose recovery is past Stuck
+        // (Stuck or Faulted, a reset-retired run included), sim@state:lod-<high|low|?|gone>:<its runner tasks from the
+        // census, "/"-joined, or no-task>. A task still loaded means the runner is parked in its route call (a); no task
+        // means it was discarded without its finally (b). "-" when no owner is past Stuck. The census is read only then.
+        internal static string StuckRunEvidence()
+        {
+            ulong[] owners = Order.Owners();
+            CultureInfo c = CultureInfo.InvariantCulture;
+            string text = "";
+            RouteTaskDetail[] details = null;
+            string unread = null;
+            for (int i = 0; i < owners.Length; i++)
+            {
+                ulong owner = owners[i];
+                string state = PresentationApi.RecoveryState(owner);
+                int slash = state == null ? -1 : state.IndexOf('/');
+                string name = slash < 0 ? (state ?? "") : state.Substring(0, slash);
+                if (name != "Stuck" && name != "Faulted")
+                {
+                    continue;
+                }
+
+                if (details == null && unread == null)
+                {
+                    try { details = RouteTaskCensus.DetailsLoaded(); }
+                    catch (Exception ex) { unread = "census-unread:" + RouteTaskCensus.Unread(ex); }
+                }
+
+                string tasks = "";
+                if (details != null)
+                {
+                    for (int j = 0; j < details.Length; j++)
+                    {
+                        if (details[j].Owner == owner)
+                        {
+                            tasks += (tasks.Length > 0 ? "/" : "") + details[j].Explain();
+                        }
+                    }
+                }
+
+                string lod;
+                try
+                {
+                    Sim sim = new ObjectGuid(owner).ObjectFromId<Sim>();
+                    lod = sim == null || sim.HasBeenDestroyed ? "gone" : sim.Autonomy == null ? "?" : sim.Autonomy.GetCachedHighLODValue ? "high" : "low";
+                }
+                catch (Exception)
+                {
+                    lod = "?";
+                }
+
+                text += (text.Length > 0 ? "+" : "") + owner.ToString(c) + "@" + name + ":lod-" + lod + ":"
+                    + (unread ?? (tasks.Length > 0 ? tasks : "no-task"));
+            }
+
+            return text.Length == 0 ? "-" : text.Replace(' ', '_').Replace(',', '/').Replace(';', '/').Replace('=', '-');
+        }
+
         private static ulong Resolve(ulong wire) { return PresentationApi.ReplayObject(wire).Value; }
         private static bool IsSim(ulong local) { return new ObjectGuid(local).ObjectFromId<Sim>() != null; }
         internal static bool Replay(string[] fields) { return sCoordinator.Replay(fields); }

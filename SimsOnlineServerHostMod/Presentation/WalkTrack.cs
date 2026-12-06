@@ -4,35 +4,24 @@ using System;
 
 namespace SimsOnline.Presentation
 {
-    // walk.track (Round 1 travel experiment, 2026-11-16; internal documentation
-    // section 4). The copy of a walking Sim takes its place from the server's own trajectory, not from its own route
-    // follower, for as long as its own route runs: each simulator update the copy is put where the server's Sim was
-    // walk.track-delay-ms ago on the stream's timeline (the Pz positions as the playout applied them), never further
-    // from where it was put the update before than walk.track-max-step, and it faces the way it moves, turning at most
-    // walk.track-turn-dps. The copy's route keeps running (sim.IsRouting stays true, so the scorer still reads a walk),
-    // its steering and its own stop decide nothing about where the copy is. A copy that is not routing, is carried (a car
-    // seat, a slot) or is in a stair climb is left alone: the tracker never moves a copy that has no route.
+    // The walk track (Round 1 travel experiment, 2026-11-16; internal documentation
+    // section 4), the only way a copy walks: the copy of a walking Sim takes its place and facing from the server's own
+    // record of the walk (Rm, RouteMotionRecorder, the IWorld seam), not from its own route follower: each simulator
+    // update the copy is put where the server's Sim was one line delay ago on the stream's timeline, never further from
+    // where it was put the update before than walk.track-max-step, and it faces as the record says. The copy's route
+    // keeps running only so its legs animate (its root motion is off while the record is played); its steering and its
+    // own stop decide nothing about where the copy is. A copy that is not routing, is carried (a car seat, a slot) or is
+    // in a stair climb is left alone: the tracker never moves a copy that has no route (it only faces one that stands
+    // where the record turns in place, StandingFacing).
     //
-    // Why (the decode of the recent valid failures): the copy's own route decides where it is at the boundaries of the
-    // server's walk. 190512: the server's walk was stopped by an obstacle 1257.76; the copy's route walked on 0.41 m to
-    // its stair slot and was put back with no route (slide and teleport). 155347: the server re-routed round an obstacle
-    // 94 ms into a walk; the copy's own plan went the other way (snap turn, 0.60 m step, 0.48x pace). The follower
-    // (walk.follow) cannot close that: it gives at most 1/8 of the copy's own stride, and nothing while a stop runs.
+    // The buffer never joins points across a jump, and a new walk keeps the points it continues (a mid-walk re-route)
+    // and drops the ones it does not (a get-out): Rs replays before the same batch's points, so the newest point at a
+    // walk's start can still be from before a placement (the taxi's get-out puts the copy 6.87 m from its car seat).
     //
-    // The stream's cadence (review of b3e12add): the server publishes a Sim's place (Pz, PublishPositions) at most once
-    // per observe cycle, every 250 ms (PushObserveInterval, and the recorder dump's 250 ms), not once a tick. The delay
-    // must stay above that interval plus the batch jitter, or the delayed time runs past the newest point for part of
-    // every cycle and the copy stands still there (100 ms: 150 ms of every 250 ms still, motion_watch stutter 5 times a
-    // second). And in each cycle PublishRoutes runs before PublishPositions, so a new walk's Rs replays before that
-    // batch's Pz: the newest point at the walk's start can still be from before a placement (the taxi's get-out puts the
-    // copy 6.87 m from its car seat). The buffer therefore never joins points across a jump, and a new walk keeps the
-    // points it continues (a mid-walk re-route) and drops the ones it does not (a get-out).
-    //
-    // This file is the decision only: the buffer of the server's points, one update's move and turn, and when the walk's
-    // end is reached. Walks.cs applies it.
+    // This file is the decision only: the buffer of the server's points, one update's move, and when the walk's end is
+    // reached. Walks.cs applies it.
     internal enum WalkTrackAction
     {
-        Off = 0,      // walk.track is 0: nothing is read, nothing moves (the build behaves as without the experiment)
         Skip = 1,     // the copy is not routing, is carried or climbs stairs: left to the game and the walk's end
         NoData = 2,   // no server point for this Sim, or a place that is not a number
         Hold = 3,     // the copy is where the server's Sim was (within DeadZone): not moved
@@ -57,7 +46,8 @@ namespace SimsOnline.Presentation
         Seeded = 0,     // nothing buffered: the copy's place now is the first point
         Kept = 1,       // the buffered points run on from where the copy is (a re-route mid-walk): kept, no freeze
         Pruned = 2,     // the buffered points are away from the copy (from before a get-out or a placement): dropped
-        Reseeded = 3    // the buffered points are old (the Sim stood): dropped, the copy's place now is the first point
+        Reseeded = 3,   // the buffered points are old (the Sim stood): dropped, the copy's place now is the first point
+        Trimmed = 4     // an earlier walk's points sat before a stand: dropped; this walk's own (taken on arrival) kept
     }
 
     internal struct WalkTrackStep
@@ -79,6 +69,9 @@ namespace SimsOnline.Presentation
         // The recorded facing with each point (Rm's fx, fz); NaN when the point carries none (Pz, a seed, a stand point).
         private readonly float[] mFx = new float[Capacity];
         private readonly float[] mFz = new float[Capacity];
+        // The recorded height with each point (Rm's y); NaN when the point carries none (a seed, a stand point of a point
+        // without one). The copy is placed at it, so a stair leg plays on the server's floor.
+        private readonly float[] mY = new float[Capacity];
         private int mStart;
         private int mCount;
 
@@ -110,6 +103,17 @@ namespace SimsOnline.Presentation
         // The same with the record's facing at the point (NaN, NaN: none).
         public WalkTrackAdd Add(long ms, float x, float z, float fx, float fz)
         {
+            return Add(ms, x, float.NaN, z, fx, fz);
+        }
+
+        // The same with the record's height at the point (NaN: none).
+        public WalkTrackAdd Add(long ms, float x, float y, float z, float fx, float fz)
+        {
+            if (float.IsInfinity(y))
+            {
+                y = float.NaN;
+            }
+
             if (float.IsNaN(x) || float.IsNaN(z) || float.IsInfinity(x) || float.IsInfinity(z))
             {
                 return WalkTrackAdd.Dropped;
@@ -126,7 +130,7 @@ namespace SimsOnline.Presentation
                 if (d > WalkTrack.JumpMetres && (dt <= 0L || d / (dt / 1000f) > WalkTrack.JumpSpeed))
                 {
                     Clear();
-                    Append(ms, x, z, fx, fz);
+                    Append(ms, x, y, z, fx, fz);
                     return WalkTrackAdd.Jumped;
                 }
 
@@ -135,13 +139,14 @@ namespace SimsOnline.Presentation
                     // The walk's seed (the copy's place at Rs) and the same batch's Pz: the server's Sim already walked
                     // d since its walk began, so the seed is put that walk's time earlier and the line is walked at pace.
                     mMs[last] = ms - WalkTrack.LeadMs(d);
-                    Append(ms, x, z, fx, fz);
+                    Append(ms, x, y, z, fx, fz);
                     return WalkTrackAdd.Restamped;
                 }
 
                 if (dt <= 0L)
                 {
                     mX[last] = x;
+                    mY[last] = y;
                     mZ[last] = z;
                     mFx[last] = fx;
                     mFz[last] = fz;
@@ -153,28 +158,31 @@ namespace SimsOnline.Presentation
                     if (d > WalkTrack.JumpMetres)
                     {
                         Clear(); // stood, then somewhere else: nothing to walk between
-                        Append(ms, x, z, fx, fz);
+                        Append(ms, x, y, z, fx, fz);
                         return WalkTrackAdd.Jumped;
                     }
 
                     if (d > WalkTrack.DeadZone)
                     {
-                        Append(ms - WalkTrack.LeadMs(d), mX[last], mZ[last], mFx[last], mFz[last]);
+                        // Where the Sim stood, with no facing: what it faced while it stood is not recorded (a get-up slide
+                        // turns it without a walk). Mid-walk FacingAt then reads the point before the pause, the same
+                        // facing as before; at a new walk StartWalk drops that older walk, so nothing stale is faced.
+                        Append(ms - WalkTrack.LeadMs(d), mX[last], mY[last], mZ[last], float.NaN, float.NaN);
                         result = WalkTrackAdd.Stood;
                     }
                 }
             }
 
-            Append(ms, x, z, fx, fz);
+            Append(ms, x, y, z, fx, fz);
             return result;
         }
 
         private void Append(long ms, float x, float z)
         {
-            Append(ms, x, z, float.NaN, float.NaN);
+            Append(ms, x, float.NaN, z, float.NaN, float.NaN);
         }
 
-        private void Append(long ms, float x, float z, float fx, float fz)
+        private void Append(long ms, float x, float y, float z, float fx, float fz)
         {
             if (mCount == Capacity)
             {
@@ -185,6 +193,7 @@ namespace SimsOnline.Presentation
             int at = Index(mCount);
             mMs[at] = ms;
             mX[at] = x;
+            mY[at] = y;
             mZ[at] = z;
             mFx[at] = fx;
             mFz[at] = fz;
@@ -217,6 +226,18 @@ namespace SimsOnline.Presentation
                 return WalkTrackStart.Seeded;
             }
 
+            // This walk's record is taken on arrival (TakeRouteMotion), ahead of its delayed Rs, so the newest point is
+            // fresh even when an earlier walk's points sit behind it. A gap over StaleMs between two points is a stand:
+            // what came before it is another walk, and its facing is not this one's (late-join-bed, suite
+            // 20261205-234018: the walk into the bed ended about 1 cm from where the get-up slide left the copy, the
+            // points were kept, and FacingAt at the delayed time gave that walk's facing, 180 degrees off).
+            bool trimmed = DropBeforeLastStand() > 0;
+            if (mCount == 0)
+            {
+                Append(nowMs, x, z);
+                return WalkTrackStart.Reseeded;
+            }
+
             long delay = WalkTrack.DelayOf(delayMs);
             float tx;
             float tz;
@@ -236,25 +257,24 @@ namespace SimsOnline.Presentation
                 return WalkTrackStart.Reseeded;
             }
 
-            return WalkTrackStart.Kept;
+            return trimmed ? WalkTrackStart.Trimmed : WalkTrackStart.Kept;
         }
 
-        // A new walk keeps only the newest point (kept for callers and tests from b3e12add).
-        public void KeepNewest()
+        // Drops every point before the newest gap of more than WalkTrack.StaleMs (the server sends no point while its Sim
+        // stands). The number dropped.
+        private int DropBeforeLastStand()
         {
-            if (mCount <= 1)
+            for (int i = mCount - 1; i > 0; i--)
             {
-                return;
+                if (mMs[Index(i)] - mMs[Index(i - 1)] > WalkTrack.StaleMs)
+                {
+                    mStart = Index(i);
+                    mCount -= i;
+                    return i;
+                }
             }
 
-            int last = Index(mCount - 1);
-            long ms = mMs[last];
-            float x = mX[last];
-            float z = mZ[last];
-            float fx = mFx[last];
-            float fz = mFz[last];
-            Clear();
-            Append(ms, x, z, fx, fz);
+            return 0;
         }
 
         // The server's Sim at ms: between two points, on the straight line between them by time; before the oldest,
@@ -303,12 +323,130 @@ namespace SimsOnline.Presentation
             return true;
         }
 
+        // The record's path left after ms: from the server's Sim at ms (At) along the buffered points to the newest one. 0
+        // when ms is at or after the newest point or nothing is buffered. Points the server has not sent yet are not in it.
+        public float PathAfter(long ms)
+        {
+            float x;
+            float z;
+            if (!At(ms, out x, out z))
+            {
+                return 0f;
+            }
+
+            float length = 0f;
+            for (int i = 0; i < mCount; i++)
+            {
+                int at = Index(i);
+                if (mMs[at] <= ms)
+                {
+                    continue;
+                }
+
+                length += WalkTrack.Distance(x, z, mX[at], mZ[at]);
+                x = mX[at];
+                z = mZ[at];
+            }
+
+            return length;
+        }
+
         // The server's Sim's facing at ms: the record's facing of the newest point at or before ms that carries one
         // (points come a simulator update apart, so no blend). False when no such point is buffered.
         public bool FacingAt(long ms, out float fx, out float fz)
         {
+            long pointMs;
+            return FacingAt(ms, out fx, out fz, out pointMs);
+        }
+
+        // The next facing the copy takes from the record (2026-12-06, walk-track start rule): the record's facings in
+        // order, never further in one update than the record's own largest step among the samples this update covers.
+        // The span is the facing points after cursorMs (the last sample the copy took; 0: none yet this walk) up to atMs
+        // (the delayed time). Its bound is the largest turn between two consecutive points of the span, the server's own
+        // largest turn in one of its updates. The copy takes the latest point of the span within that bound of its own
+        // facing (copyFx, copyFz): at once over a straight record, at the record's own speed through a turn. With none
+        // within it (the copy disagreed with the record before the span began), the span's first point, the record's next
+        // facing. With no point after the cursor: the newest facing at or before atMs, as FacingAt. A walk that starts
+        // late (two-social-cut, suite 11: the copy's walk began 396 ms after the server's) then plays the opening turn
+        // instead of taking the delayed facing in one update (48 degrees in 34 ms). False: no facing at all.
+        public bool NextFacing(long cursorMs, long atMs, float copyFx, float copyFz, out float fx, out float fz, out long pointMs)
+        {
             fx = 0f;
             fz = 0f;
+            pointMs = 0L;
+            int first = -1;
+            int last = -1;
+            int spanPoints = 0;
+            float bound = 0f;
+            float prevX = float.NaN;
+            float prevZ = float.NaN;
+            for (int i = 0; i < mCount; i++)
+            {
+                int at = Index(i);
+                if (mMs[at] <= cursorMs || mMs[at] > atMs || float.IsNaN(mFx[at]) || float.IsNaN(mFz[at]))
+                {
+                    continue;
+                }
+
+                if (first < 0)
+                {
+                    first = at;
+                }
+                else
+                {
+                    float step = WalkTrack.TurnDegrees(prevX, prevZ, mFx[at], mFz[at]);
+                    if (step > bound)
+                    {
+                        bound = step;
+                    }
+                }
+
+                prevX = mFx[at];
+                prevZ = mFz[at];
+                last = at;
+                spanPoints++;
+            }
+
+            if (first < 0)
+            {
+                return FacingAt(atMs, out fx, out fz, out pointMs);
+            }
+
+            int take = first;
+            if (spanPoints > 1 && WalkTrack.IsGroundDirection(copyFx, copyFz))
+            {
+                for (int i = mCount - 1; i >= 0; i--)
+                {
+                    int at = Index(i);
+                    if (mMs[at] <= cursorMs || mMs[at] > atMs || float.IsNaN(mFx[at]) || float.IsNaN(mFz[at]))
+                    {
+                        continue;
+                    }
+
+                    if (WalkTrack.TurnDegrees(copyFx, copyFz, mFx[at], mFz[at]) <= bound)
+                    {
+                        take = at;
+                        break;
+                    }
+                }
+            }
+            else if (spanPoints == 1)
+            {
+                take = last;
+            }
+
+            fx = mFx[take];
+            fz = mFz[take];
+            pointMs = mMs[take];
+            return true;
+        }
+
+        // The same, with the time of the point the facing is from.
+        public bool FacingAt(long ms, out float fx, out float fz, out long pointMs)
+        {
+            fx = 0f;
+            fz = 0f;
+            pointMs = 0L;
             for (int i = mCount - 1; i >= 0; i--)
             {
                 int at = Index(i);
@@ -316,32 +454,235 @@ namespace SimsOnline.Presentation
                 {
                     fx = mFx[at];
                     fz = mFz[at];
+                    pointMs = mMs[at];
                     return true;
                 }
             }
 
             return false;
         }
+
+        // The server's Sim's height at ms, as At places it: between two points that both carry a height, on the line
+        // between them by time; with one of them carrying one, that one; before the oldest or after the newest, that
+        // point's. False when the points around ms carry none (the copy then keeps its own height).
+        public bool HeightAt(long ms, out float y)
+        {
+            y = float.NaN;
+            if (mCount == 0)
+            {
+                return false;
+            }
+
+            int first = Index(0);
+            int newest = Index(mCount - 1);
+            if (ms <= mMs[first])
+            {
+                y = mY[first];
+            }
+            else if (ms >= mMs[newest])
+            {
+                y = mY[newest];
+            }
+            else
+            {
+                for (int i = mCount - 1; i > 0; i--)
+                {
+                    int b = Index(i);
+                    int a = Index(i - 1);
+                    if (mMs[a] <= ms && ms <= mMs[b])
+                    {
+                        bool hasA = !float.IsNaN(mY[a]);
+                        bool hasB = !float.IsNaN(mY[b]);
+                        if (hasA && hasB)
+                        {
+                            long span = mMs[b] - mMs[a];
+                            float t = span <= 0L ? 1f : (float)(ms - mMs[a]) / (float)span;
+                            y = mY[a] + (mY[b] - mY[a]) * t;
+                        }
+                        else
+                        {
+                            y = hasB ? mY[b] : mY[a];
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            return !float.IsNaN(y);
+        }
     }
 
     internal static class WalkTrack
     {
+        // A portal leg (a door, a stair leg) no longer closes the walk window: the record carries the server's Sim's height
+        // (Rm's y), so it places the copy on the stairs as it does through a door (the client is a display, user
+        // decision 2026-11-16; stairs-sit, suites 20261205-204954 and -222342: the copy's own stair leg died in its first
+        // route action and the x,z-only record left it a floor low).
+        // A new walk arrives while the copy's route for the last one still runs. The copy finishes that route first only
+        // when it is on the server's path, the new walk has a path, and the server's Sim reached the last walk's goal
+        // (or is still walking to it). A walk the server stopped short has a goal nobody reached: the new walk replaces it.
+        public static bool FinishesRunningRoute(bool runningFromPath, bool newHasPath, bool previousStoppedShort)
+        {
+            return runningFromPath && newHasPath && !previousStoppedShort;
+        }
+
         // Closer than this the copy is where the server's Sim was: not moved (a stand, rounding).
         public const float DeadZone = 0.005f;
+        // Report-only: a routing copy whose shown time is this far past its record's newest point is holding on the end
+        // of a record that stopped growing (the motion watch notes it once per gap; nothing is moved by it).
+        public const long RecordGapNoteMs = 150L;
+
+        // True when the time the copy shows (nowMs less the delay) is RecordGapNoteMs or more past the newest point:
+        // the record of a walk still running stopped growing on this client.
+        public static bool PastRecord(long nowMs, float delayMs, long newestMs)
+        {
+            return newestMs > 0L && nowMs - DelayOf(delayMs) - newestMs >= RecordGapNoteMs;
+        }
         // A tick's move never reaches the scorer's teleport floor (scripts/motion_watch.py: over 0.25 m and 6 m/s).
         public const float StepCeiling = 0.24f;
+
+        // Between two of the walk track's updates a routing copy moved further than any update's step: another writer
+        // placed it. Suites 8 and 10 (2026-12-06): the copy's own route put it back on a door's entry for one sample as
+        // the door leg handed over to the next walking leg (docs/design/copy-walk-door-handoff.md).
+        public static bool IsOtherPlacement(bool routing, float drift)
+        {
+            return routing && drift > StepCeiling;
+        }
+
+        // ---- The door leg reading (docs/design/copy-walk-door-handoff.md, "Still open") ----------------------------
+        // At a door's hand-off the copy's native follower writes the door's anchor: its door traversal added no movement.
+        // Each door leg of a copy walk is summed up at its end so every suite says which of the three candidates holds:
+        // (1) the traversal does not move the follower, (2) the follower waits at the door, (3) the follower measures
+        // itself against the copy and the walk track holds the copy off the door's lane.
+
+        // How far a point is from the segment a-b (x,z), and how far along it its foot lies (clamped to the segment).
+        public static float SegmentOffset(float px, float pz, float ax, float az, float bx, float bz)
+        {
+            float along = SegmentProgress(px, pz, ax, az, bx, bz);
+            float len = Distance(ax, az, bx, bz);
+            if (len < 0.0001f)
+            {
+                return Distance(px, pz, ax, az);
+            }
+
+            float fx = ax + (bx - ax) * along / len;
+            float fz = az + (bz - az) * along / len;
+            return Distance(px, pz, fx, fz);
+        }
+
+        public static float SegmentProgress(float px, float pz, float ax, float az, float bx, float bz)
+        {
+            float dx = bx - ax;
+            float dz = bz - az;
+            float len = (float)Math.Sqrt(dx * dx + dz * dz);
+            if (len < 0.0001f)
+            {
+                return 0f;
+            }
+
+            float along = ((px - ax) * dx + (pz - az) * dz) / len;
+            return along < 0f ? 0f : (along > len ? len : along);
+        }
+
+        // Route event types (RouteEvent.tEventType) that say the follower waited or was held at the door.
+        public static bool IsDoorWaitEvent(int type)
+        {
+            return type == 9 || type == 13 || type == 16 || type == 17 || type == 18; // NeedReplan, ApproachingPortalObject,
+            // AtPortalObject, EncounteredObstacles, DestinationObstructed
+        }
+
+        // The record's writers on a copy that is not walking (the walk window playing out, and the standing facing,
+        // StandStep) give the copy to the stream's clip while the stream animates it through an acquired machine: the
+        // same rule as the position mirror and reconcile (mirror.anim-hold). Never animated reads as a very large age.
+        // (docs/design/copy-walk-window-clip.md)
+        public static bool RecordYieldsToClip(double msSinceStreamAnimated, double holdMs)
+        {
+            return msSinceStreamAnimated >= 0.0 && msSinceStreamAnimated < holdMs;
+        }
+
+        // The smallest turn of the copy, between two of the window's updates, that is another writer's and not the
+        // float rounding of the window's own SetForward read back.
+        public const float ClipTurnDegrees = 0.25f;
+
+        // A walk the copy could not lay (Authority.Lay's not-laid word: off-goal, far, type, no-path, refused-..., here)
+        // still has the server's record: the walk window opens at once and places and faces the copy from it, as on a laid
+        // walk's last stretch. Without it nothing moved a copy that does not route (Decide skips one), and the
+        // reconciler placed it after the fact. Suite 12 and 13 fridge-snack, every client (motion 093432, 111147 and
+        // their -c2/-c3): the server's 3.4 m walk to the fridge ended 2.55 m from the walk's goal (off-goal); the copy
+        // stood, then "reconcile place" moved it 1-2 m and "reconcile resync" 1.3-1.65 m with a 60-67 deg turn. A
+        // vehicle leg keeps its window shut: the copy rides, and the attachment places it.
+        // (docs/design/copy-walk-not-laid.md)
+        public static bool NotLaidWindowOpens(string why)
+        {
+            return why != "vehicle";
+        }
+
+        // The walk window gives the copy to the stream's clip only when a clip moves or turns it: the stream animates
+        // the copy (RecordYieldsToClip) and, since the window's last update, the copy moved at least DeadZone or turned
+        // at least ClipTurnDegrees from where the window left it. A clip that leaves the root alone (the standing idle
+        // the stream replays between a walk and the interaction after it) does not end the record: the window plays it
+        // out, the server's turn in place and its end facing included. Suite 13 two-chairs (motion 114154-c2): the
+        // window closed at the replayed idle, before the record's 65 deg turn to the chair was shown; the sit started
+        // facing the walk's last heading and its root motion left the copy 0.70 m off the server's Sim.
+        // (docs/design/copy-walk-end-facing.md)
+        public static bool WindowYieldsToClip(double msSinceStreamAnimated, double holdMs, float movedMetres, float turnedDegrees)
+        {
+            return RecordYieldsToClip(msSinceStreamAnimated, holdMs)
+                && (movedMetres >= DeadZone || turnedDegrees >= ClipTurnDegrees);
+        }
+
+        // The record ends the copy's walk when the server's walk was cut: an end line (Rx) whose "by" is inactive (the
+        // server's route went inactive short of its goal, not arrived and not a Stop the copy replays at the same point)
+        // stops the copy's own walk at the one place Rx is applied. Its runner's return then clears the walk, and the
+        // position mirror has no stale walk to wait on (suite 10, two-park-meet: client 1's Iliana stood 329 m off where
+        // a stairs walk the server cut at 20:13:43 had left her, every Pz deferred to a settle that never came).
+        public static bool ServerCutEndsCopyWalk(string by, bool running, bool stopRequested)
+        {
+            return by == "inactive" && running && !stopRequested;
+        }
+
+        // A leg the copy's own route traverses natively, on its own root motion: a stair leg (climb lines, a stop hold, a
+        // stair object) or a door (a leg whose route starts with a portal path). The walk window closes (root motion back
+        // on) and the tracker skips while it runs, so the traversal moves the copy and the follower's hand-off writes where
+        // the copy is, not the door's anchor (suite 11: 1.4 to 2.5 m jumps back with root motion off). One rule for every
+        // portal leg, not a door case; the record takes over again at the leg's end.
+        public static bool NativePortalLeg(bool climbLines, bool stopHeld, bool onStairs, bool portalPath)
+        {
+            return climbLines || stopHeld || onStairs || portalPath;
+        }
+
+        public const float DoorMovedMetres = 0.30f;
+        public const float DoorOffLaneMetres = 0.30f;
+
+        // The reading of one door leg: the follower's own movement along the door's lane (progress, metres), whether it
+        // waited (a wait-type route event, or an approach the door never completed) and the copy's largest distance from
+        // the lane while the walk track placed it.
+        public static string DoorLegVerdict(float followerProgress, bool waited, float copyOffLane)
+        {
+            if (followerProgress >= DoorMovedMetres)
+            {
+                return "follower walked the door (not 1 or 2)" + (copyOffLane > DoorOffLaneMetres ? ", copy off the lane" : "");
+            }
+
+            if (waited)
+            {
+                return "candidate 2: the follower stood and waited at the door";
+            }
+
+            if (copyOffLane > DoorOffLaneMetres)
+            {
+                return "candidate 3: the follower stood, the copy was off the door's lane";
+            }
+
+            return "candidate 1: the follower stood with no wait, the copy on the lane (the traversal did not move it)";
+        }
         public const float DefaultMaxStep = 0.18f;
         public const float DefaultMaxGap = 3f;
         // The server's Pz cadence (PublishPositions once per 250 ms observe cycle) plus batch jitter and a tick: under
         // 250 + 2 x 30 + 33 the copy stands still at the newest point for part of every cycle (stutter).
         public const float PublishIntervalMs = 250f;
         public const float DefaultDelayMs = 350f;
-        // A turn of at most this many degrees a second: 30 degrees in 100 ms, under the scorer's snap turn (45 in one
-        // update under 100 ms) with a 1.5x margin.
-        public const float DefaultTurnDps = 300f;
-        public const float TurnDtCapMs = 100f;
-        // A move this short gives no direction to face (rounding, a stand).
-        public const float TurnFloor = 0.01f;
         // Buffer continuity: no walk or run covers JumpMetres at over JumpSpeed (6 m/s, the scorer's teleport speed).
         public const float JumpMetres = 1.5f;
         public const float JumpSpeed = 6f;
@@ -357,6 +698,11 @@ namespace SimsOnline.Presentation
         // anyway (the walk's end places what is left).
         public const float EndTolerance = 0.02f;
         public const float DefaultDrainGraceMs = 1000f;
+        // A copy that is not routing faces the record only where the record is (StandingFacing): within this of the
+        // copy's place (the position mirror's rest tolerance is well inside it; a placement elsewhere is not a turn).
+        public const float StandMetres = 0.5f;
+        // Within this of the record's facing the copy already faces it: nothing is set.
+        public const float StandFacedDegrees = 0.5f;
         public const float OutOfWorldCoordFloor = -10000f;
         public const long MaxStartLeadMs = 5000L;
         public const int MaxStartLeadLoops = 300;
@@ -371,33 +717,6 @@ namespace SimsOnline.Presentation
         {
             return IsFiniteNumber(x) && IsFiniteNumber(y) && IsFiniteNumber(z)
                 && x > OutOfWorldCoordFloor && y > OutOfWorldCoordFloor && z > OutOfWorldCoordFloor;
-        }
-
-        // True when a walk-end snap would disturb a chair/object posture transition or emit a sub-deadband slot jump.
-        public static bool ShouldSkipWalkEndSnap(float off, float snapDistance, float deadband, float postureSnapDistance,
-            bool hasDestSlot, bool onObject, bool postureClip, bool recentlyPostured, bool serverStanding, bool copyStanding)
-        {
-            if (!IsFiniteNumber(off) || off <= snapDistance)
-            {
-                return true;
-            }
-
-            if (onObject && off <= postureSnapDistance)
-            {
-                return true;
-            }
-
-            if (postureClip || (!serverStanding && recentlyPostured))
-            {
-                return true;
-            }
-
-            if (!copyStanding && off <= postureSnapDistance)
-            {
-                return true;
-            }
-
-            return hasDestSlot && off <= deadband;
         }
 
         // True when a non-walk reconcile placement would emit a sub-deadband jump or snap mid-posture/chair clip.
@@ -461,16 +780,12 @@ namespace SimsOnline.Presentation
             return elapsedSinceReceivedMs >= 0L && elapsedSinceReceivedMs < cap;
         }
 
-        public static bool On(double tunable)
+        // The height the tracker places the copy at for the delayed time ms: the record's (WalkTrackBuffer.HeightAt), or the
+        // copy's own when the record carries none there.
+        public static float PlaceHeight(WalkTrackBuffer buffer, long ms, float ownY)
         {
-            return tunable >= 1.0;
-        }
-
-        // walk.track 2: tracking, and the copy's root motion off while the tracker plays a recorded walk (the walk window,
-        // SimLink's RootMotion; dev-docs walking-copy-root-motion-switch-2026-12-05). The copy then faces the record.
-        public static bool SwitchOn(double tunable)
-        {
-            return tunable >= 2.0;
+            float y;
+            return buffer != null && buffer.HeightAt(ms, out y) && IsFiniteNumber(y) && y > OutOfWorldCoordFloor ? y : ownY;
         }
 
         public static long DelayOf(float delayMs)
@@ -499,16 +814,10 @@ namespace SimsOnline.Presentation
         // update: the copy's place now counts). The move is bounded around that place, so the game's own step this
         // update and the tracker's together stay under maxStep (clamped to StepCeiling). The give-up gap is measured from
         // that place too, so the game's own route moving the copy between two updates never ends the tracking.
-        public static WalkTrackStep Decide(double tunable, bool routing, bool carried, bool climbing, WalkTrackBuffer buffer,
+        public static WalkTrackStep Decide(bool routing, bool carried, bool climbing, WalkTrackBuffer buffer,
             long nowMs, float delayMs, float copyX, float copyZ, bool hasPrev, float prevX, float prevZ, float maxStep, float maxGap)
         {
             WalkTrackStep result = new WalkTrackStep();
-            result.Action = WalkTrackAction.Off;
-            if (!On(tunable))
-            {
-                return result;
-            }
-
             if (!routing || carried || climbing)
             {
                 result.Action = WalkTrackAction.Skip;
@@ -565,42 +874,6 @@ namespace SimsOnline.Presentation
             return result;
         }
 
-        // The facing after a move of (moveX, moveZ) from facing (fx, fz), dtMs after the last turn: toward the move, at
-        // most turnDps degrees a second (dtMs capped at TurnDtCapMs, so one update never turns more than turnDps / 10). A
-        // move under TurnFloor, or a facing that is not a unit direction on the ground, keeps (fx, fz) and returns false.
-        // Headings as the scorer reads them: atan2(fx, fz).
-        public static bool Turn(float fx, float fz, float moveX, float moveZ, float dtMs, float turnDps, out float outX, out float outZ)
-        {
-            outX = fx;
-            outZ = fz;
-            float move = (float)Math.Sqrt(moveX * moveX + moveZ * moveZ);
-            float len = (float)Math.Sqrt(fx * fx + fz * fz);
-            if (!IsFiniteNumber(move) || move < TurnFloor || !IsFiniteNumber(len) || len < 0.1f)
-            {
-                return false;
-            }
-
-            double from = Math.Atan2(fx, fz);
-            double want = Math.Atan2(moveX, moveZ);
-            double diff = want - from;
-            while (diff > Math.PI) diff -= 2.0 * Math.PI;
-            while (diff < -Math.PI) diff += 2.0 * Math.PI;
-            float rate = float.IsNaN(turnDps) || turnDps <= 0f ? DefaultTurnDps : turnDps;
-            float dt = float.IsNaN(dtMs) || dtMs < 0f ? 0f : Math.Min(dtMs, TurnDtCapMs);
-            double most = rate * (dt / 1000.0) * Math.PI / 180.0;
-            if (diff > most) diff = most;
-            if (diff < -most) diff = -most;
-            if (Math.Abs(diff) < 1e-6)
-            {
-                return false;
-            }
-
-            double heading = from + diff;
-            outX = (float)Math.Sin(heading);
-            outZ = (float)Math.Cos(heading);
-            return true;
-        }
-
         // The degrees between two facings (0..180).
         public static float TurnDegrees(float ax, float az, float bx, float bz)
         {
@@ -627,6 +900,53 @@ namespace SimsOnline.Presentation
             return nowMs - DelayOf(delayMs) >= buffer.NewestMs && Distance(copyX, copyZ, buffer.NewestX, buffer.NewestZ) <= EndTolerance;
         }
 
+        // Whether a recorded route end (Re) ends the copy's walk, given the server's legs left with the current one (the
+        // path count of its latest Rs, CopyRoutePath.PathsLeft; -1: not known). Until 2026-12-06 this counted the copy's own
+        // route actions, which matched the server's legs only while the copy laid a leg per door path. The server walks a route through a door or stair as one Route.Start per leg, and its
+        // follower reports AtDestination (5) at the end of every leg, not only the last. The copy's route is laid for the
+        // whole walk, so while a leg follows the one it is on (a door, a stair, the walk after it) an AtDestination is a
+        // point of the trajectory, as Stopped (3) already is; the walk ends on the last leg's end, or by its end line (Rx).
+        // Failed (6) ends the walk on any leg. Suite 12 (run 20261206-092025): carry-paper and dj-booth, the copy's route
+        // stopped hard at the leg before each door ("the server's recorded end (route event 5)") while the server walked
+        // on through it; the walk track then gave up 3 m behind and the copy's own route turned it 73 to 142 degrees.
+        // At a server leg's end that is not the walk's end (RecordedEndEndsWalk false), the copy's route hands its walking
+        // leg off too when the copy is still on the walking path before a door: the record, not the copy's native
+        // follower, says when the copy reaches the door (the 12-04 decision: a copy's walk takes its place, facing and end
+        // from the record; its own route is only for legs). The walk track has the copy on the server's leg end at that
+        // moment, the door leg's start reads the object's own transform, and the door's end write then lands where the
+        // record is. Suite 12 sleep-bed client 2: the copy's follower took 6.8 s for the leg the server walked in 3.65 s,
+        // reached its door 3.4 s late, and the door's end write put the copy 5.42 m behind the walk track.
+        // A copy already on a door (portal path now) or past it has nothing to hand off.
+        // Metres a second over a leg (0 for no time), for the walking leg reading (Walks.NoteWalkLeg).
+        public static double Pace(float metres, double seconds)
+        {
+            return seconds > 0.0 && IsFiniteNumber(metres) ? metres / seconds : 0.0;
+        }
+
+        public static bool CopyLegHandsOff(bool copyOnWalkingPath, bool copyNextPathIsPortal)
+        {
+            return copyOnWalkingPath && copyNextPathIsPortal;
+        }
+
+        // The last leg's twin of CopyLegHandsOff (suite 13 two-nap-refused, motion 121523). On the copy's last walking leg
+        // of the server's last leg, the copy's follower runs on its own clock while the walk track places the copy from the
+        // record. When the follower's path left is shorter than the record's, the follower is ahead and would finish
+        // first: its native arrival puts the Sim at the route's end while the record is still short of it (0.25 m in
+        // 121523). The leg ends then with the engine's own success kill, as at a door, and the walk track places the rest
+        // from the record. Two path lengths compared, no distance threshold. The record's path left counts only what the
+        // server has sent (and its end once known), so a record still arriving only makes the hand-off later.
+        public static bool LastLegHandsOff(bool copyOnLastWalkingLeg, int serverLegsLeft, float copyPathLeft, float recordPathLeft)
+        {
+            return copyOnLastWalkingLeg && serverLegsLeft == 1 && IsFiniteNumber(copyPathLeft) && IsFiniteNumber(recordPathLeft)
+                && copyPathLeft < recordPathLeft;
+        }
+
+        public static bool RecordedEndEndsWalk(uint type, int copyLegsLeft)
+        {
+            const uint AtDestination = 5u;
+            return type != AtDestination || copyLegsLeft <= 1;
+        }
+
         // The server's route follower ended the walk at (endX, endZ) at endMs on this client's timeline (Re, the IWorld
         // seam): the copy's walk ends when the delayed time has come to that moment and the tracker has put the copy on
         // that point. Both are the record's: no distance tolerance beyond DeadZone and no wait.
@@ -650,6 +970,48 @@ namespace SimsOnline.Presentation
 
             float length = (float)Math.Sqrt(fx * fx + fz * fz);
             return length > 0.5f && length < 1.5f;
+        }
+
+        // A copy that is not routing, at (x, z) facing (copyFx, copyFz), faces the record (2026-12-05, fast turns): the
+        // server's Sim turning in place sends its root every update like a walk (Rm, RouteRecorder.OpenTurn) and no Rs,
+        // so the copy has no walk of its own. Its facing is the record's at the walk's delay, from a point no older than
+        // StaleMs then (an older one is a past walk's, not this turn's), while the record's place then is within
+        // StandMetres of the copy. One recorded facing per update, no blend: the copy turns no faster than the server's
+        // Sim did. False: nothing to set (no recent facing, the record is somewhere else, or the copy already faces it).
+        public static bool StandingFacing(WalkTrackBuffer buffer, long nowMs, float delayMs, float x, float z, float copyFx,
+            float copyFz, out float fx, out float fz)
+        {
+            fx = 0f;
+            fz = 0f;
+            if (buffer == null || buffer.Count == 0 || !IsFiniteNumber(x) || !IsFiniteNumber(z))
+            {
+                return false;
+            }
+
+            long at = nowMs - DelayOf(delayMs);
+            long pointMs;
+            float rfx;
+            float rfz;
+            if (!buffer.FacingAt(at, out rfx, out rfz, out pointMs) || at - pointMs > StaleMs || !IsGroundDirection(rfx, rfz))
+            {
+                return false;
+            }
+
+            float px;
+            float pz;
+            if (!buffer.At(at, out px, out pz) || Distance(x, z, px, pz) > StandMetres)
+            {
+                return false;
+            }
+
+            if (IsGroundDirection(copyFx, copyFz) && TurnDegrees(copyFx, copyFz, rfx, rfz) <= StandFacedDegrees)
+            {
+                return false;
+            }
+
+            fx = rfx;
+            fz = rfz;
+            return true;
         }
 
         // The drain's bound: the server's walk ended endedMs ago and the copy has not reached its end within the delay

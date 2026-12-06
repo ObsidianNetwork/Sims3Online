@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using SimsOnline.DedicatedServer.Mirroring;
 using SimsOnline.DedicatedServer.Protocol;
+using SimsOnlineServerHost;
 
 namespace SimsOnline.Client;
 
@@ -34,6 +35,8 @@ public sealed class MirrorCoordinator
     private static readonly string PostedWorkMarker = new("(posted work)".ToCharArray());
 
     private readonly CoordinatorConfig _config;
+    private readonly VehicleReplayOrigins _vehicles;
+    private readonly bool _observeOnDrain;
     private readonly System.Collections.Concurrent.ConcurrentQueue<Func<CancellationToken, Task>> _posted = new();
 
     // Drift / resync state.
@@ -43,9 +46,13 @@ public sealed class MirrorCoordinator
     private readonly Dictionary<ulong, DateTime> _lastEntityBaselineAt = new();
     private bool _serverForceFullInFlight;    // suppresses client requests when ForceFull arrived (LP-6)
 
-    public MirrorCoordinator(CoordinatorConfig config)
+    public MirrorCoordinator(CoordinatorConfig config) : this(config, null) { }
+
+    internal MirrorCoordinator(CoordinatorConfig config, VehicleReplayOrigins? vehicles)
     {
         _config = config;
+        _vehicles = vehicles ?? new VehicleReplayOrigins();
+        _observeOnDrain = vehicles == null;
     }
 
     /// <summary>
@@ -214,6 +221,7 @@ public sealed class MirrorCoordinator
             if (batch.Count == 1)
             {
                 // Fast path: no coalescing.
+                if (_observeOnDrain) _vehicles.Observe(firstLine);
                 bool drift = await tryMirrorDispatch(mirrorEngine, firstLine, jsonStdout, cancellationToken, sendCommandAsync);
                 await HandleDriftAsync(drift, sendCommandAsync, jsonStdout, cancellationToken);
                 eventCount++;
@@ -371,9 +379,12 @@ public sealed class MirrorCoordinator
             else
             {
                 List<string> combined = pendingAnimations.SelectMany(static a => a.Lines).ToList();
-                IReadOnlyList<string> coalesced = combined.Count > 64
-                    ? StreamLineCoalescer.CoalesceBacklog(combined)
-                    : combined;
+                IReadOnlyList<string> coalesced = combined;
+                if (combined.Count > 64 && !pendingAnimations.Any(p => _vehicles.RequiresExactReplay(p.RawLine)))
+                {
+                    string firstWithRows = pendingAnimations.First(p => p.Lines.Count > 0).RawLine;
+                    coalesced = StreamLineCoalescer.CoalesceBacklog(combined, _vehicles.Before(firstWithRows));
+                }
                 dispatchLine = PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(coalesced));
             }
             List<string> rawLines = pendingAnimations.Select(static a => a.RawLine).ToList();
@@ -609,6 +620,7 @@ public sealed class MirrorCoordinator
 
             if (decoded is ServerEvent.SimAnimation animation)
             {
+                if (_observeOnDrain) _vehicles.Observe(item, animation);
                 if (animation.Lines.Count == 0 && mirrorEngine is { InteractionReplayEnabled: false })
                 {
                     pendingEmptyAnimations.Add(item);
@@ -878,13 +890,17 @@ public static class StreamLineCoalescer
 {
     private const float OutOfWorldCoordFloor = -10000f;
 
-    public static IReadOnlyList<string> CoalesceBacklog(IReadOnlyList<string> lines)
+    public static IReadOnlyList<string> CoalesceBacklog(IReadOnlyList<string> lines) =>
+        CoalesceBacklog(lines, new VehicleReplayOccupancy());
+
+    internal static IReadOnlyList<string> CoalesceBacklog(IReadOnlyList<string> lines, VehicleReplayOccupancy before)
     {
         if (lines.Count <= 1)
         {
             return lines;
         }
 
+        bool[] moving = before.Copy().MovingPoseRows(lines as IList<string> ?? lines.ToArray());
         Dictionary<string, bool> seenPose = new();
         List<string> reversed = new(lines.Count);
         bool hasKeptCkSinceContent = false;
@@ -928,7 +944,7 @@ public static class StreamLineCoalescer
             if (isPose)
             {
                 string key = kind + "|" + obj;
-                if (seenPose.ContainsKey(key))
+                if (seenPose.ContainsKey(key) && (moving.Length == 0 || !moving[i]))
                 {
                     continue;
                 }
@@ -1013,5 +1029,65 @@ public static class StreamLineCoalescer
 
         int end = line.IndexOf('|', start);
         return end < 0 ? line.Substring(start) : line.Substring(start, end - start);
+    }
+}
+
+// Capture occupancy before a queued envelope, in producer order. The receive thread
+// can already have seen a dismount by the time the drain processes the earlier ride.
+internal sealed class VehicleReplayOrigins
+{
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, VehicleReplayOccupancy> _starts = new();
+    private static readonly VehicleReplayOccupancy Empty = new();
+    private static readonly VehicleReplayOccupancy Exact = new();
+    private VehicleReplayOccupancy _current = Empty;
+
+    internal VehicleReplayOccupancy Before(string envelope) =>
+        _starts.TryGetValue(envelope, out var before) ? before : Empty;
+
+    internal bool RequiresExactReplay(string envelope) => ReferenceEquals(Before(envelope), Exact);
+    internal void PreserveReclaimed(string envelope) => _starts.AddOrUpdate(envelope, Exact);
+
+    internal string ReclaimedEnvelope(List<string> unreadRingRows, List<string> pendingHold, IReadOnlyList<string> newRows)
+    {
+        unreadRingRows.AddRange(pendingHold);
+        pendingHold.Clear();
+        unreadRingRows.AddRange(newRows);
+        string envelope = PublicProtocolCodec.EncodeEvent(new ServerEvent.SimAnimation(unreadRingRows));
+        PreserveReclaimed(envelope);
+        return envelope;
+    }
+
+    internal void Remember(string envelope, VehicleReplayOccupancy before)
+    {
+        if (before.HasHistory) _starts.AddOrUpdate(envelope, before);
+    }
+
+    internal VehicleReplayOccupancy Observe(string envelope, ServerEvent.SimAnimation? animation = null,
+        bool remember = true)
+    {
+        var before = _current;
+        if (animation == null && !envelope.Contains("\"sim_animation\"", StringComparison.Ordinal)) return before;
+        if (remember) Remember(envelope, before);
+        if (!before.MayChange(envelope)) return before;
+        if (animation == null)
+        {
+            try { animation = PublicProtocolCodec.DecodeEvent(envelope) as ServerEvent.SimAnimation; }
+            catch (JsonException) { return before; } // existing dispatch path diagnoses malformed input
+            catch (NotSupportedException) { return before; }
+        }
+        if (animation != null) _current = Advance(before, animation.Lines);
+        return before;
+    }
+
+    internal static VehicleReplayOccupancy Advance(VehicleReplayOccupancy before, IReadOnlyList<string> lines)
+    {
+        VehicleReplayOccupancy? changed = null;
+        foreach (var row in lines)
+        {
+            if (!(changed ?? before).WouldChange(row)) continue;
+            changed ??= before.Copy();
+            changed.Observe(row);
+        }
+        return changed ?? before;
     }
 }

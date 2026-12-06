@@ -191,10 +191,15 @@ namespace SimsOnlineServerHost
             // which SnapshotDriver carries right after those lines. Null until then.
             public int AdoptHead;
             public List<string> AdoptParams;
-            // driver reference lifetime (AcquireDriver..ReleaseDriver) vs completed machine state.
+            // driver reference lifetime (AcquireDriver..ReleaseDriver) vs completed machine state. Exited: the
+            // server's engine said the machine is finished (DriverFinished, never a state's name) and Xe went out; a new
+            // state or request makes it current again.
             public bool Exited;
-            public bool PendingExit;
             public bool HasActiveState;
+            // Server only: the interaction its host Sim was running when the game acquired it (null: none, or adopted).
+            // While that interaction still runs, the machine is in use even with nothing pending (DriverFinished): a
+            // looping DJ turntable machine read finished under DoPlay (suite 7 dj-booth, run 20261206-021809).
+            public object Interaction;
         }
 
         private const int EnteredCapacity = 8;
@@ -218,53 +223,9 @@ namespace SimsOnlineServerHost
             IdleReport = report;
         }
 
-        private static readonly Dictionary<uint, bool> sExitStates = BuildExitStates();
         private static FieldInfo sSmcDriver;
         private static FieldInfo sSmcDriverHandle;
         private static bool sSmcDriverFieldsResolved;
-
-        private static Dictionary<uint, bool> BuildExitStates()
-        {
-            Dictionary<uint, bool> map = new Dictionary<uint, bool>();
-            AddExitState(map, "exit");
-            AddExitState(map, "exit_standing");
-            AddExitState(map, "exitstanding");
-            AddExitState(map, "exit_sitting");
-            AddExitState(map, "exitsitting");
-            AddExitState(map, "exit_carry");
-            AddExitState(map, "exitcarry");
-            AddExitState(map, "exit_lying");
-            AddExitState(map, "exitlying");
-            AddExitState(map, "exit_seated");
-            AddExitState(map, "exitseated");
-            AddExitState(map, "exit_to_standing");
-            AddExitState(map, "exittostanding");
-            AddExitState(map, "exit_phone");
-            AddExitState(map, "exitphone");
-            AddExitState(map, "exit_shower");
-            AddExitState(map, "exitshower");
-            AddExitState(map, "exit_bed");
-            AddExitState(map, "exitbed");
-            AddExitState(map, "exit_toilet");
-            AddExitState(map, "exittoilet");
-            AddExitState(map, "exit_tub");
-            AddExitState(map, "exittub");
-            AddExitState(map, "exit_chair");
-            AddExitState(map, "exitchair");
-            AddExitState(map, "exit_sofa");
-            AddExitState(map, "exitsofa");
-            return map;
-        }
-
-        private static void AddExitState(Dictionary<uint, bool> map, string name)
-        {
-            map[ResourceUtils.HashString32(name)] = true;
-        }
-
-        internal static bool IsExitState(uint stateHash)
-        {
-            return stateHash != 0u && sExitStates.ContainsKey(stateHash);
-        }
 
         // Facial idles are a cosmetic layer the game's IdleManager plays for the Sims near its own camera, so each
         // process plays them for different Sims at different times (push-097..099: a Sim's latest state was a facial
@@ -768,6 +729,7 @@ namespace SimsOnlineServerHost
                 + ";calls=" + Calls.ToString(CultureInfo.InvariantCulture) + ";sequence=" + Sequence.ToString(CultureInfo.InvariantCulture)
                 + ";drivers=" + sDrivers.Count.ToString(CultureInfo.InvariantCulture) + ";actors=" + Actors.Count.ToString(CultureInfo.InvariantCulture)
                 + ";unknownDriverCalls=" + UnknownDriverCalls.ToString(CultureInfo.InvariantCulture)
+                + ";livenessExits=" + LivenessExits.ToString(CultureInfo.InvariantCulture)
                 + ";" + SacsSeedCopy.Describe() + ";" + SacsWalkerCopy.Describe() + ";" + SacsPicks.Describe() + ";" + SacsOrder.Describe() + ";" + SacsRandom.Describe()
                 + ";" + SacsGc.Describe() // the GC rate gate's counters for the gc series' gates
                 + ";" + SacsFreeRing.Describe() // the explicit-free ring's address and counters
@@ -895,7 +857,7 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
-                if (f[1] == "Vh" || f[1] == "Vp" || f[1] == "Vs" || f[1] == "Ve")
+                if (f[1] == "Vh" || f[1] == "Vs" || f[1] == "Ve")
                 {
                     ulong vehicleObject;
                     if (ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out vehicleObject)
@@ -909,7 +871,7 @@ namespace SimsOnlineServerHost
 
                 // item 4: slot attach / detach (SlotsRecorder) and prop visibility (H). Relevant when the
                 // object or its new parent is a target, or the object is a prop a target held.
-                if (f[1] == "T" || f[1] == "Tx" || f[1] == "B" || f[1] == "U" || f[1] == "H" || f[1] == "Hd" || f[1] == "Ou" || f[1] == "Qu" || f[1] == "Rt" || f[1] == "Rte" || f[1] == "Pz" || f[1] == "Po" || f[1] == "Pl" || f[1] == "Bf" || f[1] == "Rl" || f[1] == "Cv" || f[1] == "Vx" || f[1] == "An" || f[1] == "Wd" || f[1] == "Ob" || f[1] == "Rs" || f[1] == "Rx" || f[1] == "Rm" || f[1] == "Re" || f[1] == "Rh" || f[1] == "Ru" || f[1] == "Rn" || f[1] == "Au" || f[1] == "Rg" || f[1] == "Ci" || f[1] == "Iv" || f[1] == "Rf" || f[1] == "Us" || f[1] == "Lk")
+                if (f[1] == "T" || f[1] == "Tx" || f[1] == "B" || f[1] == "U" || f[1] == "H" || f[1] == "Hd" || f[1] == "Ou" || f[1] == "Qu" || f[1] == "Rt" || f[1] == "Rte" || f[1] == "Pz" || f[1] == "Po" || f[1] == "Pl" || f[1] == "Bf" || f[1] == "Rl" || f[1] == "Cv" || f[1] == "Vx" || f[1] == "An" || f[1] == "Wd" || f[1] == "Ob" || f[1] == "Rs" || f[1] == "Rx" || f[1] == "Rm" || f[1] == "Re" || f[1] == "Rh" || f[1] == "Ru" || f[1] == "Au" || f[1] == "Rg" || f[1] == "Ci" || f[1] == "Iv" || f[1] == "Rf" || f[1] == "Us" || f[1] == "Lk")
                 {
                     ulong obj;
                     ulong parent = 0uL;
@@ -919,7 +881,7 @@ namespace SimsOnlineServerHost
                     }
 
                     // T / Tx / B: the new parent; U: the parent it left. (Hd: f[2] is the Sim.)
-                    if (f[1] != "H" && f[1] != "Hd" && f[1] != "Ou" && f[1] != "Qu" && f[1] != "Rt" && f[1] != "Rte" && f[1] != "Pz" && f[1] != "Po" && f[1] != "Pl" && f[1] != "Bf" && f[1] != "Rl" && f[1] != "Cv" && f[1] != "Vx" && f[1] != "An" && f[1] != "Wd" && f[1] != "Ob" && f[1] != "Rs" && f[1] != "Rx" && f[1] != "Rm" && f[1] != "Re" && f[1] != "Rh" && f[1] != "Ru" && f[1] != "Rn" && f[1] != "Au" && f[1] != "Rg" && f[1] != "Ci" && f[1] != "Iv" && f[1] != "Rf" && f[1] != "Us" && f[1] != "Lk" && f.Length > 3)
+                    if (f[1] != "H" && f[1] != "Hd" && f[1] != "Ou" && f[1] != "Qu" && f[1] != "Rt" && f[1] != "Rte" && f[1] != "Pz" && f[1] != "Po" && f[1] != "Pl" && f[1] != "Bf" && f[1] != "Rl" && f[1] != "Cv" && f[1] != "Vx" && f[1] != "An" && f[1] != "Wd" && f[1] != "Ob" && f[1] != "Rs" && f[1] != "Rx" && f[1] != "Rm" && f[1] != "Re" && f[1] != "Rh" && f[1] != "Ru" && f[1] != "Au" && f[1] != "Rg" && f[1] != "Ci" && f[1] != "Iv" && f[1] != "Rf" && f[1] != "Us" && f[1] != "Lk" && f.Length > 3)
                     {
                         ulong.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out parent);
                     }
@@ -931,7 +893,10 @@ namespace SimsOnlineServerHost
                     }
 
                     if (toTarget || targets.ContainsKey(obj) || (f[1] == "Cv" && ConversationNamesTarget(f, targets)) || IsProp(obj)
-                        || NearTargets(f, obj, f[1], targets, ref targetSpots, ref nearCache))
+                        || NearTargets(f, obj, f[1], targets, ref targetSpots, ref nearCache)
+                        // A vehicle a streamed Sim rides: its transform record (Ob), however far the rider's own
+                        // place reads from it. The polled Vp line passed by this rule; the Ob record replaces it.
+                        || (f[1] == "Ob" && VehicleRecorder.Concerns(obj, targets)))
                     {
                         FlushLate(obj, lines, ref chars);
                         Emit(lines, line, ref chars, false);
@@ -1214,6 +1179,11 @@ namespace SimsOnlineServerHost
         // (2026-10-14) sent nothing, nor did the stove's own smoke: no streamed Sim held them. Alive objects remain
         // sticky only within hysteresis radius (max(radius * 1.5, radius + 15)); invalid objects stay sticky so final
         // stop/dispose lines drain before Od.
+        //
+        // A Sim is never a near object: it is streamed whole, as a target, or none of its lines are sent. Passing a
+        // non-target Sim here sent its seat attach, fades and the car's placements but not its posture states or its
+        // walks, so a client saw half a car ride and then a copy frozen in a stopped car (run 20261205-074503, motion
+        // 075046). Which Sims are near enough to be streamed is the controller's choice (PresentationStream.Targets).
         private static bool NearTargets(string[] f, ulong obj, string kind, Dictionary<ulong, bool> targets, ref List<Vector3> targetSpots, ref Dictionary<ulong, bool> nearCache)
         {
             if (!NearObjectPolicy.IsScopedKind(kind))
@@ -1241,6 +1211,19 @@ namespace SimsOnlineServerHost
             if (nearCache.TryGetValue(obj, out near))
             {
                 return near;
+            }
+
+            try
+            {
+                if (new ObjectGuid(obj).ObjectFromId<Sims3.Gameplay.Actors.Sim>() != null)
+                {
+                    nearCache[obj] = false;
+                    return false;
+                }
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
             }
 
             bool isValid = false;
@@ -1384,7 +1367,7 @@ namespace SimsOnlineServerHost
             {
                 AnnounceObject(id, lines, ref chars, always, true, seenObjects);
             }
-            else if ((kind == "Vp" || kind == "Vs" || kind == "Ve") && ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
+            else if ((kind == "Vs" || kind == "Ve") && ulong.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out id))
             {
                 AnnounceObject(id, lines, ref chars, always, true, seenObjects);
             }
@@ -1618,6 +1601,19 @@ namespace SimsOnlineServerHost
             {
                 driver.SeedLine = seeds;
                 Ring(seeds, false);
+                if (DriverIntroduction.InCopyOnWindow(sCopyWasOn, sSpareResendHandles != null))
+                {
+                    // Seeds sent before the copy-on resend went out (at acquire, or the late seeding at a state call): a
+                    // client whose own copy is not on yet skips the line (tune.py sets the server first), and SeedsSent
+                    // alone would keep the driver out of the resend (copy-flip-resend, suites 20261205-204954 and
+                    // -222342: one driver acquired while the copy was off, mapped on the client, never seeded). The
+                    // resend sends them again as they are then.
+                    driver.MetWithoutSeeds = true;
+                    if (sSpareResendHandles != null && !sSpareResendHandles.Contains(handle))
+                    {
+                        sSpareResendHandles.Add(handle);
+                    }
+                }
             }
         }
 
@@ -1639,6 +1635,16 @@ namespace SimsOnlineServerHost
             }
 
             RingStore(line, directSacs);
+        }
+
+        // The stream's clock while nothing is recorded (LineClock.ServerHeartbeat).
+        internal static void RingHeartbeat()
+        {
+            string stamp = LineClock.ServerHeartbeat();
+            if (stamp != null)
+            {
+                RingStore(stamp, false);
+            }
         }
 
         private static void RingStore(string line, bool directSacs)
@@ -1759,13 +1765,14 @@ namespace SimsOnlineServerHost
                     continue;
                 }
 
-                driver.SpareDue = false;
-                driver.MetWithoutSeeds = false;
                 string line = SacsSeedCopy.SpareLine(handles[i]);
                 if (line == null)
                 {
-                    continue;
+                    continue; // not resolved now: its flags stay, so a later state call or switch can still seed it
                 }
+
+                driver.SpareDue = false;
+                driver.MetWithoutSeeds = false;
 
                 if (resend == DriverIntroduction.CopyOnSeeds)
                 {
@@ -2075,6 +2082,34 @@ namespace SimsOnlineServerHost
                     return;
                 }
             }
+
+            // In use while the interaction that acquired it still runs: an interaction's own machine (a DJ turntable, a
+            // shower) is in no posture chain and loops with nothing pending. Once its interaction ends, the rule decides
+            // as before (leak C's shower exit is still caught, by the sweep).
+            if (!owned && driver.Interaction != null && driver.Interaction == RunningInteractionOf(driver.Host))
+            {
+                owned = true;
+            }
+        }
+
+        // The interaction the Sim with this object id is running now (null: not a Sim, or none).
+        private static object RunningInteractionOf(ulong objectId)
+        {
+            if (objectId == 0uL)
+            {
+                return null;
+            }
+
+            try
+            {
+                Sims3.Gameplay.Actors.Sim sim = new ObjectGuid(objectId).ObjectFromId<Sims3.Gameplay.Actors.Sim>();
+                return sim != null && sim.InteractionQueue != null ? sim.InteractionQueue.RunningInteraction : null;
+            }
+            catch (Exception)
+            {
+                SwallowedErrors.Note();
+                return null;
+            }
         }
 
         internal static bool IsDriverQueueValid(uint handle)
@@ -2106,76 +2141,118 @@ namespace SimsOnlineServerHost
         // separate driver reference lifetime (AcquireDriver..ReleaseDriver) from completed
         // machine state so delayed-release phone/seated/shower machines are excluded while active
         // carrying, idle, seated, and social layers survive without arbitrary expiry timeouts.
-        private static bool FinishedForHistory(uint handle)
+        internal static string DriverEvidence(uint handle)
         {
             Driver driver;
             if (!sDrivers.TryGetValue(handle, out driver))
             {
-                return true;
-            }
-
-            ISacsProxy proxy = Current;
-            SacsRecorder recorder = proxy as SacsRecorder;
-            ISacsProxy inner = recorder != null ? recorder.mInner : proxy;
-            if (inner != null)
-            {
-                try
-                {
-                    if (!inner.IsEventQueueValid(handle))
-                    {
-                        return true;
-                    }
-                }
-                catch (Exception)
-                {
-                    SwallowedErrors.Note();
-                }
+                return "recorded=0";
             }
 
             bool owned;
             bool ownedLayer;
             CheckDriverOwnership(handle, driver, out owned, out ownedLayer);
+            int noPending = SimLinkShadow.NativeVersion >= 16 && IsDriverQueueValid(handle)
+                ? SimLinkShadow.HasNoPendingWork(handle) : -1;
+            uint x = ResourceUtils.HashString32("x");
+            ulong actor;
+            driver.Actors.TryGetValue(x, out actor);
+            ActorState actorState;
+            driver.LastStates.TryGetValue(actor, out actorState);
+            return "recorded=1;machine=" + driver.Machine.ToString("x16", CultureInfo.InvariantCulture)
+                + ";x=" + U(actor) + ";xState=" + (actorState == null ? "unknown" : U(actorState.State))
+                + ";exited=" + (driver.Exited ? "1" : "0") + ";finished=" + (DriverFinished(handle, driver) ? "1" : "0")
+                + ";owned=" + (owned ? "1" : "0") + ";ownedLayer=" + (ownedLayer ? "1" : "0")
+                + ";noPendingWork=" + noPending.ToString(CultureInfo.InvariantCulture);
+        }
 
-            if (driver.Exited && !ownedLayer)
+        private static bool FinishedForHistory(uint handle)
+        {
+            Driver driver;
+            return !sDrivers.TryGetValue(handle, out driver) || DriverFinished(handle, driver);
+        }
+
+        // Leak C: whether the server's machine for this driver is finished, from the engine alone: its event queue is
+        // gone, or (native 16+) it has no pending work and it is neither a layer of its Sims nor in their posture chain.
+        // No state names: the shower's "Exit Working" and "Exit Broken" were on no list, so the resync entered them again
+        // (client 2's Pablo, suites 20261205-204954 and 20261205-234018). The same rule hides a joiner's history,
+        // marks the compare's row dead and rings Xe, so the clients and the server agree on every machine.
+        private static bool DriverFinished(uint handle, Driver driver)
+        {
+            bool owned;
+            bool ownedLayer;
+            CheckDriverOwnership(handle, driver, out owned, out ownedLayer);
+            bool queueValid = IsDriverQueueValid(handle);
+            int noPending = SimLinkShadow.NativeVersion >= 16 && queueValid ? SimLinkShadow.HasNoPendingWork(handle) : -1;
+            return DriverLiveness.Finished(queueValid, noPending, owned, ownedLayer);
+        }
+
+        // Server only. Xe|driver|state once, the first time the engine says the machine is finished: the clients' copy stops
+        // counting as current (ReplayStateCache.Exit), so their resync and rebuild never enter it again. The state is the
+        // last one the server's machine entered (0: none seen).
+        private static void MarkIfFinished(uint handle, Driver driver)
+        {
+            if (TrackLocal || driver.Exited || driver.Cosmetic || !DriverFinished(handle, driver))
             {
-                return true;
+                return;
             }
 
-            if (SimLinkShadow.NativeVersion >= 16)
+            driver.Exited = true;
+            LivenessExits++;
+            if (RingEnabled)
             {
-                int noPending = SimLinkShadow.HasNoPendingWork(handle);
-                if (noPending == 1)
+                uint last = driver.Entered.Count > 0 ? driver.Entered[driver.Entered.Count - 1].Key : 0u;
+                Ring("Xe|" + U(handle) + "|" + U(last), false);
+            }
+        }
+
+        internal static long LivenessExits;
+        internal const int LivenessPerTick = 16;
+        private static readonly List<uint> sLivenessOrder = new List<uint>();
+        private static int sLivenessAt;
+
+        // Once per server update: up to LivenessPerTick drivers read for MarkIfFinished, round robin, so a machine that
+        // finished without an idle event (its Sim moved on, its queue went away) is caught too, and no update scans the
+        // whole set.
+        internal static void LivenessTick()
+        {
+            if (sLivenessAt >= sLivenessOrder.Count)
+            {
+                sLivenessOrder.Clear();
+                sLivenessOrder.AddRange(sDrivers.Keys);
+                sLivenessAt = 0;
+            }
+
+            int end = Math.Min(sLivenessOrder.Count, sLivenessAt + LivenessPerTick);
+            for (; sLivenessAt < end; sLivenessAt++)
+            {
+                Driver driver;
+                if (sDrivers.TryGetValue(sLivenessOrder[sLivenessAt], out driver))
                 {
-                    if (ownedLayer)
-                    {
-                        return false;
-                    }
-
-                    if (!owned || driver.PendingExit || driver.Exited)
-                    {
-                        return true;
-                    }
+                    MarkIfFinished(sLivenessOrder[sLivenessAt], driver);
                 }
-
-                return false;
             }
-
-            if (driver.PendingExit && !owned)
-            {
-                return true;
-            }
-
-            return false;
         }
 
         // How many of the driver's calls fell between Head and Tail (0 when none, or the driver is unknown).
         // The machines animating this actor on this game, each with the actor's latest state on it:
         //   driver|machine (hex)|state hash|sequence|cosmetic 0/1|alive 0/1
-        // alive: the engine still has the driver's event queue. A driver whose Sim dropped it (a replaced posture machine)
-        // stays listed with its last state, so a dead row is history, not a second machine animating the Sim.
+        // alive: the engine still has the driver's event queue, and the machine is not at its exit state with no layer
+        // of the actor's left to it. A driver whose Sim dropped it (a replaced posture machine) stays listed with its last
+        // state, so a dead row is history, not a second machine animating the Sim.
         // On a server, the drivers the stream carries; on a client, the replayed ones and its own (scripts/sim_compare.py
         // --machines puts both side by side).
         internal static List<string> ActorMachines(ulong actor)
+        {
+            return ActorMachines(actor, null);
+        }
+
+        // exitedCopies (client): the local replay drivers whose server driver rang Xe (ReplayStateCache.IsExited). Such a
+        // copy is listed by the server's rule: alive only while one of its Sims' layers is on it. Without it, every
+        // machine the server finished but never released (the shower's "Exit Working", the phone after BrowseTheWeb)
+        // stayed alive on the clients and dead on the server: suite 7's "! machines" rows in shower, sleep-bed and
+        // phone-standing (run 20261206-021809). A copy still animating its Sim stays alive, so a real leak still shows.
+        internal static List<string> ActorMachines(ulong actor, Dictionary<uint, bool> exitedCopies)
         {
             List<string> rows = new List<string>();
             ISacsProxy proxy = Current;
@@ -2188,6 +2265,19 @@ namespace SimsOnlineServerHost
                 }
 
                 bool alive = proxy == null || proxy.IsEventQueueValid(entry.Key);
+                bool exited = entry.Value.Exited || (exitedCopies != null && exitedCopies.ContainsKey(entry.Key));
+                if (alive && exited)
+                {
+                    // On the server, a machine the engine said finished (DriverFinished, which rang Xe) animates
+                    // nothing, and a joining client is not sent it. Listed as alive, it was a machine the server had and
+                    // a rejoined client lacked (run 20261205-141930, dj-booth). A client never marks its copies Exited;
+                    // its compare reads the server's Xe through exitedCopies and applies this same rule, so a copy that
+                    // still holds a layer of its Sim shows as alive against the server's dead row.
+                    bool owned;
+                    bool ownedLayer;
+                    CheckDriverOwnership(entry.Key, entry.Value, out owned, out ownedLayer);
+                    alive = ownedLayer;
+                }
 
                 rows.Add(entry.Key.ToString(CultureInfo.InvariantCulture) + "|" + entry.Value.Machine.ToString("x16", CultureInfo.InvariantCulture) + "|"
                     + state.State.ToString(CultureInfo.InvariantCulture) + "|" + state.Sequence.ToString(CultureInfo.InvariantCulture) + "|"
@@ -2568,26 +2658,10 @@ namespace SimsOnlineServerHost
                     }
 
                     Remember(driverHandle, kind + "|" + U(driverHandle) + "|" + U(actorHash) + "|" + U(stateHash) + "|" + U(flags) + "|" + U(actor) + rest);
-                    bool isExit = IsExitState(stateHash);
-                    if (kind == "E")
-                    {
-                        driver.HasActiveState = !isExit;
-                        driver.Exited = isExit;
-                        driver.PendingExit = false;
-                    }
-                    else
-                    {
-                        if (isExit)
-                        {
-                            driver.PendingExit = true;
-                        }
-                        else
-                        {
-                            driver.HasActiveState = true;
-                            driver.Exited = false;
-                            driver.PendingExit = false;
-                        }
-                    }
+                    // A state asked of the machine makes it current; whether it has finished is the engine's to say
+                    // (DriverFinished, on the machine's idle and the liveness sweep), never the state's name.
+                    driver.HasActiveState = true;
+                    driver.Exited = false;
                 }
                 else
                 {
@@ -2700,16 +2774,11 @@ namespace SimsOnlineServerHost
             uint id = evt.EventId;
             if (subType == 3u)
             {
-                if (IsExitState(id))
+                if (id != 0u)
                 {
-                    driver.Exited = true;
-                    driver.PendingExit = false;
-                }
-                else if (id != 0u)
-                {
+                    // Entering any state, its exit included, the machine runs: whether it then finished is DriverFinished's.
                     driver.HasActiveState = true;
                     driver.Exited = false;
-                    driver.PendingExit = false;
                 }
 
                 sIdleNoted.Remove(driverHandle);
@@ -2734,10 +2803,10 @@ namespace SimsOnlineServerHost
             {
                 sEventLeaders.Remove(queueHandle);
                 uint leaderType = (uint)(leader >> 32);
-                if (leaderType == 11u && (driver.PendingExit || IsExitState(id)))
+                if (leaderType == 11u)
                 {
-                    driver.Exited = true;
-                    driver.PendingExit = false;
+                    // The machine went idle: the first moment it can have finished (an exit state reached, any name).
+                    MarkIfFinished(driverHandle, driver);
                 }
                 ulong actor;
                 uint idle;
@@ -3172,6 +3241,11 @@ namespace SimsOnlineServerHost
                 driver.Group = stateMachineKey.GroupId;
                 driver.Priority = priority;
                 driver.Origin = AcquireOrigin();
+                if (RingEnabled && !driver.Cosmetic)
+                {
+                    driver.Interaction = RunningInteractionOf(driver.Host);
+                }
+
                 sDrivers[handle] = driver;
                 Remember(handle, "A|" + U(handle) + "|" + U(driver.Host) + "|" + U(stateMachineKey.TypeId) + "|" + U(stateMachineKey.GroupId) + "|"
                     + U(stateMachineKey.InstanceId) + "|" + priority.ToString(CultureInfo.InvariantCulture));
@@ -3566,7 +3640,6 @@ namespace SimsOnlineServerHost
             if (sDrivers.TryGetValue(driverHandle, out driver))
             {
                 driver.Exited = false;
-                driver.PendingExit = false;
             }
 
             Remember(driverHandle, "Co|" + U(driverHandle) + "|" + U(actorHash));

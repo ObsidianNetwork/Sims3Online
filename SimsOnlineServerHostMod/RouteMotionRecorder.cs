@@ -37,18 +37,20 @@ namespace SimsOnlineServerHost
 
         private static World.OnRoutingEventHandler sHandler;
         private static readonly Dictionary<ulong, bool> sArmed = new Dictionary<ulong, bool>();
-        private static long sLines, sEnds, sEvents, sErrors, sArms, sTravelling, sSamples;
+        private static long sLines, sEnds, sEvents, sErrors, sArms, sTravelling, sSamples, sFollowerArms, sFollowerLines,
+            sFollowerEnds;
 
         // The update sampler (2026-12-05, dev-docs walking-copy-root-motion-switch): the travelling event says where the
         // follower put the Sim every 100 ms, but nothing of the motion between two events or after the follower is done
         // (the walk's final turn clip turns the Sim after the last event: the copies snapped 56 to 116 degrees at walk
         // ends with their root motion off, PR 284). Clips move the root in native code, past every seam, so this samples
         // the root itself, as VehicleRecorder does for vehicles: once per update (after the native step; scripts run
-        // last in a frame), for every Sim with an open walk (RouteRecorder, Rs to Rx), it rings Rm when the Sim's
-        // position or facing differs at all from the last Rm sent for it. Exact compare: a standing Sim sends nothing,
-        // so a pause is a stretch with no lines. Not while the Sim has a parent (a seat, a slot, a car): the slot record
-        // owns its place then.
-        private static readonly Dictionary<ulong, float[]> sSent = new Dictionary<ulong, float[]>();
+        // last in a frame), for every Sim with an open walk (RouteRecorder, Rs to Rx) or an open turn in place (a route
+        // that does not move its Sim, RouteRecorder.OpenTurn, from its start to its end), it rings Rm when the Sim's
+        // position or facing differs at all from the last Rm sent for it (RouteMotionLines). Exact compare: a standing
+        // Sim sends nothing, so a pause is a stretch with no lines. Not while the Sim has a parent (a seat, a slot, a
+        // car): the slot record owns its place then.
+        private static readonly RouteMotionLines sSent = new RouteMotionLines();
         private static readonly List<ulong> sOpen = new List<ulong>();
         private static int sSweep;
 
@@ -67,16 +69,10 @@ namespace SimsOnlineServerHost
                     SampleOne(sOpen[i]);
                 }
 
-                if (++sSweep >= 600 && sSent.Count > sOpen.Count)
+                if (++sSweep >= 600)
                 {
                     sSweep = 0;
-                    List<ulong> closed = new List<ulong>();
-                    foreach (ulong id in sSent.Keys)
-                    {
-                        if (!sOpen.Contains(id)) closed.Add(id);
-                    }
-
-                    for (int i = 0; i < closed.Count; i++) sSent.Remove(closed[i]);
+                    sSent.KeepOnly(sOpen);
                 }
             }
             catch (Exception)
@@ -104,27 +100,13 @@ namespace SimsOnlineServerHost
                 sSamples++;
                 Vector3 p = sim.Position;
                 Vector3 f = sim.ForwardVector;
-                float[] last;
-                if (sSent.TryGetValue(id, out last) && last[0] == p.x && last[1] == p.y && last[2] == p.z && last[3] == f.x
-                    && last[4] == f.z)
+                string line = sSent.Line(id, p.x, p.y, p.z, f.x, f.z);
+                if (line == null)
                 {
                     return;
                 }
 
-                if (last == null)
-                {
-                    last = new float[5];
-                    sSent[id] = last;
-                }
-
-                last[0] = p.x;
-                last[1] = p.y;
-                last[2] = p.z;
-                last[3] = f.x;
-                last[4] = f.z;
-                CultureInfo c = CultureInfo.InvariantCulture;
-                SacsRecorder.RingLine("Rm|" + id.ToString(c) + "|" + p.x.ToString("R", c) + "|" + p.y.ToString("R", c) + "|"
-                    + p.z.ToString("R", c) + "|" + f.x.ToString("R", c) + "|" + f.z.ToString("R", c));
+                SacsRecorder.RingLine(line);
                 sLines++;
             }
             catch (Exception)
@@ -182,6 +164,37 @@ namespace SimsOnlineServerHost
             }
         }
 
+        // A route started whose follower is not a Sim (a car, a bicycle, a boat: RouteRecorder, the RouteCtor seam). The
+        // native follower moves that object past every seam, as it does a walking Sim, and reports it through the same
+        // callback keyed by the follower's id (LotManager forwards an event to the routing component of the object the
+        // event names, any GameObject). So it is armed the same way, and its travelling and end events are rung as Rm
+        // and Re under its own id: the drive's record at the boundary.
+        // No update sampler for it: nothing but the follower moves a driven vehicle, so the event is the whole motion.
+        // Not marked a Sim, so OnRoutingEvent rings its travelling events itself.
+        internal static void ArmFollower(ulong followerId)
+        {
+            if (sHandler == null || followerId == 0uL || sArmed.ContainsKey(followerId))
+            {
+                return;
+            }
+
+            if (sArmed.Count >= MaxArmed)
+            {
+                sArmed.Clear();
+            }
+
+            sArmed[followerId] = false;
+            try
+            {
+                Route.SetTravellingEventInterval(new ObjectGuid(followerId), IntervalSeconds);
+                sFollowerArms++;
+            }
+            catch (Exception)
+            {
+                sErrors++;
+            }
+        }
+
         private static bool OnRoutingEvent(object sender, World.OnRoutingEventArgs e)
         {
             try
@@ -200,7 +213,8 @@ namespace SimsOnlineServerHost
                 }
 
                 ulong id = e.SimObjId.Value;
-                if (!sArmed.ContainsKey(id))
+                bool isSim;
+                if (!sArmed.TryGetValue(id, out isSim))
                 {
                     return false;
                 }
@@ -208,10 +222,19 @@ namespace SimsOnlineServerHost
                 Vector3 p = e.Position;
                 float fx = 0f;
                 float fz = 0f;
-                Sim sim = e.SimObjId.ObjectFromId<Sim>();
-                if (sim != null)
+                if (isSim)
                 {
-                    Vector3 f = sim.ForwardVector;
+                    Sim sim = e.SimObjId.ObjectFromId<Sim>();
+                    if (sim != null)
+                    {
+                        Vector3 f = sim.ForwardVector;
+                        fx = f.x;
+                        fz = f.z;
+                    }
+                }
+                else
+                {
+                    Vector3 f = Objects.GetForward(e.SimObjId);
                     fx = f.x;
                     fz = f.z;
                 }
@@ -219,7 +242,21 @@ namespace SimsOnlineServerHost
                 CultureInfo c = CultureInfo.InvariantCulture;
                 string place = p.x.ToString("R", c) + "|" + p.y.ToString("R", c) + "|" + p.z.ToString("R", c) + "|"
                     + fx.ToString("R", c) + "|" + fz.ToString("R", c);
-                if (end)
+                if (!isSim)
+                {
+                    // A driven follower: the event is its record (ArmFollower).
+                    if (end)
+                    {
+                        SacsRecorder.RingLine("Re|" + id.ToString(c) + "|" + type.ToString(c) + "|" + place);
+                        sFollowerEnds++;
+                    }
+                    else
+                    {
+                        SacsRecorder.RingLine("Rm|" + id.ToString(c) + "|" + place);
+                        sFollowerLines++;
+                    }
+                }
+                else if (end)
                 {
                     SampleOne(id); // the pose up to the end goes out first
                     SacsRecorder.RingLine("Re|" + id.ToString(c) + "|" + type.ToString(c) + "|" + place);
@@ -244,6 +281,8 @@ namespace SimsOnlineServerHost
             return (sHandler != null ? "on" : "off") + " armed " + sArmed.Count.ToString(c) + " arms " + sArms.ToString(c)
                 + " events " + sEvents.ToString(c) + " travelling " + sTravelling.ToString(c) + " samples " + sSamples.ToString(c)
                 + " lines " + sLines.ToString(c) + " ends " + sEnds.ToString(c)
+                + " followerArms " + sFollowerArms.ToString(c) + " followerLines " + sFollowerLines.ToString(c)
+                + " followerEnds " + sFollowerEnds.ToString(c)
                 + " errors " + sErrors.ToString(c);
         }
     }

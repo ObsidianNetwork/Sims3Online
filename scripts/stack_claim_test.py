@@ -405,5 +405,27 @@ class LineAndQuietTest(unittest.TestCase):
         self.assertIn(".NET tests", steps)  # --force runs them
 
 
+class MirrorTest(unittest.TestCase):
+    """The copy of the claim a tester kit reads (SimsOnline.Client/KitJoinGuard.cs, tools/tester_kit/join.ps1)."""
+
+    def test_the_copy_follows_the_claim_and_goes_with_it(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        claim, copy = d / "stack-claim.txt", d / "elsewhere" / "stack-claim.txt"
+        claim.write_text("0b7d0476 2026-12-05T09:09:33 W1 suite\nworktree C:/repo\n", encoding="utf-8")
+        with mock.patch.object(sc, "CLAIM", claim):
+            sc.mirror(copy)
+            self.assertEqual(copy.read_text(encoding="utf-8"), claim.read_text(encoding="utf-8"))
+            claim.unlink()
+            sc.mirror(copy)
+        self.assertFalse(copy.exists())
+
+    def test_a_claim_file_pointed_elsewhere_leaves_the_computers_copy_alone(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(sc, "CLAIM", d / "stack-claim.txt"), mock.patch.object(sc, "MIRROR", d / "copy.txt"):
+            (d / "stack-claim.txt").write_text("a 2026-12-05T09:09:33 x\n", encoding="utf-8")
+            sc.mirror()
+        self.assertFalse((d / "copy.txt").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

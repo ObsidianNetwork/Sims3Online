@@ -146,6 +146,11 @@ internal static class Sims3PackageBuilder
         // kOutfitReasonSwap True, a client's own outfit changes skipped (MethodSwap.cs, ), unless
         // SIMSONLINE_OUTFIT_SWAP=0 is set on the build.
         bool outfitSwap = Environment.GetEnvironmentVariable("SIMSONLINE_OUTFIT_SWAP") != "0";
+        // kInsertGateSwap True, the client authority gate without the gameplay fork (MethodSwap.cs, W2), unless
+        // SIMSONLINE_INSERT_SWAP=0 is set on the build. Beside the fork it installs nothing.
+        bool insertSwap = Environment.GetEnvironmentVariable("SIMSONLINE_INSERT_SWAP") != "0";
+        // kExitReasonWatch True, the exit-reason watch (MethodSwap.cs: observation only), unless SIMSONLINE_EXIT_WATCH=0.
+        bool exitWatch = Environment.GetEnvironmentVariable("SIMSONLINE_EXIT_WATCH") != "0";
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
             "<base>\r\n" +
             "  <Current_Tuning>\r\n" +
@@ -153,6 +158,8 @@ internal static class Sims3PackageBuilder
             (methodSwap ? "    <kMethodSwap value=\"True\" />\r\n" : "") +
             (loopIdleSwap ? "    <kLoopIdleSwap value=\"True\" />\r\n" : "") +
             (outfitSwap ? "    <kOutfitReasonSwap value=\"True\" />\r\n" : "") +
+            (insertSwap ? "    <kInsertGateSwap value=\"True\" />\r\n" : "") +
+            (exitWatch ? "    <kExitReasonWatch value=\"True\" />\r\n" : "") +
             "  </Current_Tuning>\r\n" +
             "</base>\r\n";
     }

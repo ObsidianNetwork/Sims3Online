@@ -484,8 +484,8 @@ namespace SimsOnlineServerHost
             return mPending.TryGetValue(serverId, out step);
         }
 
-        // The caller ran the pending step (done) or could not (not done; a route reapply's mirror walk that failed makes
-        // the next step a placement). False when nothing was pending.
+        // The caller ran the pending step (done) or could not (not done; a route reapply that could not run makes the
+        // next step a placement). False when nothing was pending.
         internal bool Repaired(ulong serverId, bool done, long nowMs)
         {
             ReconcileStep step;
