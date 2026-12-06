@@ -56,9 +56,13 @@ internal static class Program
         private static bool MatchesPacket(IReadOnlyList<string> args, string[] scripted) =>
             args.SequenceEqual(scripted)
             || (args.Count > scripted.Length && scripted.Length >= 3 && args[0] == "snapshot-driver"
-                && args.Take(scripted.Length).SequenceEqual(scripted));
+                && args.Take(scripted.Length).SequenceEqual(scripted))
+            || (args.Count == scripted.Length + 1 && scripted.Length >= 3 && args[0] == "dump"
+                && args.Take(scripted.Length).SequenceEqual(scripted)
+                && args[scripted.Length].StartsWith("posture-entry=", StringComparison.Ordinal));
         public async Task<string?> SacsRecorderAsync(IReadOnlyList<string> args, CancellationToken ct)
         {
+            if (args[0] == "snapshot-drivers") return null;
             if (args[0] == "dump")
             {
                 bool waited = false;

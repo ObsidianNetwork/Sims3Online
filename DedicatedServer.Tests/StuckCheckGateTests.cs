@@ -42,7 +42,10 @@ internal static partial class Program
     private static void AuthorityHookTheStuckCheckGateSliceAsksTheHookFirst()
     {
         string root = SolutionRoot();
-        string overlay = File.ReadAllText(Path.Combine(root, "scratch", "g02_overlay.py"));
+        string overlayPath = Path.Combine(root, "scratch", "g02_overlay.py");
+        if (!File.Exists(overlayPath))
+            throw Skipped("fork overlay script excluded in public mirror");
+        string overlay = File.ReadAllText(overlayPath);
         int slice = overlay.IndexOf("\"stuck-check-gate\",", StringComparison.Ordinal);
         Assert(slice > 0 && overlay.IndexOf("(\"Sims3.Gameplay.Core/LotManager.cs\", [(STUCK_CHECK, STUCK_CHECK_PATCH)])", slice, StringComparison.Ordinal) > slice,
             "The overlay has the stuck-check slice on LotManager.");

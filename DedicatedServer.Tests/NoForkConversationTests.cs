@@ -21,7 +21,11 @@ internal static partial class Program
         int rule = swap.IndexOf("internal static bool StreamOwnsConversation(Conversation conv)", StringComparison.Ordinal);
         Assert(rule > 0 && swap.IndexOf("NoForkAuthorityHook.Mode == 0 || conv == null || conv.SocialGroupSituation != null", rule, StringComparison.Ordinal) > rule,
             "The fork's rule: a client only, a conversation with no social-group situation");
-        string fork = File.ReadAllText(Path.Combine(root, "fork", "SimsOnlineHooks", "PresenterHook.cs"));
+        string forkPath = Path.Combine(root, "fork", "SimsOnlineHooks", "PresenterHook.cs");
+        string overlayPath = Path.Combine(root, "scratch", "g02_overlay.py");
+        if (!File.Exists(forkPath) || !File.Exists(overlayPath))
+            throw Skipped("fork hook/overlay sources excluded in public mirror");
+        string fork = File.ReadAllText(forkPath);
         Assert(fork.Contains("conv == null || conv.SocialGroupSituation != null", StringComparison.Ordinal), "the same test as the fork's");
 
         int body = swap.IndexOf("private static string InstallConversation()", StringComparison.Ordinal);
@@ -45,7 +49,7 @@ internal static partial class Program
         int addRule = swap.IndexOf("StreamOwnsConversation(conv)", add, StringComparison.Ordinal);
         int addStub = swap.IndexOf("AddStub(sim);", add, StringComparison.Ordinal);
         Assert(add > 0 && addRule > add && addStub > addRule, "AddSim asks the rule, then runs the game's method through its stub");
-        string overlay = File.ReadAllText(Path.Combine(root, "scratch", "g02_overlay.py"));
+        string overlay = File.ReadAllText(overlayPath);
         int forkAdd = overlay.IndexOf("CONV_ADD_SIM_PATCH = ", StringComparison.Ordinal);
         Assert(forkAdd > 0 && overlay.IndexOf("StreamOwnsConversation(this)", forkAdd, StringComparison.Ordinal)
             < overlay.IndexOf("mMembers.Add(sim);", forkAdd, StringComparison.Ordinal), "the fork asks before the list add");

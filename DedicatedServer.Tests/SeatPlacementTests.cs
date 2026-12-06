@@ -15,7 +15,10 @@ internal static partial class Program
     [Test("SeatPlacement.TheForkPlacesNoSeatedCopy")]
     private static void SeatPlacementTheForkPlacesNoSeatedCopy()
     {
-        string hook = File.ReadAllText(Path.Combine(SolutionRoot(), "fork", "SimsOnlineHooks", "PresenterHook.cs"));
+        string hookPath = Path.Combine(SolutionRoot(), "fork", "SimsOnlineHooks", "PresenterHook.cs");
+        if (!File.Exists(hookPath))
+            throw Skipped("fork hook source excluded in public mirror");
+        string hook = File.ReadAllText(hookPath);
         foreach (string gone in new[] { "SettleSeat", "ScheduleSettle", "OffSeat", "Resettles", "SettlePending",
                      "Slots.GetPositionOfSlot", "STOPGAP(boundary-recording): seat-settle" })
         {
