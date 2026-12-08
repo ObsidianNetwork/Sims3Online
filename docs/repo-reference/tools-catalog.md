@@ -1,11 +1,12 @@
 # Tools directory catalog
 
-`git ls-files tools` reports 224 tracked files across test kits, native/managed analysis, interop experiments, research helpers, and local infrastructure. This is not a single installable product; dependencies and side effects vary. This catalog intentionally omits internal agent/coordination harness material. Read each tool's README, module docstring and current help before use.
+`git ls-files tools` reports 247 tracked files across test kits, native/managed analysis, interop experiments, research helpers, Command Center, and local infrastructure. This is not a single installable product; dependencies and side effects vary. This catalog intentionally omits internal agent/coordination harness material. Read each tool's README, module docstring and current help before use.
 
 ## Main groups
 
 | Group | Tracked files | Purpose and boundaries |
 |---|---:|---|
+| `tools/command_center/` | 26 | Read-only loopback mission-control dashboard, CLI, Streamable HTTP/stdio MCP server, plugin registry (`plugins.py`), A/B Comparison Studio (`ab_studio.py`), and standalone Review Studio (`/studio/`). |
 | `tools/tester_kit/` | 14 | Friend-side install/join/uninstall/log-collection scripts, command wrappers and fork-builder project. README states it is local test tooling, not a player distribution. |
 | Small Rust codec probe | 3 | Standalone protocol-codec experiment; not the public server CLI. |
 | Root helpers | 3 | Package marker and standalone notebook/usage utilities; inspect before running because they may invoke external services or alter local resources. |

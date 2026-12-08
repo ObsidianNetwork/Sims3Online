@@ -101,6 +101,38 @@ locally supplied assemblies you are legally permitted to use. See the
 [developer setup](docs/development.md), and [testing guide](docs/testing.md) for the boundaries
 and next steps.
 
+## Contributors & Community
+
+<p>
+  <a href="https://github.com/ObsidianNetwork/Sims3Online/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ObsidianNetwork/Sims3Online.svg"></a>
+  <a href="https://discord.gg/RfsVFVCS5j"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join%20server-5865F2?logo=discord&logoColor=white"></a>
+</p>
+
+Architected and maintained by **Jordan** ([@Jordanmuss99](https://github.com/Jordanmuss99)) at
+[Obsidian Network](https://obsidiannetwork.au), an Australian game server hosting provider,
+alongside community contributors listed on the
+[contributors graph](https://github.com/ObsidianNetwork/Sims3Online/graphs/contributors).
+Sims3Online is self-hosted [MIT](LICENSE) free software and does not require an Obsidian Network
+account.
+
+| Maintainer | Areas | Links |
+| --- | --- | --- |
+| **Jordan** (`@Jordanmuss99`) | Architecture, host authority, native bridge, Rust headless & tooling | [GitHub](https://github.com/Jordanmuss99) · [Obsidian Network](https://obsidiannetwork.au) |
+
+## Join the Discord
+
+Follow active development, compare test logs, and coordinate trusted-network multiplayer sessions in
+the [Sims3Online Discord](https://discord.gg/RfsVFVCS5j). Code contributions follow the clean-room
+rules in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Voluntary support
+
+Sims3Online is free, open-source software released under the [MIT License](LICENSE). There are no
+paywalled builds, donor perks, early-access downloads, or bundled game files. Optional support via
+[GitHub Sponsors (@Jordanmuss99)](https://github.com/sponsors/Jordanmuss99),
+[GitHub Sponsors (ObsidianNetwork)](https://github.com/sponsors/ObsidianNetwork), or
+[Ko-fi](https://ko-fi.com/jordanmuss) goes strictly toward build hardware and open-source tooling.
+
 ## Contributing
 
 Bug reports and contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the

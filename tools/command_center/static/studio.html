@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review Studio — SimsOnline Command Center</title>
+<meta name="theme-color" content="#06080B">
+<link rel="stylesheet" href="/static/studio.css">
+</head>
+<body>
+<svg class="svg-defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <clipPath id="wipe-clip-right" clipPathUnits="objectBoundingBox">
+      <rect id="wipe-clip-rect" x="0.5" y="0" width="0.5" height="1"/>
+    </clipPath>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.6M4 4v4.6h4.6"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24"><path d="M7 4v16M7 20l-3-3M7 20l3-3M17 20V4M17 4l-3 3M17 4l3 3"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.7-9.3-9A5.4 5.4 0 0 1 12 6.3a5.4 5.4 0 0 1 9.3 5.2c-1.8 4.3-9.3 9-9.3 9z"/></symbol>
+  </defs>
+</svg>
+
+<div class="app" id="app-shell">
+  <!-- Row 1: brand + Command Center return, dynamic study tabs, mode switch, blind toggle, drawer -->
+  <header class="bar bar-main">
+    <a class="back-cc" id="back-cc" href="/#ab" title="Back to Command Center"><svg class="i"><use href="#i-back"/></svg><span>Command Center</span></a>
+    <div class="brand"><span class="brand-dot" aria-hidden="true"></span><span>Review Studio</span><small id="study-count-pill">A/B Studio</small></div>
+    <nav class="seg study-tabs" id="study-tabs" role="tablist" aria-label="Studies"></nav>
+    <div class="seg" id="mode-switch" role="radiogroup" aria-label="Mode">
+      <button type="button" role="radio" data-mode="annotate" aria-checked="true">Annotate Side-by-Side</button>
+      <button type="button" role="radio" data-mode="wipe" aria-checked="false">Wipe Compare</button>
+      <button type="button" role="radio" data-mode="live" aria-checked="false">Live Interactive</button>
+    </div>
+    <button class="blind-btn is-blind" id="blind-toggle" type="button" title="Reveal provenance labels or re-mask in Blind Mode">
+      <svg class="i" id="blind-icon"><use href="#i-lock"/></svg>
+      <span id="blind-label">BLIND MODE</span>
+    </button>
+    <button class="icon-btn" id="drawer-toggle" type="button" aria-controls="drawer" aria-expanded="true" title="Toggle feedback drawer">
+      <svg class="i"><use href="#i-panel"/></svg>
+      <span class="count" id="ann-count">0</span>
+    </button>
+  </header>
+
+  <!-- Row 2: context controls (rendered per mode) -->
+  <div class="bar bar-ctx" id="ctx"></div>
+
+  <!-- Visual comparison stage -->
+  <main class="stage" id="stage" aria-live="off"></main>
+
+  <!-- Collapsible right Feedback Drawer -->
+  <aside class="drawer" id="drawer" aria-label="Feedback">
+    <div class="drawer-tabs seg" role="tablist" aria-label="Feedback views">
+      <button type="button" role="tab" id="dt-ann" data-dtab="annotations" aria-controls="dp-ann" aria-selected="true">Annotations</button>
+      <button type="button" role="tab" id="dt-mix" data-dtab="mix" aria-controls="dp-mix" aria-selected="false">Pick &amp; Mix</button>
+    </div>
+
+    <section class="drawer-pane" id="dp-ann" role="tabpanel" aria-labelledby="dt-ann">
+      <div class="filters">
+        <div class="seg seg-sm" id="f-scope" role="radiogroup" aria-label="Scope">
+          <button type="button" role="radio" data-scope="study" aria-checked="true">This study</button>
+          <button type="button" role="radio" data-scope="all" aria-checked="false">All studies</button>
+        </div>
+        <div class="tag-filter" id="f-tag" role="radiogroup" aria-label="Filter by tag"></div>
+      </div>
+      <details class="page-note" id="page-note">
+        <summary id="page-note-summary">Add general comment for this study</summary>
+        <label class="sr-only" for="page-note-input">General comment for this study</label>
+        <textarea id="page-note-input" rows="3" placeholder="Overall thoughts on this study..."></textarea>
+      </details>
+      <div class="cards" id="cards"></div>
+    </section>
+
+    <section class="drawer-pane" id="dp-mix" role="tabpanel" aria-labelledby="dt-mix" hidden>
+      <p class="mix-intro">Pick which track each section of the final build should come from. Choose Custom to describe a mix.</p>
+      <div class="mix" id="mix"></div>
+      <h3 class="mix-h">Quick decisions</h3>
+      <div class="mix" id="decisions"></div>
+      <h3 class="mix-h"><label for="general-notes">General notes</label></h3>
+      <textarea id="general-notes" rows="4" placeholder="Anything else for the final build..."></textarea>
+    </section>
+
+    <footer class="drawer-foot">
+      <span class="save-status" id="save-status" role="status" aria-live="polite">Not saved yet</span>
+      <button class="btn btn-ghost" id="reset-btn" type="button"><svg class="i"><use href="#i-reset"/></svg><span>Reset</span></button>
+      <button class="btn btn-secondary" id="save-copy" type="button"><svg class="i"><use href="#i-copy"/></svg><span>Save &amp; Copy Summary</span></button>
+      <button class="btn btn-primary" id="finalize-btn" type="button"><svg class="i"><use href="#i-check"/></svg><span>Finalize Decision</span></button>
+    </footer>
+  </aside>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/static/studio.js" defer></script>
+</body>
+</html>

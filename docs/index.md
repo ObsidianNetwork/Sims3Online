@@ -86,4 +86,40 @@ New to the project? The [Sims3Online home page](https://sims3online.dev/) explai
 
 </div>
 </div>
+
+## Contributors & community
+
+Sims3Online is led by **Jordan** ([@Jordanmuss99](https://github.com/Jordanmuss99)) at
+[Obsidian Network](https://obsidiannetwork.au), an Australian game server hosting provider.
+Sims3Online is self-hosted MIT free software and does not require an Obsidian Network account. Full
+commit history and credits live on the
+[GitHub contributors graph](https://github.com/ObsidianNetwork/Sims3Online/graphs/contributors).
+
+!!! info "Community Discord"
+    Testing a build or investigating a desync? Join the [Sims3Online Discord](https://discord.gg/RfsVFVCS5j)
+    or open a thread in [GitHub Discussions](https://github.com/ObsidianNetwork/Sims3Online/discussions).
+    See [Contributing](contributing.md) before sending patches.
+
+<div class="docs-reference" markdown="1">
+
+<div markdown="1">
+
+### Community
+
+- [Sims3Online Discord](https://discord.gg/RfsVFVCS5j) for test sessions and development chat
+- [GitHub Discussions](https://github.com/ObsidianNetwork/Sims3Online/discussions) and [issue tracker](https://github.com/ObsidianNetwork/Sims3Online/issues)
+- [Contributing guide](contributing.md) and [security policy](security.md)
+
+</div>
+
+<div markdown="1">
+
+### Maintainer & contributors
+
+- Led by **Jordan** ([@Jordanmuss99](https://github.com/Jordanmuss99)) at [Obsidian Network](https://obsidiannetwork.au)
+- [Contributors graph](https://github.com/ObsidianNetwork/Sims3Online/graphs/contributors) and [MIT License](https://github.com/ObsidianNetwork/Sims3Online/blob/main/LICENSE)
+- Free open-source software with zero paywalled builds; optional support via [GitHub Sponsors (@Jordanmuss99)](https://github.com/sponsors/Jordanmuss99), [ObsidianNetwork](https://github.com/sponsors/ObsidianNetwork), or [Ko-fi](https://ko-fi.com/jordanmuss)
+
+</div>
+</div>
 </div>
